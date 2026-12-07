@@ -16,7 +16,7 @@ use velodesk_codec::{create_hardware_encoder, EncoderConfig};
 use velodesk_input::{create_native_injector, NoopInjector};
 use velodesk_protocol::{
     host_accept_handshake, AuthChallenge, AuthProof, CandidateKind, ChromaFormat, DeviceId,
-    DeviceIdentity, HandshakeInit, IceCandidate, MsgType, PacketFlags, PacketHeader,
+    DeviceIdentity, HandshakeInit, IceCandidate, MsgType, PacketFlags, PacketHeader, PunchPacket,
     RelayBindPacket, RelayToken, SignalingMessage, VideoCodec, VideoFramePayload, WirePacket,
 };
 use velodesk_transport::{
@@ -257,56 +257,93 @@ async fn handle_host_udp_session(
         .try_into()
         .map_err(|_| "invalid punch_key_hex")?;
 
-    // 1. Race IPv4 P2P UDP hole punching for 800ms; fall back seamlessly to authenticated Relay!
+    // 1. Race IPv4 P2P UDP hole punching for 900ms; fall back seamlessly to authenticated Relay!
     let route = race_udp_hole_punch(
         socket.clone(),
         session_id,
         punch_key,
         &viewer_candidates,
         Some(relay_addr),
-        Duration::from_millis(800),
+        Duration::from_millis(900),
     )
     .await?;
 
-    let peer_addr = route.peer_addr;
+    let token_bytes = hex::decode(&relay_token_hex)?;
+    let relay_token = RelayToken::from_bytes(&token_bytes)?;
+    let bind_bytes = RelayBindPacket {
+        is_host: true,
+        token: relay_token,
+    }
+    .encode();
+
+    let mut peer_addr = route.peer_addr;
+    let mut bound_relay = false;
     if route.kind == CandidateKind::Relay {
-        let token_bytes = hex::decode(&relay_token_hex)?;
-        let token = RelayToken::from_bytes(&token_bytes)?;
-        let bind_pkt = RelayBindPacket {
-            is_host: true,
-            token,
-        };
-        socket.send_to(&bind_pkt.encode(), peer_addr).await?;
-        info!(session_id, %peer_addr, "host bound to authenticated UDP relay fallback");
+        socket.send_to(&bind_bytes, relay_addr).await?;
+        bound_relay = true;
+        info!(session_id, %relay_addr, "host bound to authenticated UDP relay fallback");
     } else {
         info!(session_id, %peer_addr, rtt_ms = route.rtt_ms, "host established direct IPv4 P2P route!");
     }
 
-    // 2. Complete 1-RTT E2EE handshake (Ed25519 signed + X25519 forward-secret ChaCha20-Poly1305).
+    // 2. Complete 1-RTT E2EE handshake:
+    //    - Still echoes late PunchPings so peer converges on direct P2P
+    //    - Automatically binds Relay after 1.2s if direct HandshakeInit hasn't arrived (100% anti-split-brain!)
     let mut recv_buf = [0u8; 2048];
+    let hs_deadline = Instant::now() + Duration::from_secs(7);
+    let rescue_at = Instant::now() + Duration::from_millis(1200);
     let mut crypto = loop {
-        let (n, src) = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut recv_buf)).await??;
-        if src != peer_addr && route.kind != CandidateKind::Relay {
-            continue;
+        if !bound_relay && Instant::now() >= rescue_at {
+            let _ = socket.send_to(&bind_bytes, relay_addr).await;
+            bound_relay = true;
+            info!(session_id, %relay_addr, "host enabled automatic UDP relay rescue");
         }
+        let rem = hs_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("host timed out waiting for viewer HandshakeInit".into());
+        }
+        let step = rem.min(Duration::from_millis(300));
+        let Ok(Ok((n, src))) = tokio::time::timeout(step, socket.recv_from(&mut recv_buf)).await else {
+            if bound_relay {
+                let _ = socket.send_to(&bind_bytes, relay_addr).await;
+            }
+            continue;
+        };
         if let Ok(pkt) = WirePacket::decode_plain(&recv_buf[..n]) {
-            if pkt.header.msg_type == MsgType::HandshakeInit && pkt.header.session_id == session_id {
-                let init = HandshakeInit::decode(&pkt.payload)?;
-                let (resp, session_crypto) = host_accept_handshake(session_id, &identity, &init)?;
-                let resp_pkt = WirePacket::new(
-                    PacketHeader::new(
-                        MsgType::HandshakeResp,
-                        PacketFlags::NONE,
-                        session_id,
-                        1,
-                        0,
-                        1,
-                        0,
-                    ),
-                    resp.encode(),
-                );
-                socket.send_to(&resp_pkt.encode_plain()?, peer_addr).await?;
-                break session_crypto;
+            match pkt.header.msg_type {
+                MsgType::PunchPing if pkt.header.session_id == session_id => {
+                    if let Ok(ping) = PunchPacket::decode(&pkt.payload) {
+                        if ping.verify(&punch_key) {
+                            let pong = WirePacket::new(
+                                PacketHeader::new(MsgType::PunchPong, PacketFlags::NONE, session_id, 0, 0, 1, 0),
+                                ping.encode(),
+                            );
+                            if let Ok(raw) = pong.encode_plain() {
+                                let _ = socket.send_to(&raw, src).await;
+                            }
+                        }
+                    }
+                }
+                MsgType::HandshakeInit if pkt.header.session_id == session_id => {
+                    peer_addr = src;
+                    let init = HandshakeInit::decode(&pkt.payload)?;
+                    let (resp, session_crypto) = host_accept_handshake(session_id, &identity, &init)?;
+                    let resp_pkt = WirePacket::new(
+                        PacketHeader::new(
+                            MsgType::HandshakeResp,
+                            PacketFlags::NONE,
+                            session_id,
+                            1,
+                            0,
+                            1,
+                            0,
+                        ),
+                        resp.encode(),
+                    );
+                    socket.send_to(&resp_pkt.encode_plain()?, peer_addr).await?;
+                    break session_crypto;
+                }
+                _ => {}
             }
         }
     };
@@ -373,6 +410,7 @@ async fn handle_host_udp_session(
     };
     let mut injector = create_native_injector().unwrap_or_else(|_| Box::new(NoopInjector));
     let mut encoder: Option<(u16, u16, Box<dyn velodesk_codec::VideoEncoder>)> = None;
+    let mut last_captured: Option<velodesk_capture::CapturedFrame> = None;
     let mut force_next_idr = true;
     let mut ltr_counter: u16 = 1;
     let start = Instant::now();
@@ -412,7 +450,8 @@ async fn handle_host_udp_session(
         let _ = session.tick(now_ms);
 
         // Capture next desktop frame (non-blocking 4ms poll; handles Winlogon desktop switch cleanly!).
-        let captured = match capturer.next_frame(Duration::from_millis(4)) {
+        let poll_ms = if last_captured.is_none() { 25 } else { 4 };
+        let captured = match capturer.next_frame(Duration::from_millis(poll_ms)) {
             Ok(opt) => opt,
             Err(CaptureError::DesktopSwitched) => {
                 info!(session_id, "active desktop switched (lock screen <-> desktop); reinitializing capturer");
@@ -425,21 +464,31 @@ async fn handle_host_udp_session(
             Err(_) => None,
         };
 
-        let (is_dirty, dirty_ratio) = match &captured {
-            Some(f) => (true, f.dirty_area_ratio()),
-            None => (false, 0.0),
+        let is_dirty = captured.is_some();
+        let dirty_ratio = captured.as_ref().map_or(0.0, |f| f.dirty_area_ratio());
+        if let Some(f) = captured {
+            last_captured = Some(f);
+        }
+
+        let action = if force_next_idr && last_captured.is_some() {
+            FrameAction::EncodeNormal {
+                target_bps: session.abr().current_bps(),
+                target_fps: session.abr().current_fps(),
+                fec_ratio_permille: (session.abr().current_fec_ratio() * 1000.0) as u16,
+            }
+        } else {
+            session.abr_mut().decide_frame(is_dirty, dirty_ratio, now_ms)
         };
 
-        match session.abr_mut().decide_frame(is_dirty, dirty_ratio, now_ms) {
+        match action {
             FrameAction::Skip => {}
             FrameAction::EncodeNormal { target_bps, .. }
             | FrameAction::EncodeRefinement {
                 refinement_bps: target_bps,
                 ..
             } => {
-                if let Some(frame) = captured {
-                    let is_refinement = !is_dirty;
-                    // Recreate hardware encoder if monitor resolution changed.
+                if let Some(frame) = last_captured.as_ref() {
+                    let is_refinement = !is_dirty && !force_next_idr;
                     let need_recreate = encoder
                         .as_ref()
                         .is_none_or(|(w, h, _)| *w != frame.width || *h != frame.height);
@@ -484,7 +533,7 @@ async fn handle_host_udp_session(
                                 height: frame.height,
                                 ltr_mark_id: ltr_mark,
                                 ltr_ref_id: 0,
-                                dirty_rects: frame.dirty_rects,
+                                dirty_rects: frame.dirty_rects.clone(),
                                 bitstream: encoded.bitstream,
                             };
                             let _ = session.send_video_frame(&payload, flags, now_ms);

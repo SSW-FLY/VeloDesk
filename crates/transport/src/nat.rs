@@ -216,7 +216,10 @@ pub struct SelectedRoute {
 
 /// Performs parallel IPv4 LAN + STUN Reflexive UDP hole punching over the reused `socket`.
 /// Both peers call this simultaneously after exchanging their candidate lists via signaling.
-/// If direct P2P does not succeed within `p2p_race_budget`, immediately falls back to `relay_fallback`.
+///
+/// Symmetric termination: once a peer receives its own `PunchPong`, it continues echoing
+/// incoming `PunchPing` packets for a 150ms grace window so the remote peer is guaranteed
+/// to also converge on the exact same direct P2P route (eliminating split-brain P2P/Relay!).
 pub async fn race_udp_hole_punch(
     socket: Arc<UdpSocket>,
     session_id: u32,
@@ -237,30 +240,48 @@ pub async fn race_udp_hole_punch(
         .collect();
     direct_candidates.sort_by_key(|c| std::cmp::Reverse(c.priority));
 
-    while start.elapsed() < p2p_race_budget {
+    let mut winner: Option<(SelectedRoute, Instant)> = None;
+    let mut echoed_pong_to_winner = false;
+
+    loop {
+        if let Some((route, won_at)) = winner {
+            // Once we've both won AND echoed a PunchPong back (or 150ms grace elapsed), lock route!
+            let grace = if echoed_pong_to_winner {
+                Duration::from_millis(40)
+            } else {
+                Duration::from_millis(160)
+            };
+            if won_at.elapsed() >= grace {
+                return Ok(route);
+            }
+        } else if start.elapsed() >= p2p_race_budget {
+            break;
+        }
+
         tokio::select! {
             _ = punch_interval.tick() => {
-                for cand in &direct_candidates {
-                    let nonce = rand::thread_rng().next_u64();
-                    let punch = PunchPacket::new(&punch_key, session_id, nonce);
-                    let pkt = WirePacket::new(
-                        PacketHeader::new(MsgType::PunchPing, PacketFlags::NONE, session_id, 0, 0, 1, 0),
-                        punch.encode(),
-                    );
-                    if let Ok(raw) = pkt.encode_plain() {
-                        let _ = socket.send_to(&raw, cand.addr).await;
-                        sent_nonces.insert(nonce, (cand.addr, cand.kind, Instant::now()));
+                if winner.is_none() {
+                    for cand in &direct_candidates {
+                        let nonce = rand::thread_rng().next_u64();
+                        let punch = PunchPacket::new(&punch_key, session_id, nonce);
+                        let pkt = WirePacket::new(
+                            PacketHeader::new(MsgType::PunchPing, PacketFlags::NONE, session_id, 0, 0, 1, 0),
+                            punch.encode(),
+                        );
+                        if let Ok(raw) = pkt.encode_plain() {
+                            let _ = socket.send_to(&raw, cand.addr).await;
+                            sent_nonces.insert(nonce, (cand.addr, cand.kind, Instant::now()));
+                        }
                     }
                 }
             }
-            recv = tokio::time::timeout(Duration::from_millis(40), socket.recv_from(&mut recv_buf)) => {
+            recv = tokio::time::timeout(Duration::from_millis(30), socket.recv_from(&mut recv_buf)) => {
                 if let Ok(Ok((n, src))) = recv {
                     if let Ok(pkt) = WirePacket::decode_plain(&recv_buf[..n]) {
                         match pkt.header.msg_type {
                             MsgType::PunchPing => {
                                 if let Ok(ping) = PunchPacket::decode(&pkt.payload) {
                                     if ping.session_id == session_id && ping.verify(&punch_key) {
-                                        // Echo authenticated PunchPong straight back to open peer's NAT!
                                         let pong = WirePacket::new(
                                             PacketHeader::new(MsgType::PunchPong, PacketFlags::NONE, session_id, 0, 0, 1, 0),
                                             ping.encode(),
@@ -268,22 +289,44 @@ pub async fn race_udp_hole_punch(
                                         if let Ok(raw) = pong.encode_plain() {
                                             let _ = socket.send_to(&raw, src).await;
                                         }
-                                    }
-                                }
-                            }
-                            MsgType::PunchPong => {
-                                if let Ok(pong) = PunchPacket::decode(&pkt.payload) {
-                                    if pong.session_id == session_id && pong.verify(&punch_key) {
-                                        if let Some((_, kind, sent_at)) = sent_nonces.get(&pong.nonce) {
-                                            let rtt_ms = sent_at.elapsed().as_millis().min(u16::MAX as u128) as u16;
-                                            return Ok(SelectedRoute {
-                                                peer_addr: src,
-                                                kind: *kind,
-                                                rtt_ms,
-                                            });
+                                        if let Some((route, _)) = winner {
+                                            if route.peer_addr == src {
+                                                echoed_pong_to_winner = true;
+                                            }
                                         }
                                     }
                                 }
+                            }
+                            MsgType::PunchPong if winner.is_none() => {
+                                if let Ok(pong) = PunchPacket::decode(&pkt.payload) {
+                                    if pong.session_id == session_id && pong.verify(&punch_key) {
+                                        if let Some((_, kind, sent_at)) =
+                                            sent_nonces.get(&pong.nonce)
+                                        {
+                                            let rtt_ms = sent_at
+                                                .elapsed()
+                                                .as_millis()
+                                                .min(u16::MAX as u128)
+                                                as u16;
+                                            winner = Some((
+                                                SelectedRoute {
+                                                    peer_addr: src,
+                                                    kind: *kind,
+                                                    rtt_ms,
+                                                },
+                                                Instant::now(),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            MsgType::HandshakeInit if pkt.header.session_id == session_id => {
+                                // Remote viewer already won P2P and began E2EE handshake!
+                                return Ok(SelectedRoute {
+                                    peer_addr: src,
+                                    kind: CandidateKind::StunReflexive,
+                                    rtt_ms: 5,
+                                });
                             }
                             _ => {}
                         }

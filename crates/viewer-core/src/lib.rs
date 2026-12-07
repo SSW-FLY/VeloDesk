@@ -183,41 +183,45 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
         punch_key,
         &host_candidates,
         Some(relay_addr),
-        Duration::from_millis(800),
+        Duration::from_millis(900),
     )
     .await
     .map_err(|e| ViewerError::Transport(e.to_string()))?;
 
-    let peer_addr = route.peer_addr;
-    let route_label = match route.kind {
+    let mut peer_addr = route.peer_addr;
+    let mut route_label = match route.kind {
         CandidateKind::Lan => "LAN P2P",
         CandidateKind::StunReflexive | CandidateKind::UpnpMapped => "IPv4 P2P",
         CandidateKind::Relay => "Relay",
     }
     .to_string();
 
+    let token_bytes = hex::decode(&relay_token_hex)
+        .map_err(|e| ViewerError::Transport(e.to_string()))?;
+    let relay_token = RelayToken::from_bytes(&token_bytes)
+        .map_err(|e| ViewerError::Transport(e.to_string()))?;
+    let bind_bytes = RelayBindPacket {
+        is_host: false,
+        token: relay_token,
+    }
+    .encode();
+
     if route.kind == CandidateKind::Relay {
-        let token_bytes = hex::decode(&relay_token_hex)
-            .map_err(|e| ViewerError::Transport(e.to_string()))?;
-        let token = RelayToken::from_bytes(&token_bytes)
-            .map_err(|e| ViewerError::Transport(e.to_string()))?;
-        let bind_pkt = RelayBindPacket {
-            is_host: false,
-            token,
-        };
         socket
-            .send_to(&bind_pkt.encode(), peer_addr)
+            .send_to(&bind_bytes, relay_addr)
             .await
             .map_err(|e| ViewerError::Transport(e.to_string()))?;
     }
 
     // 4. Perform 1-RTT E2EE Handshake (verifies Host's Ed25519 identity pubkey!).
+    //    Retries across 4.2s and auto-rescues via Relay if direct path is blocked asymmetrically.
     let host_pubkey: [u8; 32] = hex::decode(&host_pubkey_hex)
         .map_err(|e| ViewerError::Transport(e.to_string()))?
         .try_into()
         .map_err(|_| ViewerError::Transport("invalid host pubkey".into()))?;
 
     let (hs, init) = ViewerHandshake::start(session_id);
+    let mut hs = Some(hs);
     let init_pkt = WirePacket::new(
         PacketHeader::new(MsgType::HandshakeInit, PacketFlags::NONE, session_id, 1, 0, 1, 0),
         init.encode(),
@@ -229,26 +233,48 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
     let mut recv_buf = [0u8; 2048];
     let mut crypto = {
         let mut res = None;
-        for _ in 0..5 {
+        for attempt in 0..12 {
+            // If direct P2P handshake got no reply after 4 attempts (~1.4s), seamlessly switch to Relay!
+            if attempt == 4 && peer_addr != relay_addr {
+                peer_addr = relay_addr;
+                route_label = "Relay".into();
+                let _ = socket.send_to(&bind_bytes, relay_addr).await;
+            }
+            if peer_addr == relay_addr {
+                let _ = socket.send_to(&bind_bytes, relay_addr).await;
+            }
             socket
                 .send_to(&init_wire, peer_addr)
                 .await
                 .map_err(|e| ViewerError::Transport(e.to_string()))?;
-            if let Ok(Ok((n, _))) =
-                tokio::time::timeout(Duration::from_millis(400), socket.recv_from(&mut recv_buf))
-                    .await
-            {
+            let step_deadline = Instant::now() + Duration::from_millis(350);
+            while Instant::now() < step_deadline {
+                let rem = step_deadline.saturating_duration_since(Instant::now());
+                let Ok(Ok((n, src))) =
+                    tokio::time::timeout(rem, socket.recv_from(&mut recv_buf)).await
+                else {
+                    break;
+                };
                 if let Ok(pkt) = WirePacket::decode_plain(&recv_buf[..n]) {
-                    if pkt.header.msg_type == MsgType::HandshakeResp {
+                    if pkt.header.msg_type == MsgType::HandshakeResp
+                        && pkt.header.session_id == session_id
+                    {
                         let resp = HandshakeResp::decode(&pkt.payload)
                             .map_err(|e| ViewerError::Transport(e.to_string()))?;
-                        res = Some(
-                            hs.finish(&resp, &host_pubkey)
-                                .map_err(|e| ViewerError::Transport(e.to_string()))?,
-                        );
+                        peer_addr = src;
+                        if let Some(pending_hs) = hs.take() {
+                            res = Some(
+                                pending_hs
+                                    .finish(&resp, &host_pubkey)
+                                    .map_err(|e| ViewerError::Transport(e.to_string()))?,
+                            );
+                        }
                         break;
                     }
                 }
+            }
+            if res.is_some() {
+                break;
             }
         }
         res.ok_or_else(|| ViewerError::Transport("E2EE handshake timed out".into()))?
