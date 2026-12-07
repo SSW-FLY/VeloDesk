@@ -3,8 +3,11 @@ const { invoke, Channel } = window.__TAURI__.core;
 let showTempPw = false;
 let currentTempPw = "";
 let telemetryTimer = null;
+let hudIdleTimer = null;
 let glCtx = null;
 let glTex = null;
+
+const $ = (id) => document.getElementById(id);
 
 // --- WebGL2 Zero-Copy BGRA->RGBA GPU Renderer ---
 function initWebGL(canvas) {
@@ -71,7 +74,7 @@ function renderBgraFrame(rawBytes) {
   const pixels = bytes.subarray(4);
   if (pixels.byteLength < w * h * 4) return;
 
-  const canvas = document.getElementById("remote-canvas");
+  const canvas = $("remote-canvas");
   if (!glCtx) glCtx = initWebGL(canvas);
   if (!glCtx) return;
 
@@ -85,20 +88,41 @@ function renderBgraFrame(rawBytes) {
   glCtx.drawArrays(glCtx.TRIANGLE_STRIP, 0, 4);
 }
 
+// --- Toast Feedback ---
+function toast(message, kind = "ok") {
+  const host = $("toast-host");
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = message;
+  host.appendChild(el);
+  setTimeout(() => {
+    el.classList.add("leaving");
+    setTimeout(() => el.remove(), 200);
+  }, 2400);
+}
+
 // --- Host State Polling ---
+const QUALITY_LABEL = {
+  ultra_smooth: "极速流畅",
+  crisp_office: "高清办公",
+  low_bandwidth: "省流模式",
+};
+
 async function refreshHostState() {
   try {
     const st = await invoke("get_host_state");
-    document.getElementById("my-device-id").textContent = st.device_id;
+    $("my-device-id").textContent = st.device_id;
     currentTempPw = st.temp_password;
-    document.getElementById("my-temp-pw").textContent = showTempPw ? currentTempPw : "••••••";
-    document.getElementById("os-badge").textContent = st.os_name === "macos" ? "macOS" : "Windows";
-    document.getElementById("perm-pw-status").textContent = st.has_permanent_password
-      ? "已启用 (锁屏可连)"
-      : "未设置";
+    $("my-temp-pw").textContent = showTempPw ? currentTempPw : "••••••";
+    $("os-badge").textContent = st.os_name === "macos" ? "macOS" : "Windows";
 
-    const dot = document.getElementById("online-dot");
-    const txt = document.getElementById("online-text");
+    const permStatus = $("perm-pw-status");
+    permStatus.textContent = st.has_permanent_password ? "已启用" : "未设置";
+    permStatus.classList.toggle("on", st.has_permanent_password);
+    $("quality-label").textContent = QUALITY_LABEL[st.quality_preset] || "—";
+
+    const dot = $("online-dot");
+    const txt = $("online-text");
     if (st.online) {
       dot.classList.add("online");
       txt.textContent = "已上线 · 公网就绪";
@@ -107,14 +131,14 @@ async function refreshHostState() {
       txt.textContent = st.last_error ? "信令重连中..." : "正在连接信令...";
     }
 
-    const sigEl = document.getElementById("input-signaling");
+    const sigEl = $("input-signaling");
     if (!sigEl.value) {
       sigEl.value = st.signaling_url;
-      document.getElementById("input-stun").value = st.stun_server;
-      document.getElementById("select-quality").value = st.quality_preset;
+      $("input-stun").value = st.stun_server;
+      $("select-quality").value = st.quality_preset;
     }
 
-    const permBanner = document.getElementById("perm-banner");
+    const permBanner = $("perm-banner");
     if (st.os_name === "macos" && (!st.screen_permission || !st.accessibility_permission)) {
       permBanner.classList.remove("hidden");
     } else {
@@ -141,25 +165,276 @@ function saveRecent(id, alias) {
   renderRecents();
 }
 
+function removeRecent(id) {
+  const list = loadRecents().filter((r) => r.id !== id);
+  localStorage.setItem("velodesk_recents", JSON.stringify(list));
+  renderRecents();
+}
+
+function fillRemoteForm(item) {
+  $("remote-id").value = item.id;
+  $("remote-alias").value = item.alias;
+  $("remote-pw").focus();
+}
+
 function renderRecents() {
-  const box = document.getElementById("recent-list");
+  const box = $("recent-list");
   const list = loadRecents();
+  box.innerHTML = "";
+  $("recent-count").textContent = list.length ? String(list.length) : "";
+
   if (!list.length) {
-    box.innerHTML = '<span class="muted">暂无连接记录</span>';
+    const empty = document.createElement("p");
+    empty.className = "recent-empty";
+    empty.textContent = "连接成功过的设备会出现在这里。";
+    box.appendChild(empty);
     return;
   }
-  box.innerHTML = "";
+
   for (const item of list) {
     const el = document.createElement("div");
     el.className = "recent-item";
-    el.innerHTML = `<div><strong>${item.alias}</strong><div class="muted">${item.id}</div></div><span class="badge accent">填入</span>`;
-    el.onclick = () => {
-      document.getElementById("remote-id").value = item.id;
-      document.getElementById("remote-alias").value = item.alias;
-      document.getElementById("remote-pw").focus();
+
+    const alias = document.createElement("span");
+    alias.className = "recent-alias";
+    alias.textContent = item.alias;
+
+    const code = document.createElement("span");
+    code.className = "recent-id";
+    code.textContent = item.id;
+
+    const go = document.createElement("button");
+    go.className = "recent-go";
+    go.title = "填入设备码";
+    go.setAttribute("aria-label", `填入 ${item.alias} 的设备码`);
+    go.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg>';
+    go.onclick = (ev) => {
+      ev.stopPropagation();
+      fillRemoteForm(item);
     };
+
+    const remove = document.createElement("button");
+    remove.className = "recent-remove";
+    remove.title = "从列表中移除";
+    remove.setAttribute("aria-label", `移除 ${item.alias}`);
+    remove.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>';
+    remove.onclick = (ev) => {
+      ev.stopPropagation();
+      removeRecent(item.id);
+    };
+
+    el.append(alias, code, go, remove);
+    el.onclick = () => fillRemoteForm(item);
     box.appendChild(el);
   }
+}
+
+// --- Settings Drawer ---
+function setDrawerOpen(open) {
+  $("settings-drawer").classList.toggle("open", open);
+  $("settings-backdrop").classList.toggle("open", open);
+  $("settings-drawer").setAttribute("aria-hidden", String(!open));
+  $("settings-backdrop").setAttribute("aria-hidden", String(!open));
+  if (open) $("input-signaling").focus();
+}
+
+$("btn-open-settings").onclick = () => setDrawerOpen(true);
+$("quality-summary").onclick = () => setDrawerOpen(true);
+$("btn-close-settings").onclick = () => setDrawerOpen(false);
+$("settings-backdrop").onclick = () => setDrawerOpen(false);
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && $("settings-drawer").classList.contains("open")) {
+    setDrawerOpen(false);
+  }
+});
+
+// --- Device Code Formatting (9 digits -> "382 910 465") ---
+const remoteIdInput = $("remote-id");
+remoteIdInput.addEventListener("input", () => {
+  const digits = remoteIdInput.value.replace(/\D/g, "").slice(0, 9);
+  const groups = digits.match(/.{1,3}/g) || [];
+  remoteIdInput.value = groups.join(" ");
+  remoteIdInput.classList.remove("invalid");
+  $("connect-error").textContent = "";
+});
+
+// --- Host Credential Actions ---
+$("btn-copy-id").onclick = async () => {
+  const code = $("my-device-id").textContent.trim();
+  try {
+    await navigator.clipboard.writeText(code);
+    toast(`设备码已复制：${code}`);
+  } catch {
+    toast("复制失败，请手动选中设备码复制", "err");
+  }
+};
+
+const EYE_OPEN =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" /><circle cx="12" cy="12" r="3" /></svg>';
+const EYE_OFF =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4l16 16" /><path d="M9.9 5.8A9.6 9.6 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a17 17 0 0 1-3.2 4.1M6.4 7.9A16.7 16.7 0 0 0 2.5 12s3.5 6.5 9.5 6.5c1.3 0 2.5-.3 3.6-.8" /><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" /></svg>';
+
+function renderTempPw() {
+  $("my-temp-pw").textContent = showTempPw ? currentTempPw : "••••••";
+  const btn = $("btn-toggle-pw");
+  btn.innerHTML = showTempPw ? EYE_OFF : EYE_OPEN;
+  btn.title = showTempPw ? "隐藏临时密码" : "显示临时密码";
+  btn.setAttribute("aria-label", btn.title);
+}
+
+$("btn-toggle-pw").onclick = () => {
+  showTempPw = !showTempPw;
+  renderTempPw();
+};
+
+$("btn-rotate-pw").onclick = async () => {
+  try {
+    currentTempPw = await invoke("rotate_temp_password");
+    renderTempPw();
+    toast("临时密码已更换");
+  } catch (e) {
+    toast(String(e), "err");
+  }
+};
+
+$("btn-save-perm-pw").onclick = async () => {
+  const input = $("input-perm-pw");
+  const pw = input.value;
+  if (!pw) {
+    toast("请输入要设置的固定安全密码", "err");
+    input.focus();
+    return;
+  }
+  try {
+    await invoke("set_permanent_password", { password: pw });
+    input.value = "";
+    await refreshHostState();
+    toast("固定安全密码已保存");
+  } catch (e) {
+    toast(String(e), "err");
+  }
+};
+
+$("btn-save-server").onclick = async () => {
+  try {
+    await invoke("update_server_config", {
+      signalingUrl: $("input-signaling").value.trim(),
+      stunServer: $("input-stun").value.trim(),
+      qualityPreset: $("select-quality").value,
+    });
+    await refreshHostState();
+    setDrawerOpen(false);
+    toast("服务器与画质设置已保存");
+  } catch (e) {
+    toast(String(e), "err");
+  }
+};
+
+$("btn-grant-perm").onclick = async () => {
+  try {
+    await invoke("request_os_permissions");
+  } catch (e) {
+    toast(String(e), "err");
+  }
+  setTimeout(refreshHostState, 1500);
+};
+
+$("btn-clear-recent").onclick = () => {
+  localStorage.removeItem("velodesk_recents");
+  renderRecents();
+  toast("常用设备已清空");
+};
+
+// --- Connect Flow ---
+function setConnectLoading(loading) {
+  const btn = $("btn-connect");
+  btn.classList.toggle("is-loading", loading);
+  btn.disabled = loading;
+  btn.querySelector(".btn-label").textContent = loading ? "正在建立加密通道..." : "立即连接";
+}
+
+$("connect-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+
+  const id = remoteIdInput.value.trim();
+  const pw = $("remote-pw").value;
+  const alias = $("remote-alias").value.trim();
+  const errEl = $("connect-error");
+  errEl.textContent = "";
+
+  if (id.replace(/\D/g, "").length !== 9) {
+    remoteIdInput.classList.add("invalid");
+    errEl.textContent = "请输入完整的 9 位设备码";
+    remoteIdInput.focus();
+    return;
+  }
+
+  const frameChannel = new Channel();
+  frameChannel.onmessage = (raw) => renderBgraFrame(raw);
+
+  setConnectLoading(true);
+  try {
+    await invoke("connect_remote", {
+      targetDeviceId: id,
+      password: pw,
+      onFrame: frameChannel,
+    });
+    saveRecent(id, alias);
+    $("dashboard").classList.add("hidden");
+    $("viewport").classList.remove("hidden");
+    $("remote-canvas").focus();
+    wakeHud();
+
+    telemetryTimer = setInterval(async () => {
+      try {
+        const t = await invoke("get_telemetry");
+        $("hud-route").textContent = t.route;
+        $("hud-rtt").textContent = `${t.rtt_ms} ms`;
+        $("hud-fps").textContent = `${t.fps.toFixed(0)} fps`;
+        $("hud-bitrate").textContent = `${t.bitrate_mbps.toFixed(1)} Mbps`;
+        $("hud-codec").textContent = t.codec;
+        $("hud-bar").dataset.quality = t.rtt_ms > 160 ? "bad" : t.rtt_ms > 70 ? "warn" : "good";
+      } catch (e) {
+        console.error(e);
+      }
+    }, 1000);
+  } catch (e) {
+    errEl.textContent = String(e);
+  } finally {
+    setConnectLoading(false);
+  }
+});
+
+$("btn-disconnect").onclick = async () => {
+  if (telemetryTimer) clearInterval(telemetryTimer);
+  telemetryTimer = null;
+  await invoke("disconnect_remote");
+  $("viewport").classList.add("hidden");
+  $("dashboard").classList.remove("hidden");
+  $("hud-bar").classList.remove("idle");
+};
+
+$("btn-cad").onclick = () =>
+  invoke("send_special_action", { action: "ctrl_alt_del" });
+
+$("btn-fullscreen").onclick = () => {
+  if (!document.fullscreenElement) {
+    document.documentElement.requestFullscreen();
+  } else {
+    document.exitFullscreen();
+  }
+};
+
+document.addEventListener("fullscreenchange", () => {
+  $("btn-fullscreen").textContent = document.fullscreenElement ? "退出全屏" : "全屏";
+});
+
+// --- HUD Auto-Hide: 静止 3.5 秒后淡出，移动鼠标即恢复 ---
+function wakeHud() {
+  const hud = $("hud-bar");
+  hud.classList.remove("idle");
+  if (hudIdleTimer) clearTimeout(hudIdleTimer);
+  hudIdleTimer = setTimeout(() => hud.classList.add("idle"), 3500);
 }
 
 // --- Browser KeyboardEvent.code -> USB HID Usage ID ---
@@ -186,103 +461,10 @@ function getModMask(ev) {
   );
 }
 
-// --- Wire Up UI Events ---
-document.getElementById("btn-copy-id").onclick = () => {
-  navigator.clipboard.writeText(document.getElementById("my-device-id").textContent);
-};
-
-document.getElementById("btn-toggle-pw").onclick = (e) => {
-  showTempPw = !showTempPw;
-  e.target.textContent = showTempPw ? "隐藏" : "显示";
-  document.getElementById("my-temp-pw").textContent = showTempPw ? currentTempPw : "••••••";
-};
-
-document.getElementById("btn-rotate-pw").onclick = async () => {
-  currentTempPw = await invoke("rotate_temp_password");
-  document.getElementById("my-temp-pw").textContent = showTempPw ? currentTempPw : "••••••";
-};
-
-document.getElementById("btn-save-perm-pw").onclick = async () => {
-  const pw = document.getElementById("input-perm-pw").value;
-  await invoke("set_permanent_password", { password: pw });
-  document.getElementById("input-perm-pw").value = "";
-  refreshHostState();
-};
-
-document.getElementById("btn-save-server").onclick = async () => {
-  await invoke("update_server_config", {
-    signalingUrl: document.getElementById("input-signaling").value.trim(),
-    stunServer: document.getElementById("input-stun").value.trim(),
-    qualityPreset: document.getElementById("select-quality").value,
-  });
-  refreshHostState();
-};
-
-document.getElementById("btn-grant-perm").onclick = async () => {
-  await invoke("request_os_permissions");
-  setTimeout(refreshHostState, 1500);
-};
-
-document.getElementById("btn-clear-recent").onclick = () => {
-  localStorage.removeItem("velodesk_recents");
-  renderRecents();
-};
-
-document.getElementById("btn-connect").onclick = async () => {
-  const id = document.getElementById("remote-id").value.trim();
-  const pw = document.getElementById("remote-pw").value;
-  const alias = document.getElementById("remote-alias").value.trim();
-  const errEl = document.getElementById("connect-error");
-  errEl.textContent = "";
-
-  const frameChannel = new Channel();
-  frameChannel.onmessage = (raw) => renderBgraFrame(raw);
-
-  try {
-    await invoke("connect_remote", {
-      targetDeviceId: id,
-      password: pw,
-      onFrame: frameChannel,
-    });
-    saveRecent(id, alias);
-    document.getElementById("dashboard").classList.add("hidden");
-    document.getElementById("viewport").classList.remove("hidden");
-    document.getElementById("remote-canvas").focus();
-
-    telemetryTimer = setInterval(async () => {
-      const t = await invoke("get_telemetry");
-      document.getElementById("hud-route").textContent = t.route;
-      document.getElementById("hud-rtt").textContent = `${t.rtt_ms} ms`;
-      document.getElementById("hud-fps").textContent = `${t.fps.toFixed(0)} fps`;
-      document.getElementById("hud-bitrate").textContent = `${t.bitrate_mbps.toFixed(1)} Mbps`;
-      document.getElementById("hud-codec").textContent = t.codec;
-    }, 1000);
-  } catch (e) {
-    errEl.textContent = String(e);
-  }
-};
-
-document.getElementById("btn-disconnect").onclick = async () => {
-  if (telemetryTimer) clearInterval(telemetryTimer);
-  await invoke("disconnect_remote");
-  document.getElementById("viewport").classList.add("hidden");
-  document.getElementById("dashboard").classList.remove("hidden");
-};
-
-document.getElementById("btn-cad").onclick = () =>
-  invoke("send_special_action", { action: "ctrl_alt_del" });
-
-document.getElementById("btn-fullscreen").onclick = () => {
-  if (!document.fullscreenElement) {
-    document.documentElement.requestFullscreen();
-  } else {
-    document.exitFullscreen();
-  }
-};
-
 // --- P0 Mouse / Smooth Scroll / Keyboard Forwarding ---
-const canvas = document.getElementById("remote-canvas");
+const canvas = $("remote-canvas");
 canvas.addEventListener("mousemove", (ev) => {
+  wakeHud();
   const rect = canvas.getBoundingClientRect();
   const xNorm = Math.max(0, Math.min(65535, Math.round(((ev.clientX - rect.left) / rect.width) * 65535)));
   const yNorm = Math.max(0, Math.min(65535, Math.round(((ev.clientY - rect.top) / rect.height) * 65535)));
@@ -321,6 +503,9 @@ canvas.addEventListener("keyup", (ev) => {
     invoke("send_key_event", { scancode: hid, pressed: false, modifiers: getModMask(ev) });
   }
 });
+
+// HUD 本身也要能唤醒（鼠标移到状态条上时不能消失）
+$("hud-bar").addEventListener("mousemove", wakeHud);
 
 renderRecents();
 refreshHostState();
