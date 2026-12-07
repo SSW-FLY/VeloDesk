@@ -20,7 +20,7 @@ use velodesk_protocol::{
     RelayBindPacket, RelayToken, SignalingMessage, VideoCodec, VideoFramePayload, WirePacket,
 };
 use velodesk_transport::{
-    discover_local_lan_candidate, race_udp_hole_punch, stun_discover_reflexive, AbrConfig,
+    discover_local_lan_candidates, race_udp_hole_punch, stun_discover_reflexive, AbrConfig,
     FrameAction, SessionEvent, VeloSession,
 };
 
@@ -156,10 +156,7 @@ pub async fn run_host_supervisor(
                                     let sock = Arc::new(sock);
                                     let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
 
-                                    let mut host_candidates = Vec::new();
-                                    if let Some(lan) = discover_local_lan_candidate(local_port) {
-                                        host_candidates.push(lan);
-                                    }
+                                    let mut host_candidates = discover_local_lan_candidates(local_port);
                                     if let Ok(pub_addr) = stun_discover_reflexive(
                                         &sock,
                                         live.cfg.stun_server,
@@ -173,6 +170,12 @@ pub async fn run_host_supervisor(
                                             priority: 500,
                                         });
                                     }
+                                    info!(
+                                        session_id,
+                                        host_candidates = ?host_candidates.iter().map(|c| c.addr).collect::<Vec<_>>(),
+                                        viewer_candidates = ?peer_candidates.iter().map(|c| c.addr).collect::<Vec<_>>(),
+                                        "gathered ICE candidates for P2P hole punch"
+                                    );
 
                                     let answer = SignalingMessage::SessionAnswer {
                                         session_id,
@@ -257,14 +260,14 @@ async fn handle_host_udp_session(
         .try_into()
         .map_err(|_| "invalid punch_key_hex")?;
 
-    // 1. Race IPv4 P2P UDP hole punching for 900ms; fall back seamlessly to authenticated Relay!
+    // 1. Race IPv4 LAN + STUN P2P UDP hole punching for 1200ms; fall back seamlessly to authenticated Relay!
     let route = race_udp_hole_punch(
         socket.clone(),
         session_id,
         punch_key,
         &viewer_candidates,
         Some(relay_addr),
-        Duration::from_millis(900),
+        Duration::from_millis(1200),
     )
     .await?;
 

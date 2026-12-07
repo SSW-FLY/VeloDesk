@@ -16,7 +16,7 @@ use velodesk_protocol::{
     VideoCodec, ViewerHandshake, WirePacket,
 };
 use velodesk_transport::{
-    discover_local_lan_candidate, race_udp_hole_punch, stun_discover_reflexive, AbrConfig,
+    discover_local_lan_candidates, race_udp_hole_punch, stun_discover_reflexive, AbrConfig,
     SessionEvent, VeloSession,
 };
 
@@ -103,11 +103,8 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
     );
     let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
 
-    // 1. Gather LAN + STUN Reflexive IPv4 candidates on our reused UDP socket.
-    let mut viewer_candidates = Vec::new();
-    if let Some(lan) = discover_local_lan_candidate(local_port) {
-        viewer_candidates.push(lan);
-    }
+    // 1. Gather ALL physical LAN + VPN-mesh + STUN Reflexive IPv4 candidates on our reused UDP socket.
+    let mut viewer_candidates = discover_local_lan_candidates(local_port);
     if let Ok(pub_addr) =
         stun_discover_reflexive(&socket, params.stun_server, Duration::from_millis(800)).await
     {
@@ -117,6 +114,10 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
             priority: 500,
         });
     }
+    info!(
+        viewer_candidates = ?viewer_candidates.iter().map(|c| c.addr).collect::<Vec<_>>(),
+        "gathered viewer ICE candidates"
+    );
 
     // 2. Contact Signaling server to locate target 9-digit DeviceId & exchange ICE candidates.
     let (ws, _) = tokio_tungstenite::connect_async(&params.signaling_url)
@@ -177,13 +178,19 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
         .try_into()
         .map_err(|_| ViewerError::Transport("bad punch_key".into()))?;
 
+    info!(
+        session_id,
+        host_candidates = ?host_candidates.iter().map(|c| c.addr).collect::<Vec<_>>(),
+        "received host ICE candidates; starting UDP hole punch"
+    );
+
     let route = race_udp_hole_punch(
         socket.clone(),
         session_id,
         punch_key,
         &host_candidates,
         Some(relay_addr),
-        Duration::from_millis(900),
+        Duration::from_millis(1200),
     )
     .await
     .map_err(|e| ViewerError::Transport(e.to_string()))?;

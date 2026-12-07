@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -190,20 +190,143 @@ pub async fn stun_discover_reflexive(
     Err(TransportError::Stun("STUN discovery timed out"))
 }
 
-/// Discovers our local LAN IPv4 address for the bound socket (without transmitting packets).
-pub fn discover_local_lan_candidate(bound_port: u16) -> Option<IceCandidate> {
-    let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    // Connecting a UDP socket only consults the OS routing table; zero packets are sent.
-    probe.connect("101.132.112.12:443").ok()?;
-    let local_ip = probe.local_addr().ok()?.ip();
-    if local_ip.is_unspecified() || local_ip.is_loopback() {
-        return None;
+fn is_fake_ip_tun(v4: Ipv4Addr) -> bool {
+    // 198.18.0.0/15 (RFC 2544) is used by Clash/Mihomo/Surge/Sing-box TUN fake-IP adapters.
+    let o = v4.octets();
+    o[0] == 198 && (o[1] == 18 || o[1] == 19)
+}
+
+fn is_rfc1918_private(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
+}
+
+fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_rfc1918_private(v4) && !is_fake_ip_tun(v4),
+        IpAddr::V6(_) => false,
     }
-    Some(IceCandidate {
-        kind: CandidateKind::Lan,
-        addr: SocketAddr::new(local_ip, bound_port),
-        priority: 1000,
-    })
+}
+
+fn is_ignored_local_bridge(iface_name: &str) -> bool {
+    let n = iface_name.to_ascii_lowercase();
+    [
+        "awdl",
+        "llw",
+        "anpi",
+        "docker",
+        "wsl",
+        "vethernet",
+        "vmware",
+        "vbox",
+        "virtualbox",
+        "hyper-v",
+        "loopback",
+    ]
+    .iter()
+    .any(|kw| n.contains(kw))
+}
+
+fn is_virtual_tunnel_iface(iface_name: &str) -> bool {
+    let n = iface_name.to_ascii_lowercase();
+    [
+        "utun",
+        "tun",
+        "tap",
+        "wintun",
+        "clash",
+        "mihomo",
+        "meta",
+        "surge",
+        "sing",
+        "shadow",
+        "vpn",
+        "wg",
+        "wireguard",
+        "tailscale",
+        "zerotier",
+        "bridge",
+    ]
+    .iter()
+    .any(|kw| n.contains(kw))
+}
+
+/// Discovers all usable local IPv4 LAN (and VPN-mesh) candidates for the bound UDP port.
+/// Filters out proxy fake-IP TUN addresses (`198.18.0.0/15`), loopback, link-local, and VM bridges,
+/// and ranks physical Wi-Fi/Ethernet RFC1918 LAN interfaces above VPN tunnels so same-LAN peers
+/// always punch directly in ~1-3ms even while Clash/Surge/VPN proxies are enabled on both hosts!
+pub fn discover_local_lan_candidates(bound_port: u16) -> Vec<IceCandidate> {
+    let mut seen = HashSet::<Ipv4Addr>::new();
+    let mut out = Vec::<IceCandidate>::new();
+
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if iface.is_loopback() || is_ignored_local_bridge(&iface.name) {
+                continue;
+            }
+            let IpAddr::V4(v4) = iface.ip() else {
+                continue;
+            };
+            if v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || is_fake_ip_tun(v4)
+            {
+                continue;
+            }
+            if !seen.insert(v4) {
+                continue;
+            }
+            let priority = if is_virtual_tunnel_iface(&iface.name) {
+                // Keep Tailscale/ZeroTier/WireGuard mesh IPs at medium priority so cross-LAN mesh P2P works.
+                800
+            } else if is_rfc1918_private(v4) {
+                // Physical Ethernet/Wi-Fi LAN gets top priority!
+                1200
+            } else {
+                1100
+            };
+            out.push(IceCandidate {
+                kind: CandidateKind::Lan,
+                addr: SocketAddr::new(IpAddr::V4(v4), bound_port),
+                priority,
+            });
+        }
+    }
+
+    // Fallback to OS routing-table probe if interface enumeration returned nothing.
+    if out.is_empty() {
+        if let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if probe.connect("101.132.112.12:443").is_ok() {
+                if let Ok(addr) = probe.local_addr() {
+                    if let IpAddr::V4(v4) = addr.ip() {
+                        if !v4.is_unspecified()
+                            && !v4.is_loopback()
+                            && !v4.is_link_local()
+                            && !is_fake_ip_tun(v4)
+                        {
+                            out.push(IceCandidate {
+                                kind: CandidateKind::Lan,
+                                addr: SocketAddr::new(IpAddr::V4(v4), bound_port),
+                                priority: 1000,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out.sort_by_key(|c| std::cmp::Reverse(c.priority));
+    out.truncate(8);
+    out
+}
+
+/// Returns the highest-priority local IPv4 LAN candidate (backwards-compatible wrapper).
+pub fn discover_local_lan_candidate(bound_port: u16) -> Option<IceCandidate> {
+    discover_local_lan_candidates(bound_port).into_iter().next()
 }
 
 /// Winning candidate selected by parallel UDP hole punching.
@@ -289,6 +412,31 @@ pub async fn race_udp_hole_punch(
                                         if let Ok(raw) = pong.encode_plain() {
                                             let _ = socket.send_to(&raw, src).await;
                                         }
+                                        // ICE peer-reflexive discovery: immediately learn & probe back any valid sender!
+                                        if !direct_candidates.iter().any(|c| c.addr == src) {
+                                            let kind = if is_lan_ip(src.ip()) {
+                                                CandidateKind::Lan
+                                            } else {
+                                                CandidateKind::StunReflexive
+                                            };
+                                            direct_candidates.push(IceCandidate {
+                                                kind,
+                                                addr: src,
+                                                priority: 1150,
+                                            });
+                                            if winner.is_none() {
+                                                let nonce = rand::thread_rng().next_u64();
+                                                let back_ping = PunchPacket::new(&punch_key, session_id, nonce);
+                                                let back_pkt = WirePacket::new(
+                                                    PacketHeader::new(MsgType::PunchPing, PacketFlags::NONE, session_id, 0, 0, 1, 0),
+                                                    back_ping.encode(),
+                                                );
+                                                if let Ok(raw) = back_pkt.encode_plain() {
+                                                    let _ = socket.send_to(&raw, src).await;
+                                                    sent_nonces.insert(nonce, (src, kind, Instant::now()));
+                                                }
+                                            }
+                                        }
                                         if let Some((route, _)) = winner {
                                             if route.peer_addr == src {
                                                 echoed_pong_to_winner = true;
@@ -297,7 +445,7 @@ pub async fn race_udp_hole_punch(
                                     }
                                 }
                             }
-                            MsgType::PunchPong if winner.is_none() => {
+                            MsgType::PunchPong => {
                                 if let Ok(pong) = PunchPacket::decode(&pkt.payload) {
                                     if pong.session_id == session_id && pong.verify(&punch_key) {
                                         if let Some((_, kind, sent_at)) =
@@ -308,24 +456,38 @@ pub async fn race_udp_hole_punch(
                                                 .as_millis()
                                                 .min(u16::MAX as u128)
                                                 as u16;
-                                            winner = Some((
-                                                SelectedRoute {
-                                                    peer_addr: src,
-                                                    kind: *kind,
-                                                    rtt_ms,
-                                                },
-                                                Instant::now(),
-                                            ));
+                                            let should_take = match winner {
+                                                None => true,
+                                                Some((prev, _)) => {
+                                                    *kind == CandidateKind::Lan
+                                                        && prev.kind != CandidateKind::Lan
+                                                }
+                                            };
+                                            if should_take {
+                                                winner = Some((
+                                                    SelectedRoute {
+                                                        peer_addr: src,
+                                                        kind: *kind,
+                                                        rtt_ms,
+                                                    },
+                                                    Instant::now(),
+                                                ));
+                                            }
                                         }
                                     }
                                 }
                             }
                             MsgType::HandshakeInit if pkt.header.session_id == session_id => {
                                 // Remote viewer already won P2P and began E2EE handshake!
+                                let kind = if is_lan_ip(src.ip()) {
+                                    CandidateKind::Lan
+                                } else {
+                                    CandidateKind::StunReflexive
+                                };
                                 return Ok(SelectedRoute {
                                     peer_addr: src,
-                                    kind: CandidateKind::StunReflexive,
-                                    rtt_ms: 5,
+                                    kind,
+                                    rtt_ms: if kind == CandidateKind::Lan { 2 } else { 5 },
                                 });
                             }
                             _ => {}

@@ -10,8 +10,8 @@ pub use error::{Result, TransportError};
 pub use nack::{LossTracker, RetransmitCache};
 pub use nat::{
     build_stun_binding_request, build_stun_binding_response, discover_local_lan_candidate,
-    parse_stun_binding_request, parse_stun_binding_response, race_udp_hole_punch,
-    stun_discover_reflexive, SelectedRoute,
+    discover_local_lan_candidates, parse_stun_binding_request, parse_stun_binding_response,
+    race_udp_hole_punch, stun_discover_reflexive, SelectedRoute,
 };
 pub use scheduler::{OutboundItem, Priority, PriorityScheduler};
 pub use session::{SessionEvent, SessionStats, VeloSession};
@@ -305,5 +305,23 @@ mod tests {
         assert_eq!(ra.peer_addr, addr_b);
         assert_eq!(rb.peer_addr, addr_a);
         assert_eq!(ra.kind, CandidateKind::StunReflexive);
+    }
+
+    #[test]
+    fn vpn_safe_lan_candidate_discovery_skips_fake_ip_and_loopback() {
+        let cands = discover_local_lan_candidates(54321);
+        for c in &cands {
+            assert_eq!(c.addr.port(), 54321);
+            if let std::net::IpAddr::V4(v4) = c.addr.ip() {
+                assert!(!v4.is_loopback());
+                assert!(!v4.is_link_local());
+                let o = v4.octets();
+                assert!(
+                    !(o[0] == 198 && (o[1] == 18 || o[1] == 19)),
+                    "must filter proxy fake-IP TUN address {v4}"
+                );
+            }
+        }
+        println!("Discovered VPN-safe LAN candidates: {:?}", cands);
     }
 }
