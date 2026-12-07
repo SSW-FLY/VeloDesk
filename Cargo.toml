@@ -28,7 +28,7 @@ velodesk-input = { path = "crates/input" }
 velodesk-host = { path = "crates/host-daemon" }
 velodesk-viewer = { path = "crates/viewer-core" }
 
-blake3 = "1"
+blake3 = { version = "1", features = ["pure"] }
 bytes = "1"
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
@@ -46,7 +46,7 @@ tokio-tungstenite = "0.26"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
-zstd = "0.13"
+lz4_flex = "0.11"
 
 [profile.release]
 opt-level = 3

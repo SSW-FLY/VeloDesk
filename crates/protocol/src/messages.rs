@@ -356,8 +356,7 @@ impl CursorUpdate {
         hasher.update(rgba);
         let h = hasher.finalize();
         let hash = u64::from_be_bytes(h.as_bytes()[0..8].try_into().unwrap());
-        let compressed = zstd::bulk::compress(rgba, 3)
-            .map_err(|e| ProtocolError::Compression(e.to_string()))?;
+        let compressed = lz4_flex::compress_prepend_size(rgba);
         Ok(Self {
             hash,
             visible: true,
@@ -383,10 +382,7 @@ impl CursorUpdate {
         let Some(img) = &self.image else {
             return Ok(None);
         };
-        let max_len = (img.width as usize)
-            .saturating_mul(img.height as usize)
-            .saturating_mul(4);
-        let raw = zstd::bulk::decompress(&img.rgba_zstd, max_len.max(1))
+        let raw = lz4_flex::decompress_size_prepended(&img.rgba_zstd)
             .map_err(|e| ProtocolError::Compression(e.to_string()))?;
         Ok(Some(raw))
     }
@@ -594,8 +590,7 @@ pub struct ClipboardPayload {
 
 impl ClipboardPayload {
     pub fn compress(kind: ClipboardKind, raw: &[u8]) -> Result<Self> {
-        let compressed = zstd::bulk::compress(raw, 3)
-            .map_err(|e| ProtocolError::Compression(e.to_string()))?;
+        let compressed = lz4_flex::compress_prepend_size(raw);
         Ok(Self {
             kind,
             uncompressed_len: raw.len() as u32,
@@ -604,7 +599,7 @@ impl ClipboardPayload {
     }
 
     pub fn decompress(&self) -> Result<Vec<u8>> {
-        zstd::bulk::decompress(&self.zstd_data, (self.uncompressed_len as usize).max(1))
+        lz4_flex::decompress_size_prepended(&self.zstd_data)
             .map_err(|e| ProtocolError::Compression(e.to_string()))
     }
 

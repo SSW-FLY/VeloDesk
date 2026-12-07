@@ -6,7 +6,34 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows release binaries (velodesk-app & velodesk-host)
+        run: cargo build --release -p velodesk-app -p velodesk-host
+      - name: Package Windows Setup.exe via Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc packaging/windows/velodesk.iss
+          Copy-Item target\release\velodesk-app.exe dist\VeloDesk-0.1.0-Windows-Portable.exe
+          Copy-Item target\release\velodesk-host.exe dist\velodesk-host.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VeloDesk-Windows
+          path: |
+            dist/VeloDesk-*-Windows-Setup.exe
+            dist/VeloDesk-*-Windows-Portable.exe
+
   build-macos:
     runs-on: macos-14
     steps:
@@ -18,22 +45,8 @@ jobs:
         run: bash packaging/macos/build_pkg.sh 0.1.0
       - uses: actions/upload-artifact@v4
         with:
-          name: VeloDesk-macOS-pkg
+          name: VeloDesk-macOS
           path: dist/*.pkg
-
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build release binaries
-        run: cargo build --release -p velodesk-app -p velodesk-host
-      - name: Build Windows Setup.exe via Inno Setup
-        run: iscc packaging/windows/velodesk.iss
-      - uses: actions/upload-artifact@v4
-        with:
-          name: VeloDesk-Windows-Setup
-          path: dist/*.exe
 
   build-linux-server:
     runs-on: ubuntu-latest
@@ -48,3 +61,18 @@ jobs:
         with:
           name: VeloDesk-Linux-Server
           path: velodesk-server-linux-x86_64.tar.gz
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos, build-linux-server]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

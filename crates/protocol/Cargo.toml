@@ -14,4 +14,4 @@ reed-solomon-erasure.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 x25519-dalek.workspace = true
-zstd.workspace = true
+lz4_flex.workspace = true
