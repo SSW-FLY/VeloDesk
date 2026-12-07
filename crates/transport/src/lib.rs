@@ -1,0 +1,309 @@
+pub mod abr;
+pub mod error;
+pub mod nack;
+pub mod nat;
+pub mod scheduler;
+pub mod session;
+
+pub use abr::{AbrConfig, AbrController, FrameAction};
+pub use error::{Result, TransportError};
+pub use nack::{LossTracker, RetransmitCache};
+pub use nat::{
+    build_stun_binding_request, build_stun_binding_response, discover_local_lan_candidate,
+    parse_stun_binding_request, parse_stun_binding_response, race_udp_hole_punch,
+    stun_discover_reflexive, SelectedRoute,
+};
+pub use scheduler::{OutboundItem, Priority, PriorityScheduler};
+pub use session::{SessionEvent, SessionStats, VeloSession};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use tokio::net::UdpSocket;
+    use velodesk_protocol::{
+        host_accept_handshake, CandidateKind, ChromaFormat, DeviceIdentity, DirtyRect,
+        FeedbackPacket, IceCandidate, InputEvent, PacketFlags, VideoCodec, VideoFramePayload,
+        ViewerHandshake,
+    };
+
+    use super::*;
+
+    fn make_paired_sessions() -> (VeloSession, VeloSession) {
+        let host_id = DeviceIdentity::generate();
+        let host_pub = host_id.public_key_bytes();
+        let session_id = 0x2026_0001;
+        let (v_hs, init) = ViewerHandshake::start(session_id);
+        let (resp, host_crypto) = host_accept_handshake(session_id, &host_id, &init).unwrap();
+        let viewer_crypto = v_hs.finish(&resp, &host_pub).unwrap();
+        (
+            VeloSession::new(host_crypto, AbrConfig::default()),
+            VeloSession::new(viewer_crypto, AbrConfig::default()),
+        )
+    }
+
+    fn dummy_video_frame(size: usize, ltr_mark_id: u16) -> VideoFramePayload {
+        VideoFramePayload {
+            codec: VideoCodec::H265,
+            chroma: ChromaFormat::Yuv420,
+            width: 2560,
+            height: 1440,
+            ltr_mark_id,
+            ltr_ref_id: 0,
+            dirty_rects: vec![DirtyRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            }],
+            bitstream: Bytes::from((0..size).map(|i| ((i * 31) % 251) as u8).collect::<Vec<_>>()),
+        }
+    }
+
+    #[test]
+    fn p0_control_preempts_p1_video_and_coalesces_mouse_moves() {
+        let (mut host, mut viewer) = make_paired_sessions();
+
+        // Queue a large 30KB video frame (~27 UDP shards on P1).
+        let vf = dummy_video_frame(30_000, 1);
+        host.send_video_frame(&vf, PacketFlags::NONE.with(PacketFlags::KEYFRAME), 100)
+            .unwrap();
+        assert!(host.scheduler().p1_len() > 20);
+
+        // Queue 5 rapid relative mouse moves + 1 click on P0 (should coalesce into 1 move + 1 click!).
+        for _ in 0..5 {
+            host.enqueue_input(InputEvent::MouseMoveRel { dx: 3, dy: -2 });
+        }
+        host.enqueue_input(InputEvent::MouseButton {
+            button: 1,
+            pressed: true,
+        });
+        assert_eq!(host.scheduler().coalesced_mouse_moves, 4);
+        assert_eq!(host.scheduler().p0_len(), 2);
+
+        // Drain first 2 packets: BOTH must be P0 control, preempting all 27 queued P1 video shards!
+        let batch = host.drain_outbound(2, 100).unwrap();
+        assert_eq!(batch[0].0, Priority::P0Control);
+        assert_eq!(batch[1].0, Priority::P0Control);
+
+        let ev0 = viewer.on_datagram(&batch[0].1, 105).unwrap();
+        assert_eq!(
+            ev0,
+            vec![SessionEvent::Input(InputEvent::MouseMoveRel {
+                dx: 15,
+                dy: -10
+            })]
+        );
+        let ev1 = viewer.on_datagram(&batch[1].1, 105).unwrap();
+        assert_eq!(
+            ev1,
+            vec![SessionEvent::Input(InputEvent::MouseButton {
+                button: 1,
+                pressed: true
+            })]
+        );
+    }
+
+    #[test]
+    fn lossy_10_percent_network_recovers_via_fec_and_nack_without_deadlock() {
+        let (mut host, mut viewer) = make_paired_sessions();
+
+        // Step 1: Tell host there is ~5% loss so ABR automatically turns on 20% dynamic FEC!
+        let fb = FeedbackPacket {
+            rtt_ms: 25,
+            delay_gradient_ms: 1,
+            loss_permille: 50,
+            recv_bps: 8_000_000,
+            acked_ltr_id: 0,
+            acked_frame_id: 0,
+        };
+        host.abr_mut().on_feedback(&fb, 100);
+        assert!(host.abr().current_fec_ratio() >= 0.20);
+
+        // Step 2: Send 10 frames of 20KB each under deterministic 10% packet loss.
+        // Because adaptive FEC is 20%, EVERY SINGLE FRAME must recover immediately with 0 NACK wait!
+        let mut t = 200u64;
+        for i in 1..=10u16 {
+            let vf = dummy_video_frame(20_000, i);
+            host.send_video_frame(&vf, PacketFlags::NONE, t).unwrap();
+            let packets = host.drain_outbound(200, t).unwrap();
+            let mut got_frame = false;
+            for (idx, (_, wire)) in packets.into_iter().enumerate() {
+                // Drop every 10th packet (10% packet loss!).
+                if idx % 10 == 2 {
+                    continue;
+                }
+                for ev in viewer.on_datagram(&wire, t + 10).unwrap() {
+                    if let SessionEvent::VideoFrame {
+                        recovered_via_fec,
+                        frame,
+                        ..
+                    } = ev
+                    {
+                        assert!(recovered_via_fec);
+                        assert_eq!(frame.bitstream, vf.bitstream);
+                        got_frame = true;
+                    }
+                }
+            }
+            assert!(got_frame, "frame {i} must recover instantaneously via FEC");
+            t += 16;
+        }
+        assert_eq!(viewer.stats.video_frames_received, 10);
+        assert_eq!(viewer.stats.video_frames_fec_recovered, 10);
+
+        // Step 3: Now simulate heavy burst loss exceeding FEC (> 30% dropped) -> selective NACK recovers!
+        let vf_burst = dummy_video_frame(15_000, 11);
+        host.send_video_frame(&vf_burst, PacketFlags::NONE, t)
+            .unwrap();
+        let packets = host.drain_outbound(200, t).unwrap();
+        // Drop first 6 shards (exceeding parity count).
+        for (_, wire) in packets.into_iter().skip(6) {
+            let _ = viewer.on_datagram(&wire, t + 10).unwrap();
+        }
+        assert_eq!(viewer.stats.video_frames_received, 10);
+
+        // Viewer ticks -> generates selective NACK.
+        viewer.tick(t + 25).unwrap();
+        let viewer_out = viewer.drain_outbound(16, t + 25).unwrap();
+        assert!(viewer.stats.nack_packets_sent >= 1);
+
+        // Host receives NACK -> pulls exact encrypted shards from 200ms cache onto P0!
+        for (_, wire) in viewer_out {
+            let _ = host.on_datagram(&wire, t + 35).unwrap();
+        }
+        assert!(host.stats.nack_retransmits_sent >= 1);
+
+        // Deliver retransmitted shards -> viewer completes frame!
+        let retransmits = host.drain_outbound(32, t + 35).unwrap();
+        let mut recovered_after_nack = false;
+        for (_, wire) in retransmits {
+            for ev in viewer.on_datagram(&wire, t + 45).unwrap() {
+                if let SessionEvent::VideoFrame { frame, .. } = ev {
+                    assert_eq!(frame.bitstream, vf_burst.bitstream);
+                    recovered_after_nack = true;
+                }
+            }
+        }
+        assert!(
+            recovered_after_nack,
+            "selective NACK must recover burst-lost frame"
+        );
+
+        // Step 4: Simulate extreme outage (> 80ms timeout) -> drops stale frame & asks for LTR #11 recovery!
+        let vf_lost = dummy_video_frame(15_000, 12);
+        host.send_video_frame(&vf_lost, PacketFlags::NONE, t + 100)
+            .unwrap();
+        let packets = host.drain_outbound(200, t + 100).unwrap();
+        // Deliver only 1 shard of the frame.
+        let _ = viewer.on_datagram(&packets[0].1, t + 110).unwrap();
+
+        // Advance time by 100ms (> 80ms budget) -> viewer drops stale frame & emits KeyframeReq(LTR #11)!
+        viewer.tick(t + 220).unwrap();
+        assert_eq!(viewer.stats.video_frames_dropped_timeout, 1);
+
+        let mut got_ltr_req = false;
+        for (_, wire) in viewer.drain_outbound(16, t + 220).unwrap() {
+            for ev in host.on_datagram(&wire, t + 230).unwrap() {
+                if let SessionEvent::KeyframeRequested(req) = ev {
+                    assert_eq!(req.preferred_ltr_id, 11);
+                    got_ltr_req = true;
+                }
+            }
+        }
+        assert!(got_ltr_req, "host must receive lightweight LTR recovery request");
+    }
+
+    #[test]
+    fn abr_zero_idle_and_200ms_static_refinement_state_machine() {
+        let mut abr = AbrController::new(AbrConfig::default());
+        assert_eq!(abr.current_fec_ratio(), 0.0); // Zero waste on clean start!
+
+        // Active typing (small dirty area < 3%) -> VFR drops to 30fps.
+        let a1 = abr.decide_frame(true, 0.01, 1000);
+        assert!(matches!(a1, FrameAction::EncodeNormal { target_fps: 30, .. }));
+
+        // Fast scrolling (large dirty area 60%) -> snaps instantly to 60fps.
+        let a2 = abr.decide_frame(true, 0.60, 1016);
+        assert!(matches!(a2, FrameAction::EncodeNormal { target_fps: 60, .. }));
+
+        // Static for 100ms -> skip sending.
+        assert_eq!(abr.decide_frame(false, 0.0, 1116), FrameAction::Skip);
+
+        // Static reaches 200ms -> emits ONE high-clarity refinement frame!
+        assert!(matches!(
+            abr.decide_frame(false, 0.0, 1220),
+            FrameAction::EncodeRefinement { .. }
+        ));
+
+        // After refinement -> 0 kbps silence until screen changes again!
+        assert_eq!(abr.decide_frame(false, 0.0, 1500), FrameAction::Skip);
+        assert_eq!(abr.decide_frame(false, 0.0, 5000), FrameAction::Skip);
+    }
+
+    #[tokio::test]
+    async fn stun_codec_and_dual_peer_udp_hole_punch_over_loopback() {
+        // 1. Verify our minimal RFC 5389 STUN server + client roundtrip on real UDP socket!
+        let stun_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stun_addr = stun_srv.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let (n, src) = stun_srv.recv_from(&mut buf).await.unwrap();
+            let tx_id = parse_stun_binding_request(&buf[..n]).unwrap();
+            let resp = build_stun_binding_response(&tx_id, src);
+            stun_srv.send_to(&resp, src).await.unwrap();
+        });
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mapped = stun_discover_reflexive(&client_sock, stun_addr, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(mapped, client_sock.local_addr().unwrap());
+        srv_task.await.unwrap();
+
+        // 2. Verify two peers simultaneously UDP hole-punching each other over reused sockets!
+        let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+        let punch_key = [0x42u8; 32];
+        let session_id = 777;
+
+        let cands_for_a = vec![IceCandidate {
+            kind: CandidateKind::StunReflexive,
+            addr: addr_b,
+            priority: 500,
+        }];
+        let cands_for_b = vec![IceCandidate {
+            kind: CandidateKind::StunReflexive,
+            addr: addr_a,
+            priority: 500,
+        }];
+
+        let (route_a, route_b) = tokio::join!(
+            race_udp_hole_punch(
+                sock_a,
+                session_id,
+                punch_key,
+                &cands_for_a,
+                None,
+                Duration::from_secs(1)
+            ),
+            race_udp_hole_punch(
+                sock_b,
+                session_id,
+                punch_key,
+                &cands_for_b,
+                None,
+                Duration::from_secs(1)
+            )
+        );
+        let ra = route_a.unwrap();
+        let rb = route_b.unwrap();
+        assert_eq!(ra.peer_addr, addr_b);
+        assert_eq!(rb.peer_addr, addr_a);
+        assert_eq!(ra.kind, CandidateKind::StunReflexive);
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "velodesk-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velodesk-protocol.workspace = true
+velodesk-transport.workspace = true
+velodesk-codec.workspace = true
+velodesk-input.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true

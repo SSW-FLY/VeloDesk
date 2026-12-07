@@ -1,0 +1,19 @@
+[package]
+name = "velodesk-signaling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velodesk-protocol.workspace = true
+blake3.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

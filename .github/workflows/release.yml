@@ -1,0 +1,50 @@
+name: VeloDesk Cross-Platform Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Build macOS .pkg installer
+        run: bash packaging/macos/build_pkg.sh 0.1.0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VeloDesk-macOS-pkg
+          path: dist/*.pkg
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binaries
+        run: cargo build --release -p velodesk-app -p velodesk-host
+      - name: Build Windows Setup.exe via Inno Setup
+        run: iscc packaging/windows/velodesk.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VeloDesk-Windows-Setup
+          path: dist/*.exe
+
+  build-linux-server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Signaling & Relay server binaries
+        run: cargo build --release -p velodesk-signaling -p velodesk-relay
+      - name: Package server tarball
+        run: tar -czf velodesk-server-linux-x86_64.tar.gz -C target/release velodesk-signaling velodesk-relay
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VeloDesk-Linux-Server
+          path: velodesk-server-linux-x86_64.tar.gz

@@ -1,0 +1,15 @@
+[package]
+name = "velodesk-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velodesk-protocol.workspace = true
+velodesk-transport.workspace = true
+blake3.workspace = true
+clap.workspace = true
+hex.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

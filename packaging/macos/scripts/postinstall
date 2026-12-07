@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Runs automatically as root at the end of macOS VeloDesk.pkg installation.
+# Registers LaunchDaemon + LoginWindow/Aqua LaunchAgents for lock-screen login!
+
+HOST_BIN="/Applications/VeloDesk.app/Contents/MacOS/velodesk-host"
+if [ -x "${HOST_BIN}" ]; then
+  "${HOST_BIN}" install-service || true
+fi
+exit 0

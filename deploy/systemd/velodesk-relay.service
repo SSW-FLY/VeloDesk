@@ -1,0 +1,16 @@
+[Unit]
+Description=VeloDesk STUN & Authenticated Blind UDP/TCP Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/velodesk
+EnvironmentFile=/opt/velodesk/velodesk.env
+ExecStart=/opt/velodesk/velodesk-relay
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

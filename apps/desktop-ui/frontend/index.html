@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VeloDesk — 极速高清远程桌面</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="dashboard" class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">V</div>
+        <div>
+          <h1>VeloDesk</h1>
+          <span class="subtitle">UDP 低延迟 · 硬件编解码 · 端到端加密</span>
+        </div>
+      </div>
+      <div class="status-pill" id="online-pill">
+        <span class="dot" id="online-dot"></span>
+        <span id="online-text">正在连接信令...</span>
+      </div>
+    </header>
+
+    <div id="perm-banner" class="perm-banner hidden">
+      <span>需要授权「屏幕录制」与「辅助功能」权限，才能被远程控制与锁屏操作。</span>
+      <button id="btn-grant-perm" class="btn-outline">立即去授权</button>
+    </div>
+
+    <main class="grid">
+      <!-- Left Card: Host (This Device) -->
+      <section class="card">
+        <div class="card-head">
+          <h2>允许控制本机</h2>
+          <span class="badge" id="os-badge">macOS</span>
+        </div>
+
+        <div class="field-block">
+          <label>本机设备码</label>
+          <div class="code-row">
+            <span id="my-device-id" class="device-code">--- --- ---</span>
+            <button id="btn-copy-id" class="btn-ghost" title="复制设备码">复制</button>
+          </div>
+        </div>
+
+        <div class="field-block">
+          <label>临时密码</label>
+          <div class="code-row">
+            <span id="my-temp-pw" class="temp-pw">••••••</span>
+            <div class="btn-group">
+              <button id="btn-toggle-pw" class="btn-ghost">显示</button>
+              <button id="btn-rotate-pw" class="btn-ghost">刷新</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="field-block">
+          <div class="row-between">
+            <label>固定安全密码（锁屏无人值守登录）</label>
+            <span id="perm-pw-status" class="muted">未设置</span>
+          </div>
+          <div class="inline-form">
+            <input id="input-perm-pw" type="password" placeholder="输入新的固定安全密码" />
+            <button id="btn-save-perm-pw" class="btn-secondary">保存</button>
+          </div>
+        </div>
+
+        <details class="server-drawer">
+          <summary>公网服务器与画质配置</summary>
+          <div class="drawer-body">
+            <label>信令地址 (WSS/WS)</label>
+            <input id="input-signaling" type="text" />
+            <label>STUN 地址 (UDP)</label>
+            <input id="input-stun" type="text" />
+            <label>被控端画质档位</label>
+            <select id="select-quality">
+              <option value="ultra_smooth">极速流畅 (60fps / 25Mbps / 静止精修)</option>
+              <option value="crisp_office">高清办公 (文字锐利优先 / 30Mbps)</option>
+              <option value="low_bandwidth">省流模式 (弱网/移动热点 / 4Mbps)</option>
+            </select>
+            <button id="btn-save-server" class="btn-secondary full">保存服务器设置</button>
+          </div>
+        </details>
+      </section>
+
+      <!-- Right Card: Viewer (Connect to Remote) -->
+      <section class="card">
+        <div class="card-head">
+          <h2>远程控制其他设备</h2>
+          <span class="badge accent">IPv4 P2P + 中转兜底</span>
+        </div>
+
+        <div class="field-block">
+          <label>对方 9 位设备码</label>
+          <input id="remote-id" class="input-lg" type="text" placeholder="例如 382 910 465" maxlength="11" />
+        </div>
+
+        <div class="field-block">
+          <label>访问密码（临时密码或固定安全密码）</label>
+          <input id="remote-pw" class="input-lg" type="password" placeholder="输入对方密码" />
+        </div>
+
+        <div class="field-block">
+          <label>设备备注（可选，自动保存至常用列表）</label>
+          <input id="remote-alias" type="text" placeholder="例如：公司 Windows 台式机" />
+        </div>
+
+        <button id="btn-connect" class="btn-primary full">立即连接</button>
+        <p id="connect-error" class="error-text"></p>
+
+        <div class="divider"></div>
+        <div class="recent-section">
+          <div class="row-between">
+            <label>常用设备</label>
+            <button id="btn-clear-recent" class="btn-link">清空</button>
+          </div>
+          <div id="recent-list" class="recent-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Live WebGL2 Fullscreen Remote Desktop Viewport -->
+  <div id="viewport" class="viewport hidden">
+    <div class="hud-bar" id="hud-bar">
+      <span class="hud-dot"></span>
+      <span id="hud-route">IPv4 P2P</span>
+      <span class="sep">|</span>
+      <span id="hud-rtt">0 ms</span>
+      <span class="sep">|</span>
+      <span id="hud-fps">0 fps</span>
+      <span class="sep">|</span>
+      <span id="hud-bitrate">0.0 Mbps</span>
+      <span class="sep">|</span>
+      <span id="hud-codec">H.265</span>
+      <span class="sep">|</span>
+      <button id="btn-cad" class="hud-btn">Ctrl+Alt+Del</button>
+      <button id="btn-fullscreen" class="hud-btn">全屏</button>
+      <button id="btn-disconnect" class="hud-btn danger">断开</button>
+    </div>
+    <canvas id="remote-canvas" tabindex="0"></canvas>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

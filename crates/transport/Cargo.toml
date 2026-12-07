@@ -1,0 +1,15 @@
+[package]
+name = "velodesk-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velodesk-protocol.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+rand.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
