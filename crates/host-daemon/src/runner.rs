@@ -35,35 +35,46 @@ pub struct HostRuntimeStatus {
     pub last_error: Option<String>,
 }
 
+/// Live-reloadable host settings shared between the Tauri UI and background Supervisor.
+#[derive(Debug, Clone)]
+pub struct LiveHostSettings {
+    pub cfg: HostConfig,
+    pub temp_password: String,
+}
+
 /// Runs the Host Supervisor loop: connects to Signaling, maintains 9-digit DeviceId,
-/// and spawns encrypted UDP high-FPS streaming sessions for incoming Viewers.
+/// hot-reloads password/quality/server edits without restart, and spawns encrypted UDP sessions.
 pub async fn run_host_supervisor(
-    mut cfg: HostConfig,
+    mut settings_rx: watch::Receiver<LiveHostSettings>,
     cfg_path: PathBuf,
-    temp_password: String,
     status_tx: Option<watch::Sender<HostRuntimeStatus>>,
     use_synthetic_fallback: bool,
 ) {
-    let identity = cfg.identity();
+    let mut current = settings_rx.borrow().clone();
+    let identity = current.cfg.identity();
     let pub_hex = hex::encode(identity.public_key_bytes());
 
     let mut status = HostRuntimeStatus {
         online: false,
-        device_id: cfg.device_id,
-        temp_password: temp_password.clone(),
+        device_id: current.cfg.device_id,
+        temp_password: current.temp_password.clone(),
         active_sessions: 0,
         last_error: None,
     };
 
     loop {
-        info!(url = %cfg.signaling_url, "connecting to VeloDesk signaling server");
-        match tokio_tungstenite::connect_async(&cfg.signaling_url).await {
+        current = settings_rx.borrow_and_update().clone();
+        let active_signaling_url = current.cfg.signaling_url.clone();
+        status.temp_password = current.temp_password.clone();
+
+        info!(url = %active_signaling_url, "connecting to VeloDesk signaling server");
+        match tokio_tungstenite::connect_async(&active_signaling_url).await {
             Ok((ws, _)) => {
                 let (mut ws_tx, mut ws_rx) = ws.split();
 
                 // 1. Register with Ed25519 public key.
                 let reg = SignalingMessage::Register {
-                    device_id: cfg.device_id,
+                    device_id: current.cfg.device_id,
                     public_key_hex: pub_hex.clone(),
                 };
                 if send_ws(&mut ws_tx, &reg).await.is_err() {
@@ -71,113 +82,143 @@ pub async fn run_host_supervisor(
                     continue;
                 }
 
-                while let Some(Ok(Message::Text(txt))) = ws_rx.next().await {
-                    let Ok(msg) = serde_json::from_str::<SignalingMessage>(&txt) else {
-                        continue;
-                    };
-                    match msg {
-                        SignalingMessage::RegisterChallenge {
-                            device_id,
-                            nonce_hex,
-                        } => {
-                            if let Ok(nonce) = hex::decode(&nonce_hex) {
-                                let sig = identity.sign(&nonce);
-                                let verify = SignalingMessage::RegisterVerify {
-                                    device_id,
-                                    signature_hex: hex::encode(sig),
-                                };
-                                let _ = send_ws(&mut ws_tx, &verify).await;
+                loop {
+                    tokio::select! {
+                        changed = settings_rx.changed() => {
+                            if changed.is_err() {
+                                return;
                             }
-                        }
-                        SignalingMessage::RegisterOk { device_id } => {
-                            cfg.device_id = Some(device_id);
-                            let _ = cfg.save(&cfg_path);
-                            status.online = true;
-                            status.device_id = Some(device_id);
-                            status.last_error = None;
+                            let next = settings_rx.borrow().clone();
+                            status.temp_password = next.temp_password.clone();
                             if let Some(tx) = &status_tx {
                                 let _ = tx.send(status.clone());
                             }
-                            info!(device_id = %device_id, "VeloDesk Host ONLINE and ready");
+                            if next.cfg.signaling_url != active_signaling_url {
+                                info!(
+                                    old = %active_signaling_url,
+                                    new = %next.cfg.signaling_url,
+                                    "signaling URL changed; reconnecting immediately"
+                                );
+                                status.online = false;
+                                if let Some(tx) = &status_tx {
+                                    let _ = tx.send(status.clone());
+                                }
+                                break;
+                            }
+                            current = next;
                         }
-                        SignalingMessage::SessionOffer {
-                            session_id,
-                            peer_candidates,
-                            punch_key_hex,
-                            relay_addr,
-                            relay_token_hex,
-                            ..
-                        } => {
-                            info!(session_id, "received incoming viewer SessionOffer");
-                            let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+                        frame = ws_rx.next() => {
+                            let Some(Ok(Message::Text(txt))) = frame else {
+                                break;
+                            };
+                            let Ok(msg) = serde_json::from_str::<SignalingMessage>(&txt) else {
                                 continue;
                             };
-                            let sock = Arc::new(sock);
-                            let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
-
-                            // Gather LAN + STUN Reflexive IPv4 candidates on the REUSED UDP socket!
-                            let mut host_candidates = Vec::new();
-                            if let Some(lan) = discover_local_lan_candidate(local_port) {
-                                host_candidates.push(lan);
-                            }
-                            if let Ok(pub_addr) = stun_discover_reflexive(
-                                &sock,
-                                cfg.stun_server,
-                                Duration::from_millis(800),
-                            )
-                            .await
-                            {
-                                host_candidates.push(IceCandidate {
-                                    kind: CandidateKind::StunReflexive,
-                                    addr: pub_addr,
-                                    priority: 500,
-                                });
-                            }
-
-                            // Reply with our candidates so Viewer can start simultaneous UDP hole punch!
-                            let answer = SignalingMessage::SessionAnswer {
-                                session_id,
-                                host_candidates,
-                            };
-                            let _ = send_ws(&mut ws_tx, &answer).await;
-
-                            let id_clone = identity.clone();
-                            let temp_pw = if cfg.temp_password_enabled {
-                                Some(temp_password.clone())
-                            } else {
-                                None
-                            };
-                            let perm_v = cfg.permanent_verifier();
-                            let preset = cfg.quality_preset;
-
-                            tokio::spawn(async move {
-                                if let Err(e) = handle_host_udp_session(
-                                    sock,
+                            match msg {
+                                SignalingMessage::RegisterChallenge {
+                                    device_id,
+                                    nonce_hex,
+                                } => {
+                                    if let Ok(nonce) = hex::decode(&nonce_hex) {
+                                        let sig = identity.sign(&nonce);
+                                        let verify = SignalingMessage::RegisterVerify {
+                                            device_id,
+                                            signature_hex: hex::encode(sig),
+                                        };
+                                        let _ = send_ws(&mut ws_tx, &verify).await;
+                                    }
+                                }
+                                SignalingMessage::RegisterOk { device_id } => {
+                                    current.cfg.device_id = Some(device_id);
+                                    let _ = current.cfg.save(&cfg_path);
+                                    status.online = true;
+                                    status.device_id = Some(device_id);
+                                    status.last_error = None;
+                                    if let Some(tx) = &status_tx {
+                                        let _ = tx.send(status.clone());
+                                    }
+                                    info!(device_id = %device_id, "VeloDesk Host ONLINE and ready");
+                                }
+                                SignalingMessage::SessionOffer {
                                     session_id,
-                                    id_clone,
-                                    temp_pw,
-                                    perm_v,
-                                    preset,
                                     peer_candidates,
                                     punch_key_hex,
                                     relay_addr,
                                     relay_token_hex,
-                                    use_synthetic_fallback,
-                                )
-                                .await
-                                {
-                                    warn!(session_id, error = %e, "host streaming session ended");
+                                    ..
+                                } => {
+                                    // Always snapshot latest hot-reloaded passwords, quality & STUN!
+                                    let live = settings_rx.borrow().clone();
+                                    info!(session_id, "received incoming viewer SessionOffer");
+                                    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+                                        continue;
+                                    };
+                                    let sock = Arc::new(sock);
+                                    let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+
+                                    let mut host_candidates = Vec::new();
+                                    if let Some(lan) = discover_local_lan_candidate(local_port) {
+                                        host_candidates.push(lan);
+                                    }
+                                    if let Ok(pub_addr) = stun_discover_reflexive(
+                                        &sock,
+                                        live.cfg.stun_server,
+                                        Duration::from_millis(800),
+                                    )
+                                    .await
+                                    {
+                                        host_candidates.push(IceCandidate {
+                                            kind: CandidateKind::StunReflexive,
+                                            addr: pub_addr,
+                                            priority: 500,
+                                        });
+                                    }
+
+                                    let answer = SignalingMessage::SessionAnswer {
+                                        session_id,
+                                        host_candidates,
+                                    };
+                                    let _ = send_ws(&mut ws_tx, &answer).await;
+
+                                    let id_clone = identity.clone();
+                                    let temp_pw = if live.cfg.temp_password_enabled {
+                                        Some(live.temp_password)
+                                    } else {
+                                        None
+                                    };
+                                    let perm_v = live.cfg.permanent_verifier();
+                                    let preset = live.cfg.quality_preset;
+
+                                    tokio::spawn(async move {
+                                        if let Err(e) = handle_host_udp_session(
+                                            sock,
+                                            session_id,
+                                            id_clone,
+                                            temp_pw,
+                                            perm_v,
+                                            preset,
+                                            peer_candidates,
+                                            punch_key_hex,
+                                            relay_addr,
+                                            relay_token_hex,
+                                            use_synthetic_fallback,
+                                        )
+                                        .await
+                                        {
+                                            warn!(session_id, error = %e, "host streaming session ended");
+                                        }
+                                    });
                                 }
-                            });
-                        }
-                        SignalingMessage::Error { code, message } => {
-                            warn!(code, %message, "signaling error");
-                            status.last_error = Some(message);
-                            if let Some(tx) = &status_tx {
-                                let _ = tx.send(status.clone());
+                                SignalingMessage::Error { code, message } => {
+                                    warn!(code, %message, "signaling error");
+                                    status.last_error = Some(message);
+                                    if let Some(tx) = &status_tx {
+                                        let _ = tx.send(status.clone());
+                                    }
+                                }
+                                _ => {}
                             }
                         }
-                        _ => {}
                     }
                 }
             }
@@ -190,7 +231,11 @@ pub async fn run_host_supervisor(
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // Wake early from retry sleep if user changes signaling URL in settings!
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = settings_rx.changed() => {}
+        }
     }
 }
 

@@ -201,7 +201,7 @@ svg {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 292px minmax(0, 1fr);
+  grid-template-columns: 316px minmax(0, 1fr);
 }
 
 .col {
@@ -291,7 +291,7 @@ h2 {
 /* 全页最大的字：设备码是这一页的锚点 */
 .device-code {
   font-family: var(--mono);
-  font-size: 34px;
+  font-size: 28px;
   font-weight: 600;
   line-height: 1.15;
   letter-spacing: 0.01em;
@@ -299,6 +299,12 @@ h2 {
   font-variant-numeric: tabular-nums;
   user-select: text;
   white-space: nowrap;
+}
+
+.meta-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .temp-pw {
@@ -919,6 +925,7 @@ button:disabled {
 
 .hud-bar.idle {
   opacity: 0;
+  pointer-events: none;
 }
 
 .hud-metrics {

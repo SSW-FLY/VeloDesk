@@ -74,7 +74,10 @@
         <div class="block">
           <div class="block-head">
             <span class="label">固定安全密码</span>
-            <span id="perm-pw-status" class="meta">未设置</span>
+            <div class="meta-actions">
+              <span id="perm-pw-status" class="meta">未设置</span>
+              <button id="btn-clear-perm-pw" class="btn-link hidden" type="button">清除</button>
+            </div>
           </div>
           <div class="inline-form">
             <input id="input-perm-pw" type="password" placeholder="设置新密码" autocomplete="new-password" />
@@ -139,7 +142,7 @@
     <header class="drawer-head">
       <div>
         <h2 id="settings-title">服务器与画质</h2>
-        <p class="hint">改动保存在本机配置文件，下次连接生效</p>
+        <p class="hint">改动立即生效，修改信令地址会自动重连</p>
       </div>
       <button id="btn-close-settings" class="icon-btn" title="关闭" aria-label="关闭设置">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>

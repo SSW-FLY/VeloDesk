@@ -10,7 +10,8 @@ use tauri::State;
 use tokio::sync::{watch, Mutex};
 use velodesk_capture::{has_screen_permission, request_screen_permission};
 use velodesk_host::{
-    generate_temp_password, run_host_supervisor, HostConfig, HostRuntimeStatus, QualityPreset,
+    generate_temp_password, run_host_supervisor, HostConfig, HostRuntimeStatus, LiveHostSettings,
+    QualityPreset,
 };
 use velodesk_input::{has_accessibility_permission, request_accessibility_permission};
 use velodesk_protocol::{DeviceId, InputEvent, SpecialAction};
@@ -20,8 +21,17 @@ struct AppState {
     cfg_path: PathBuf,
     cfg: Mutex<HostConfig>,
     temp_password: Mutex<String>,
+    settings_tx: watch::Sender<LiveHostSettings>,
     host_status_rx: watch::Receiver<HostRuntimeStatus>,
     active_viewer: Mutex<Option<Arc<ViewerHandle>>>,
+}
+
+impl AppState {
+    async fn broadcast_live_settings(&self) {
+        let cfg = self.cfg.lock().await.clone();
+        let temp_password = self.temp_password.lock().await.clone();
+        let _ = self.settings_tx.send(LiveHostSettings { cfg, temp_password });
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -69,6 +79,7 @@ async fn get_host_state(state: State<'_, AppState>) -> Result<HostStateDto, Stri
 async fn rotate_temp_password(state: State<'_, AppState>) -> Result<String, String> {
     let next = generate_temp_password();
     *state.temp_password.lock().await = next.clone();
+    state.broadcast_live_settings().await;
     Ok(next)
 }
 
@@ -77,10 +88,14 @@ async fn set_permanent_password(
     state: State<'_, AppState>,
     password: String,
 ) -> Result<bool, String> {
-    let mut cfg = state.cfg.lock().await;
-    cfg.set_permanent_password(&password);
-    cfg.save(&state.cfg_path).map_err(|e| e.to_string())?;
-    Ok(cfg.permanent_verifier().is_some())
+    let has_pw = {
+        let mut cfg = state.cfg.lock().await;
+        cfg.set_permanent_password(&password);
+        cfg.save(&state.cfg_path).map_err(|e| e.to_string())?;
+        cfg.permanent_verifier().is_some()
+    };
+    state.broadcast_live_settings().await;
+    Ok(has_pw)
 }
 
 #[tauri::command]
@@ -93,11 +108,14 @@ async fn update_server_config(
     let stun_addr: SocketAddr = stun_server
         .parse()
         .map_err(|_| "STUN 地址格式应为 IP:端口 (如 101.132.112.12:3478)".to_string())?;
-    let mut cfg = state.cfg.lock().await;
-    cfg.signaling_url = signaling_url;
-    cfg.stun_server = stun_addr;
-    cfg.quality_preset = quality_preset;
-    cfg.save(&state.cfg_path).map_err(|e| e.to_string())?;
+    {
+        let mut cfg = state.cfg.lock().await;
+        cfg.signaling_url = signaling_url;
+        cfg.stun_server = stun_addr;
+        cfg.quality_preset = quality_preset;
+        cfg.save(&state.cfg_path).map_err(|e| e.to_string())?;
+    }
+    state.broadcast_live_settings().await;
     Ok(())
 }
 
@@ -269,22 +287,26 @@ fn main() {
         last_error: None,
     });
 
-    // Spawn the Host Supervisor inside Tauri's async runtime.
-    let bg_cfg = cfg.clone();
+    let (settings_tx, settings_rx) = watch::channel(LiveHostSettings {
+        cfg: cfg.clone(),
+        temp_password: temp_pw.clone(),
+    });
+
+    // Spawn the Host Supervisor inside Tauri's async runtime with live settings hot-reload.
     let bg_path = cfg_path.clone();
-    let bg_pw = temp_pw.clone();
 
     tauri::Builder::default()
         .manage(AppState {
             cfg_path,
             cfg: Mutex::new(cfg),
             temp_password: Mutex::new(temp_pw),
+            settings_tx,
             host_status_rx: status_rx,
             active_viewer: Mutex::new(None),
         })
         .setup(move |_app| {
             tauri::async_runtime::spawn(async move {
-                run_host_supervisor(bg_cfg, bg_path, bg_pw, Some(status_tx), false).await;
+                run_host_supervisor(settings_rx, bg_path, Some(status_tx), false).await;
             });
             Ok(())
         })

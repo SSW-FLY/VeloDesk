@@ -2,6 +2,7 @@ const { invoke, Channel } = window.__TAURI__.core;
 
 let showTempPw = false;
 let currentTempPw = "";
+let lastHostState = null;
 let telemetryTimer = null;
 let hudIdleTimer = null;
 let glCtx = null;
@@ -111,6 +112,7 @@ const QUALITY_LABEL = {
 async function refreshHostState() {
   try {
     const st = await invoke("get_host_state");
+    lastHostState = st;
     $("my-device-id").textContent = st.device_id;
     currentTempPw = st.temp_password;
     $("my-temp-pw").textContent = showTempPw ? currentTempPw : "••••••";
@@ -119,6 +121,7 @@ async function refreshHostState() {
     const permStatus = $("perm-pw-status");
     permStatus.textContent = st.has_permanent_password ? "已启用" : "未设置";
     permStatus.classList.toggle("on", st.has_permanent_password);
+    $("btn-clear-perm-pw").classList.toggle("hidden", !st.has_permanent_password);
     $("quality-label").textContent = QUALITY_LABEL[st.quality_preset] || "—";
 
     const dot = $("online-dot");
@@ -131,9 +134,8 @@ async function refreshHostState() {
       txt.textContent = st.last_error ? "信令重连中..." : "正在连接信令...";
     }
 
-    const sigEl = $("input-signaling");
-    if (!sigEl.value) {
-      sigEl.value = st.signaling_url;
+    if (!$("settings-drawer").classList.contains("open")) {
+      $("input-signaling").value = st.signaling_url;
       $("input-stun").value = st.stun_server;
       $("select-quality").value = st.quality_preset;
     }
@@ -231,6 +233,11 @@ function renderRecents() {
 
 // --- Settings Drawer ---
 function setDrawerOpen(open) {
+  if (open && lastHostState) {
+    $("input-signaling").value = lastHostState.signaling_url;
+    $("input-stun").value = lastHostState.stun_server;
+    $("select-quality").value = lastHostState.quality_preset;
+  }
   $("settings-drawer").classList.toggle("open", open);
   $("settings-backdrop").classList.toggle("open", open);
   $("settings-drawer").setAttribute("aria-hidden", String(!open));
@@ -309,7 +316,17 @@ $("btn-save-perm-pw").onclick = async () => {
     await invoke("set_permanent_password", { password: pw });
     input.value = "";
     await refreshHostState();
-    toast("固定安全密码已保存");
+    toast("固定安全密码已生效");
+  } catch (e) {
+    toast(String(e), "err");
+  }
+};
+
+$("btn-clear-perm-pw").onclick = async () => {
+  try {
+    await invoke("set_permanent_password", { password: "" });
+    await refreshHostState();
+    toast("已清除固定安全密码");
   } catch (e) {
     toast(String(e), "err");
   }
@@ -408,6 +425,8 @@ $("connect-form").addEventListener("submit", async (ev) => {
 $("btn-disconnect").onclick = async () => {
   if (telemetryTimer) clearInterval(telemetryTimer);
   telemetryTimer = null;
+  if (hudIdleTimer) clearTimeout(hudIdleTimer);
+  hudIdleTimer = null;
   await invoke("disconnect_remote");
   $("viewport").classList.add("hidden");
   $("dashboard").classList.remove("hidden");
@@ -461,11 +480,39 @@ function getModMask(ev) {
   );
 }
 
+// --- Letterbox-Aware Coordinate Mapping (object-fit: contain) ---
+function getVideoContentRect(el) {
+  const rect = el.getBoundingClientRect();
+  if (!el.width || !el.height || !rect.width || !rect.height) {
+    return rect;
+  }
+  const videoAspect = el.width / el.height;
+  const elemAspect = rect.width / rect.height;
+  let drawW, drawH, offsetX, offsetY;
+  if (videoAspect > elemAspect) {
+    drawW = rect.width;
+    drawH = rect.width / videoAspect;
+    offsetX = 0;
+    offsetY = (rect.height - drawH) / 2;
+  } else {
+    drawH = rect.height;
+    drawW = rect.height * videoAspect;
+    offsetX = (rect.width - drawW) / 2;
+    offsetY = 0;
+  }
+  return {
+    left: rect.left + offsetX,
+    top: rect.top + offsetY,
+    width: drawW,
+    height: drawH,
+  };
+}
+
 // --- P0 Mouse / Smooth Scroll / Keyboard Forwarding ---
 const canvas = $("remote-canvas");
 canvas.addEventListener("mousemove", (ev) => {
-  wakeHud();
-  const rect = canvas.getBoundingClientRect();
+  if (ev.clientY <= 36) wakeHud();
+  const rect = getVideoContentRect(canvas);
   const xNorm = Math.max(0, Math.min(65535, Math.round(((ev.clientX - rect.left) / rect.width) * 65535)));
   const yNorm = Math.max(0, Math.min(65535, Math.round(((ev.clientY - rect.top) / rect.height) * 65535)));
   invoke("send_mouse_abs", { xNorm, yNorm });

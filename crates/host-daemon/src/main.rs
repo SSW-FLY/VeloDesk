@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use tokio::sync::watch;
 use tracing::info;
 use velodesk_host::{
     generate_temp_password, install_system_service, run_host_supervisor, uninstall_system_service,
-    HostConfig,
+    HostConfig, LiveHostSettings,
 };
 
 #[derive(Parser)]
@@ -69,7 +70,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             info!("VeloDesk session worker initialized for active display session");
             let cfg = HostConfig::load_or_init(&cfg_path)?;
             let temp_pw = generate_temp_password();
-            run_host_supervisor(cfg, cfg_path, temp_pw, None, false).await;
+            let (_tx, rx) = watch::channel(LiveHostSettings {
+                cfg,
+                temp_password: temp_pw,
+            });
+            run_host_supervisor(rx, cfg_path, None, false).await;
         }
         Commands::RunSupervisor {
             signaling_url,
@@ -81,7 +86,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let temp_pw = generate_temp_password();
             info!(temp_password = %temp_pw, signaling = %cfg.signaling_url, "Starting VeloDesk Host Supervisor");
-            run_host_supervisor(cfg, cfg_path, temp_pw, None, synthetic_fallback).await;
+            let (_tx, rx) = watch::channel(LiveHostSettings {
+                cfg,
+                temp_password: temp_pw,
+            });
+            run_host_supervisor(rx, cfg_path, None, synthetic_fallback).await;
         }
     }
 
