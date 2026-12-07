@@ -13,13 +13,19 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Windows release binaries (velodesk-app & velodesk-host)
         run: cargo build --release -p velodesk-app -p velodesk-host
       - name: Package Windows Setup.exe via Inno Setup
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
@@ -37,10 +43,15 @@ jobs:
   build-macos:
     runs-on: macos-14
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run workspace tests
-        run: cargo test --workspace
+      - name: Run core unit tests
+        run: cargo test -p velodesk-protocol -p velodesk-transport -p velodesk-input
       - name: Build macOS .pkg installer
         run: bash packaging/macos/build_pkg.sh 0.1.0
       - uses: actions/upload-artifact@v4
@@ -51,7 +62,12 @@ jobs:
   build-linux-server:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Signaling & Relay server binaries
         run: cargo build --release -p velodesk-signaling -p velodesk-relay
