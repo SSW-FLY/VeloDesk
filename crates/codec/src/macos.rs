@@ -42,6 +42,8 @@ extern "C" {
 pub struct MacVideoToolboxEncoder {
     handle: *mut c_void,
     codec: VideoCodec,
+    width: u16,
+    height: u16,
 }
 
 unsafe impl Send for MacVideoToolboxEncoder {}
@@ -60,6 +62,8 @@ impl MacVideoToolboxEncoder {
                 } else {
                     VideoCodec::H264
                 },
+                width: cfg.width,
+                height: cfg.height,
             });
         }
         // Automatic fallback to H.264 hardware encoder if HEVC fails on older Intel Macs.
@@ -71,6 +75,8 @@ impl MacVideoToolboxEncoder {
                 return Ok(Self {
                     handle: h264_handle,
                     codec: VideoCodec::H264,
+                    width: cfg.width,
+                    height: cfg.height,
                 });
             }
         }
@@ -83,6 +89,10 @@ impl MacVideoToolboxEncoder {
 impl VideoEncoder for MacVideoToolboxEncoder {
     fn codec(&self) -> VideoCodec {
         self.codec
+    }
+
+    fn output_size(&self) -> (u16, u16) {
+        (self.width, self.height)
     }
 
     fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<()> {

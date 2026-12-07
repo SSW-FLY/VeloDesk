@@ -2,7 +2,9 @@
 ; Produces VeloDesk-Setup.exe with automatic LocalSystem Windows Service (lock-screen login!)
 
 #define MyAppName "VeloDesk"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.2"
+#endif
 #define MyAppPublisher "VeloDesk"
 #define MyAppExeName "velodesk-app.exe"
 

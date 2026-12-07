@@ -401,16 +401,24 @@ async fn handle_host_udp_session(
 
     let mut session = VeloSession::new(crypto, abr_cfg);
     let mut capturer: Box<dyn ScreenCapturer> = match start_native_capturer(CaptureConfig::default()) {
-        Ok(c) => c,
+        Ok(c) => {
+            info!(session_id, "native screen capturer started");
+            c
+        }
         Err(e) if use_synthetic_fallback => {
             warn!(error = %e, "native capture unavailable; falling back to synthetic test stream");
             Box::new(SyntheticCapturer::new(1280, 720))
         }
-        Err(e) => return Err(Box::new(e)),
+        Err(e) => {
+            error!(session_id, error = %e, "native screen capturer failed to start");
+            return Err(Box::new(e));
+        }
     };
     let mut injector = create_native_injector().unwrap_or_else(|_| Box::new(NoopInjector));
     let mut encoder: Option<(u16, u16, Box<dyn velodesk_codec::VideoEncoder>)> = None;
     let mut last_captured: Option<velodesk_capture::CapturedFrame> = None;
+    let mut logged_first_capture = false;
+    let mut logged_first_send = false;
     let mut force_next_idr = true;
     let mut ltr_counter: u16 = 1;
     let start = Instant::now();
@@ -467,6 +475,16 @@ async fn handle_host_udp_session(
         let is_dirty = captured.is_some();
         let dirty_ratio = captured.as_ref().map_or(0.0, |f| f.dirty_area_ratio());
         if let Some(f) = captured {
+            if !logged_first_capture {
+                logged_first_capture = true;
+                info!(
+                    session_id,
+                    width = f.width,
+                    height = f.height,
+                    stride = f.stride,
+                    "captured first desktop frame"
+                );
+            }
             last_captured = Some(f);
         }
 
@@ -493,13 +511,35 @@ async fn handle_host_udp_session(
                         .as_ref()
                         .is_none_or(|(w, h, _)| *w != frame.width || *h != frame.height);
                     if need_recreate {
-                        let enc = create_hardware_encoder(EncoderConfig {
+                        let enc = match create_hardware_encoder(EncoderConfig {
                             width: frame.width,
                             height: frame.height,
                             bitrate_bps: target_bps,
                             fps: 60,
                             codec: VideoCodec::H265,
-                        })?;
+                        }) {
+                            Ok(e) => e,
+                            Err(e) => {
+                                error!(
+                                    session_id,
+                                    width = frame.width,
+                                    height = frame.height,
+                                    error = %e,
+                                    "video encoder creation failed"
+                                );
+                                return Err(Box::new(e));
+                            }
+                        };
+                        let (enc_w, enc_h) = enc.output_size();
+                        info!(
+                            session_id,
+                            codec = ?enc.codec(),
+                            src_w = frame.width,
+                            src_h = frame.height,
+                            enc_w,
+                            enc_h,
+                            "video encoder ready"
+                        );
                         encoder = Some((frame.width, frame.height, enc));
                         force_next_idr = true;
                     }
@@ -509,42 +549,62 @@ async fn handle_host_udp_session(
                             let _ = enc.set_bitrate(target_bps);
                             last_bitrate = target_bps;
                         }
-                        if let Ok(encoded) = enc.encode_bgra(&frame.data, frame.stride, force_next_idr) {
-                            let mut flags = PacketFlags::NONE;
-                            if encoded.is_keyframe {
-                                flags = flags.with(PacketFlags::KEYFRAME);
-                                force_next_idr = false;
-                            }
-                            if is_refinement {
-                                flags = flags.with(PacketFlags::REFINEMENT);
-                            }
-                            let ltr_mark = if encoded.is_keyframe {
-                                let id = ltr_counter;
-                                ltr_counter = ltr_counter.wrapping_add(1).max(1);
-                                id
-                            } else {
-                                0
-                            };
+                        match enc.encode_bgra(&frame.data, frame.stride, force_next_idr) {
+                            Ok(encoded) => {
+                                let (enc_w, enc_h) = enc.output_size();
+                                let mut flags = PacketFlags::NONE;
+                                if encoded.is_keyframe {
+                                    flags = flags.with(PacketFlags::KEYFRAME);
+                                    force_next_idr = false;
+                                }
+                                if is_refinement {
+                                    flags = flags.with(PacketFlags::REFINEMENT);
+                                }
+                                let ltr_mark = if encoded.is_keyframe {
+                                    let id = ltr_counter;
+                                    ltr_counter = ltr_counter.wrapping_add(1).max(1);
+                                    id
+                                } else {
+                                    0
+                                };
 
-                            let payload = VideoFramePayload {
-                                codec: encoded.codec,
-                                chroma: ChromaFormat::Yuv420,
-                                width: frame.width,
-                                height: frame.height,
-                                ltr_mark_id: ltr_mark,
-                                ltr_ref_id: 0,
-                                dirty_rects: frame.dirty_rects.clone(),
-                                bitstream: encoded.bitstream,
-                            };
-                            let _ = session.send_video_frame(&payload, flags, now_ms);
+                                if !logged_first_send {
+                                    logged_first_send = true;
+                                    info!(
+                                        session_id,
+                                        codec = ?encoded.codec,
+                                        enc_w,
+                                        enc_h,
+                                        bytes = encoded.bitstream.len(),
+                                        is_keyframe = encoded.is_keyframe,
+                                        "sending first encoded video frame to viewer"
+                                    );
+                                }
+                                let payload = VideoFramePayload {
+                                    codec: encoded.codec,
+                                    chroma: ChromaFormat::Yuv420,
+                                    width: enc_w,
+                                    height: enc_h,
+                                    ltr_mark_id: ltr_mark,
+                                    ltr_ref_id: 0,
+                                    dirty_rects: frame.dirty_rects.clone(),
+                                    bitstream: encoded.bitstream,
+                                };
+                                if let Err(e) = session.send_video_frame(&payload, flags, now_ms) {
+                                    warn!(session_id, error = %e, "send_video_frame failed");
+                                }
+                            }
+                            Err(e) => {
+                                warn!(session_id, error = %e, "encode_bgra skipped/priming frame");
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Flush P0 -> P1 -> P2 encrypted UDP packets!
-        if let Ok(batch) = session.drain_outbound(64, now_ms) {
+        // Flush P0 -> P1 -> P2 encrypted UDP packets (256 cap ensures full IDR flushes inside 80ms budget).
+        if let Ok(batch) = session.drain_outbound(256, now_ms) {
             for (_, datagram) in batch {
                 let _ = socket.send_to(&datagram, peer_addr).await;
             }

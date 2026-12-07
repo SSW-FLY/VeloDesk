@@ -267,15 +267,81 @@ async fn send_special_action(state: State<'_, AppState>, action: String) -> Resu
     Ok(())
 }
 
-fn main() {
+struct TeeLogWriter(Arc<std::sync::Mutex<Option<std::fs::File>>>);
+
+impl std::io::Write for TeeLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some(file) = guard.as_mut() {
+                let _ = file.write_all(buf);
+                let _ = file.flush();
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some(file) = guard.as_mut() {
+                let _ = file.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn init_logging(cfg_path: &std::path::Path) -> PathBuf {
+    let primary_log = cfg_path
+        .parent()
+        .map(|p| p.join("velodesk.log"))
+        .unwrap_or_else(|| PathBuf::from("velodesk.log"));
+
+    let open_log = |p: &std::path::Path| -> Option<std::fs::File> {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let truncate = std::fs::metadata(p).is_ok_and(|m| m.len() > 2 * 1024 * 1024);
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(!truncate)
+            .truncate(truncate)
+            .open(p)
+            .ok()
+    };
+
+    let (chosen_path, file) = if let Some(f) = open_log(&primary_log) {
+        (primary_log, Some(f))
+    } else {
+        let fallback = std::env::temp_dir().join("velodesk.log");
+        let f = open_log(&fallback);
+        (fallback, f)
+    };
+
+    let shared = Arc::new(std::sync::Mutex::new(file));
     tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || TeeLogWriter(shared.clone()))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info".into()),
         )
         .init();
+    chosen_path
+}
 
+fn main() {
     let cfg_path = HostConfig::default_config_path();
+    let log_path = init_logging(&cfg_path);
+    tracing::info!(
+        config = %cfg_path.display(),
+        log = %log_path.display(),
+        version = env!("CARGO_PKG_VERSION"),
+        "VeloDesk desktop application starting"
+    );
+
     let cfg = HostConfig::load_or_init(&cfg_path).expect("failed to initialize VeloDesk host config");
     let temp_pw = generate_temp_password();
 

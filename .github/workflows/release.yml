@@ -25,13 +25,15 @@ jobs:
       - name: Package Windows Setup.exe via Inno Setup
         shell: pwsh
         run: |
+          $ver = "${{ github.ref_name }}" -replace '^v', ''
+          if (-not $ver -or $ver -eq "main") { $ver = "0.1.2" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
           }
-          & $iscc packaging/windows/velodesk.iss
-          Copy-Item target\release\velodesk-app.exe dist\VeloDesk-0.1.0-Windows-Portable.exe
+          & $iscc "/DMyAppVersion=$ver" packaging/windows/velodesk.iss
+          Copy-Item target\release\velodesk-app.exe "dist\VeloDesk-$ver-Windows-Portable.exe"
           Copy-Item target\release\velodesk-host.exe dist\velodesk-host.exe
       - uses: actions/upload-artifact@v4
         with:

@@ -149,7 +149,13 @@ pub fn start_native_capturer(cfg: CaptureConfig) -> Result<Box<dyn ScreenCapture
     }
     #[cfg(target_os = "windows")]
     {
-        Ok(Box::new(windows::WindowsDxgiCapturer::start(cfg)?))
+        match windows::WindowsDxgiCapturer::start(cfg) {
+            Ok(dxgi) => Ok(Box::new(dxgi)),
+            Err(e) => {
+                tracing::warn!(error = %e, "DXGI Desktop Duplication unavailable; falling back to Win32 GDI BitBlt");
+                Ok(Box::new(windows::WindowsGdiCapturer::start()?))
+            }
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {

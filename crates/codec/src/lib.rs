@@ -52,6 +52,7 @@ pub struct DecodedFrame {
 
 pub trait VideoEncoder: Send {
     fn codec(&self) -> VideoCodec;
+    fn output_size(&self) -> (u16, u16);
     fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<()>;
     fn encode_bgra(
         &mut self,

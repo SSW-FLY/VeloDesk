@@ -378,6 +378,10 @@ static size_t find_start_code(const uint8_t *data, size_t len, size_t from, size
     return len;
 }
 
+static bool buf_equals(const VdByteBuf *b, const uint8_t *data, size_t len) {
+    return b->len == len && (len == 0 || memcmp(b->data, data, len) == 0);
+}
+
 bool vd_vt_decoder_decode_annexb(
     void *raw_dec,
     const uint8_t *bitstream,
@@ -404,41 +408,55 @@ bool vd_vt_decoder_decode_annexb(
 
         if (nalu_len > 0) {
             const uint8_t *nalu = bitstream + nalu_start;
-            bool is_param = false;
+            bool skip_nalu = false;
             if (dec->is_hevc) {
                 uint8_t nalu_type = (nalu[0] >> 1) & 0x3F;
                 if (nalu_type == 32) {
-                    buf_reset(&dec->vps);
-                    buf_append(&dec->vps, nalu, nalu_len);
-                    is_param = true;
-                    params_updated = true;
+                    if (!buf_equals(&dec->vps, nalu, nalu_len)) {
+                        buf_reset(&dec->vps);
+                        buf_append(&dec->vps, nalu, nalu_len);
+                        params_updated = true;
+                    }
+                    skip_nalu = true;
                 } else if (nalu_type == 33) {
-                    buf_reset(&dec->sps);
-                    buf_append(&dec->sps, nalu, nalu_len);
-                    is_param = true;
-                    params_updated = true;
+                    if (!buf_equals(&dec->sps, nalu, nalu_len)) {
+                        buf_reset(&dec->sps);
+                        buf_append(&dec->sps, nalu, nalu_len);
+                        params_updated = true;
+                    }
+                    skip_nalu = true;
                 } else if (nalu_type == 34) {
-                    buf_reset(&dec->pps);
-                    buf_append(&dec->pps, nalu, nalu_len);
-                    is_param = true;
-                    params_updated = true;
+                    if (!buf_equals(&dec->pps, nalu, nalu_len)) {
+                        buf_reset(&dec->pps);
+                        buf_append(&dec->pps, nalu, nalu_len);
+                        params_updated = true;
+                    }
+                    skip_nalu = true;
+                } else if (nalu_type == 35) {
+                    skip_nalu = true; // HEVC AUD
                 }
             } else {
                 uint8_t nalu_type = nalu[0] & 0x1F;
                 if (nalu_type == 7) {
-                    buf_reset(&dec->sps);
-                    buf_append(&dec->sps, nalu, nalu_len);
-                    is_param = true;
-                    params_updated = true;
+                    if (!buf_equals(&dec->sps, nalu, nalu_len)) {
+                        buf_reset(&dec->sps);
+                        buf_append(&dec->sps, nalu, nalu_len);
+                        params_updated = true;
+                    }
+                    skip_nalu = true;
                 } else if (nalu_type == 8) {
-                    buf_reset(&dec->pps);
-                    buf_append(&dec->pps, nalu, nalu_len);
-                    is_param = true;
-                    params_updated = true;
+                    if (!buf_equals(&dec->pps, nalu, nalu_len)) {
+                        buf_reset(&dec->pps);
+                        buf_append(&dec->pps, nalu, nalu_len);
+                        params_updated = true;
+                    }
+                    skip_nalu = true;
+                } else if (nalu_type == 9 || nalu_type == 10 || nalu_type == 11) {
+                    skip_nalu = true; // H.264 AUD / EOS / EOB (common in Windows Media Foundation)
                 }
             }
 
-            if (!is_param) {
+            if (!skip_nalu) {
                 uint32_t be_len = (uint32_t)nalu_len;
                 uint8_t len_bytes[4] = {
                     (uint8_t)(be_len >> 24),
