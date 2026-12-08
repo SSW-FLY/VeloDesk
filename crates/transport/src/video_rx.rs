@@ -368,17 +368,22 @@ impl VideoReceiver {
                         self.consume(unit, now_ms, out);
                         continue;
                     }
-                    // A keyframe completed while an older frame is still missing: the keyframe
-                    // supersedes it, so jump ahead instead of waiting for the gap.
+                    // A keyframe or allowed LTR refresh completed while an older frame is still
+                    // missing (even with completed dependent P-frames in between): it supersedes
+                    // them all, so discard the stale dependents and jump straight ahead.
                     let allow_ltr = self.ltr_resync_allowed();
                     let jump = self
                         .ready
                         .iter()
-                        .next()
-                        .filter(|(&id, u)| id > n && u.is_resync_point(allow_ltr))
+                        .find(|(&id, u)| id > n && u.is_resync_point(allow_ltr))
                         .map(|(&id, _)| id);
                     match jump {
                         Some(k) => {
+                            let stale: Vec<u32> = self.ready.range(..k).map(|(&id, _)| id).collect();
+                            for id in stale {
+                                self.ready.remove(&id);
+                                self.counters.frames_discarded += 1;
+                            }
                             self.counters.frames_discarded +=
                                 self.reassembler_tracked_between(n, k);
                             self.next = Some(k);
@@ -401,11 +406,11 @@ impl VideoReceiver {
 
     /// Passes one in-order unit through slice assembly. A broken sequence enters resync.
     fn consume(&mut self, unit: RxUnit, now_ms: u64, out: &mut Vec<DeliveredFrame>) {
-        let is_kf = unit.flags.is_keyframe();
+        let can_restart = unit.is_resync_point(self.ltr_resync_allowed());
         match unit.body {
             RxBody::Corrupt => self.break_chain(now_ms),
             RxBody::Frame(frame) => {
-                if self.slice.take().is_some() && !is_kf {
+                if self.slice.take().is_some() && !can_restart {
                     // The previous multi-slice picture never got its remaining slices.
                     self.break_chain(now_ms);
                     return;
@@ -422,7 +427,7 @@ impl VideoReceiver {
             }
             RxBody::Slice(s) => {
                 if s.slice_idx == 0 {
-                    if self.slice.is_some() && !is_kf {
+                    if self.slice.is_some() && !can_restart {
                         self.slice = None;
                         self.break_chain(now_ms);
                         return;

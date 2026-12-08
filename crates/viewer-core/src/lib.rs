@@ -633,10 +633,15 @@ pub async fn connect_viewer_with_device(
     let need_chroma_fallback = Arc::new(AtomicBool::new(false));
     let need_chroma_fallback_worker = need_chroma_fallback.clone();
     // Per-frame pipeline latency (filled by the decoder thread) and the RTT it needs.
+    // Seed with the hole-punch/route RTT so first-second frames do not under-report RTT/2.
     let latency = Arc::new(std::sync::Mutex::new(LatencyStats::new(240)));
     let latency_worker = latency.clone();
-    let rtt_for_latency = Arc::new(AtomicU32::new(0));
+    let rtt_for_latency = Arc::new(AtomicU32::new(route.rtt_ms as u32));
     let rtt_for_latency_net = rtt_for_latency.clone();
+
+    // Set up batched UDP I/O before returning the handle so setup errors propagate cleanly.
+    let batch_sock = BatchSocket::new(socket.clone())
+        .map_err(|e| ViewerError::Transport(e.to_string()))?;
 
     let _dec_thread = std::thread::Builder::new()
         .name(format!("velodesk-dec-{session_id}"))
@@ -644,11 +649,11 @@ pub async fn connect_viewer_with_device(
             let mut decoder: Option<ActiveDecoder> = None;
             let mut gate = DecoderGate::new();
             let mut yuv444_failures = 0u32;
-            let mut note_failure = |chroma: ChromaFormat| {
+            let note_failure = |failures: &mut u32, chroma: ChromaFormat| {
                 if chroma == ChromaFormat::Yuv444 {
-                    yuv444_failures += 1;
-                    if yuv444_failures >= 3 {
-                        yuv444_failures = 0;
+                    *failures += 1;
+                    if *failures >= 3 {
+                        *failures = 0;
                         need_chroma_fallback_worker.store(true, Ordering::Release);
                     }
                 }
@@ -702,7 +707,7 @@ pub async fn connect_viewer_with_device(
                         }
                         Err(e) => {
                             warn!(error = %e, codec = ?frame.codec, chroma = ?frame.chroma, "failed to create decoder");
-                            note_failure(frame.chroma);
+                            note_failure(&mut yuv444_failures, frame.chroma);
                             continue;
                         }
                     }
@@ -722,6 +727,7 @@ pub async fn connect_viewer_with_device(
                     };
                     match dec_res {
                         Ok(decoded) => {
+                            yuv444_failures = 0;
                             if frame.host_latency_us != 0 {
                                 let rtt_ms = rtt_for_latency.load(Ordering::Relaxed) as f32;
                                 latency_worker
@@ -750,7 +756,7 @@ pub async fn connect_viewer_with_device(
                         }
                         Err(e) => {
                             warn!(error = %e, "decode failed; requesting keyframe");
-                            note_failure(frame.chroma);
+                            note_failure(&mut yuv444_failures, frame.chroma);
                             gate.on_decode_error();
                             last_kf_raise = None;
                             raise_keyframe(&mut last_kf_raise);
@@ -770,13 +776,6 @@ pub async fn connect_viewer_with_device(
         let mut fps_bytes = 0u64;
         let mut last_hud = Instant::now();
         let mut feed = DecodeFeed::new(dec_tx);
-        let batch_sock = match BatchSocket::new(socket.clone()) {
-            Ok(b) => b,
-            Err(e) => {
-                warn!(session_id, error = %e, "UDP batch socket setup failed");
-                return;
-            }
-        };
         let mut rx_batch = RecvBatch::new(batch_sock.gro_segments());
 
         // Announce Viewer hardware/display capabilities + probe LAN MTU immediately.
@@ -792,11 +791,7 @@ pub async fn connect_viewer_with_device(
                 let _ = session.enqueue_clipboard(&payload, now_ms);
             }
         }
-        if let Ok(batch) = session.drain_outbound(64, 0) {
-            for (_, wire) in batch {
-                let _ = socket.send_to(&wire, peer_addr).await;
-            }
-        }
+        flush_viewer_outbound(&batch_sock, peer_addr, &mut session, 64, 0).await;
 
         loop {
             tokio::select! {
@@ -810,11 +805,7 @@ pub async fn connect_viewer_with_device(
                 Some(cfg_msg) = display_cmd_rx.recv() => {
                     let now_ms = start.elapsed().as_millis() as u64;
                     if session.send_display_config(&cfg_msg, now_ms).is_ok() {
-                        if let Ok(batch) = session.drain_outbound(32, now_ms) {
-                            for (_, wire) in batch {
-                                let _ = socket.send_to(&wire, peer_addr).await;
-                            }
-                        }
+                        flush_viewer_outbound(&batch_sock, peer_addr, &mut session, 32, now_ms).await;
                     }
                 }
                 Some(()) = clipboard_nudge_rx.recv() => {
@@ -823,11 +814,7 @@ pub async fn connect_viewer_with_device(
                     if let Some(text) = clipboard.poll_local_change() {
                         if let Ok(payload) = ClipboardPayload::from_utf8_text(&text) {
                             if session.enqueue_clipboard(&payload, now_ms).is_ok() {
-                                if let Ok(batch) = session.drain_outbound(64, now_ms) {
-                                    for (_, wire) in batch {
-                                        let _ = socket.send_to(&wire, peer_addr).await;
-                                    }
-                                }
+                                flush_viewer_outbound(&batch_sock, peer_addr, &mut session, 64, now_ms).await;
                             }
                         }
                     }
@@ -856,11 +843,7 @@ pub async fn connect_viewer_with_device(
                         if let Some(text) = clipboard.poll_local_change() {
                             if let Ok(payload) = ClipboardPayload::from_utf8_text(&text) {
                                 if session.enqueue_clipboard(&payload, now_ms).is_ok() {
-                                    if let Ok(batch) = session.drain_outbound(64, now_ms) {
-                                        for (_, wire) in batch {
-                                            let _ = socket.send_to(&wire, peer_addr).await;
-                                        }
-                                    }
+                                    flush_viewer_outbound(&batch_sock, peer_addr, &mut session, 64, now_ms).await;
                                     tokio::time::sleep(Duration::from_millis(25)).await;
                                 }
                             }
@@ -868,11 +851,7 @@ pub async fn connect_viewer_with_device(
                     }
 
                     session.enqueue_input(translated);
-                    if let Ok(batch) = session.drain_outbound(32, now_ms) {
-                        for (_, wire) in batch {
-                            let _ = socket.send_to(&wire, peer_addr).await;
-                        }
-                    }
+                    flush_viewer_outbound(&batch_sock, peer_addr, &mut session, 32, now_ms).await;
                 }
                 recv = batch_sock.recv(&mut rx_batch) => {
                     if recv.is_ok() {
@@ -888,17 +867,14 @@ pub async fn connect_viewer_with_device(
                                 &cursor_tx,
                                 &displays_tx,
                                 &mut clipboard,
+                                &rtt_for_latency_net,
                                 session_id,
                             );
                         });
                         // Immediately flush any P0 responses (MTU Pong / ClipboardAck / Keepalive Pong).
                         if session.scheduler().p0_len() > 0 {
                             let ts = start.elapsed().as_millis() as u64;
-                            if let Ok(batch) = session.drain_outbound(32, ts) {
-                                for (_, wire) in batch {
-                                    let _ = socket.send_to(&wire, peer_addr).await;
-                                }
-                            }
+                            flush_viewer_outbound(&batch_sock, peer_addr, &mut session, 32, ts).await;
                         }
                     }
                 }
@@ -923,6 +899,7 @@ pub async fn connect_viewer_with_device(
                             &cursor_tx,
                             &displays_tx,
                             &mut clipboard,
+                            &rtt_for_latency_net,
                             session_id,
                         );
                     }
@@ -940,11 +917,7 @@ pub async fn connect_viewer_with_device(
                         }
                     }
 
-                    if let Ok(batch) = session.drain_outbound(64, now_ms) {
-                        for (_, wire) in batch {
-                            let _ = socket.send_to(&wire, peer_addr).await;
-                        }
-                    }
+                    flush_viewer_outbound(&batch_sock, peer_addr, &mut session, 64, now_ms).await;
                     if last_hud.elapsed() >= Duration::from_secs(1) {
                         let secs = last_hud.elapsed().as_secs_f32().max(0.001);
                         let fps_frames = dec_metrics.decoded_frames.swap(0, Ordering::Relaxed);
@@ -1003,6 +976,21 @@ pub async fn connect_viewer_with_device(
     })
 }
 
+async fn flush_viewer_outbound(
+    sock: &BatchSocket,
+    peer_addr: SocketAddr,
+    session: &mut VeloSession,
+    max_packets: usize,
+    now_ms: u64,
+) {
+    if let Ok(batch) = session.drain_outbound(max_packets, now_ms) {
+        if !batch.is_empty() {
+            let wires: Vec<bytes::Bytes> = batch.into_iter().map(|(_, w)| w).collect();
+            let _ = sock.send_all(peer_addr, &wires).await;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_viewer_datagram(
     buf: &mut [u8],
@@ -1012,6 +1000,7 @@ fn handle_viewer_datagram(
     cursor_tx: &mpsc::Sender<CursorUpdate>,
     displays_tx: &watch::Sender<RemoteDisplayState>,
     clipboard: &mut ClipboardSync,
+    rtt_for_latency: &AtomicU32,
     session_id: u32,
 ) {
     if let Ok(events) = session.on_datagram_in_place(buf, now_ms) {
@@ -1023,6 +1012,7 @@ fn handle_viewer_datagram(
             cursor_tx,
             displays_tx,
             clipboard,
+            rtt_for_latency,
             session_id,
         );
     }
@@ -1037,6 +1027,7 @@ fn dispatch_viewer_events(
     cursor_tx: &mpsc::Sender<CursorUpdate>,
     displays_tx: &watch::Sender<RemoteDisplayState>,
     clipboard: &mut ClipboardSync,
+    rtt_for_latency: &AtomicU32,
     session_id: u32,
 ) {
     for ev in events {
@@ -1082,6 +1073,9 @@ fn dispatch_viewer_events(
             },
             SessionEvent::MtuUpdated(mtu) => {
                 info!(session_id, mtu, "PMTUD upgraded viewer session MTU");
+            }
+            SessionEvent::RttUpdated(rtt) => {
+                rtt_for_latency.store(rtt as u32, Ordering::Relaxed);
             }
             _ => {}
         }

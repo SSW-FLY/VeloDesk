@@ -11,7 +11,9 @@ let nativeRendererActive = false;
 let nativeInputActive = false;
 let casEnabled = true;
 let chromaMode = "yuv420";
+let chromaPendingUntil = 0;
 let lastDisplaysSig = "";
+const DEFAULT_E2E_TITLE = "采集→解码 端到端估算（主机处理 + RTT/2 + 收包 + 解码），p50 / p99";
 
 const $ = (id) => document.getElementById(id);
 
@@ -513,6 +515,7 @@ $("connect-form").addEventListener("submit", async (ev) => {
     lastDisplaysSig = "";
     $("hud-display-select").classList.add("hidden");
     $("hud-display-select").innerHTML = "";
+    chromaPendingUntil = 0;
     updateCasButton();
     updateChromaButton();
     if (nativeRendererActive) {
@@ -535,12 +538,26 @@ $("connect-form").addEventListener("submit", async (ev) => {
             `主机 ${t.latency_host_ms.toFixed(1)} · 网络 ${t.latency_network_ms.toFixed(1)} · 解码 ${t.latency_decode_ms.toFixed(1)} ms`;
         } else {
           $("hud-e2e").textContent = "—";
+          $("hud-e2e-metric").title = DEFAULT_E2E_TITLE;
         }
         $("hud-fps").textContent = `${t.fps.toFixed(0)} fps`;
         $("hud-bitrate").textContent = `${t.bitrate_mbps.toFixed(1)} Mbps`;
         $("hud-res").textContent = t.width && t.height ? `${t.width}×${t.height}` : "—";
         $("hud-codec").textContent = t.codec;
-        $("hud-chroma").textContent = t.chroma || "4:2:0";
+        const reportedChroma = t.chroma || "4:2:0";
+        $("hud-chroma").textContent = reportedChroma;
+        if (t.width && t.height && Date.now() >= chromaPendingUntil) {
+          const actualKey =
+            reportedChroma === "4:4:4"
+              ? "yuv444"
+              : reportedChroma === "10-bit"
+                ? "p010"
+                : "yuv420";
+          if (actualKey !== chromaMode) {
+            chromaMode = actualKey;
+            updateChromaButton();
+          }
+        }
         const dropped = t.dropped_frames || 0;
         $("hud-drop").textContent = String(dropped);
         $("hud-drop-metric").classList.toggle("hidden", dropped === 0);
@@ -640,6 +657,7 @@ $("btn-chroma").onclick = async () => {
   const idx = CHROMA_CYCLE.findIndex((c) => c.key === chromaMode);
   const next = CHROMA_CYCLE[(idx + 1) % CHROMA_CYCLE.length];
   chromaMode = next.key;
+  chromaPendingUntil = Date.now() + 2500;
   updateChromaButton();
   try {
     await invoke("set_remote_chroma", { chroma: chromaMode });

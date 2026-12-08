@@ -65,7 +65,10 @@ pub struct NativeRenderer {
 }
 
 impl NativeRenderer {
-    pub fn attach(handle: RenderSurfaceHandle) -> Result<Self> {
+    /// # Safety
+    /// Any raw window/view handle inside `handle` (e.g. `NSView*` / `HWND`) must be valid and
+    /// outlive the returned renderer.
+    pub unsafe fn attach(handle: RenderSurfaceHandle) -> Result<Self> {
         #[cfg(target_os = "macos")]
         {
             let RenderSurfaceHandle::MacNsView(ns_view) = handle;

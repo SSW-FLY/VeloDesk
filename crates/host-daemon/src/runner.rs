@@ -15,7 +15,10 @@ use velodesk_capture::{
     enumerate_displays, start_native_capturer, CaptureConfig, CaptureError, PixelFormat,
     ScreenCapturer, SyntheticCapturer,
 };
-use velodesk_codec::{create_hardware_encoder_for_surface, EncodeRequest, EncoderConfig, VideoEncoder};
+use velodesk_codec::{
+    create_hardware_encoder_for_surface, platform_supports_loss_resilient, EncodeRequest,
+    EncoderConfig, VideoEncoder,
+};
 use velodesk_input::{create_native_injector, ClipboardSync, NoopInjector, PlatformOs};
 use velodesk_protocol::{
     chroma_flags, codec_flags, feature_flags, host_accept_handshake, split_annexb_vcl_slices,
@@ -85,6 +88,8 @@ struct HostSessionState {
     recovery: RecoveryPolicy,
     /// Set by the encode worker: the running encoder emits LTR frames.
     encoder_ltr: Arc<AtomicBool>,
+    /// Cleared by the encode worker if the hardware encoder does not support LTR even when requested.
+    ltr_supported: Arc<AtomicBool>,
     ltr_ack_id: u16,
     ltr_refresh_generation: u64,
     ltr_refresh_id: u16,
@@ -109,8 +114,9 @@ struct EncodedFrameMsg {
     /// LTR refresh frame predicted from the viewer-confirmed LTR `ltr_ref_id`.
     ltr_refresh: bool,
     ltr_ref_id: u16,
-    /// When the encoded screen content was captured.
-    captured_at: Instant,
+    /// When the encoded screen content was freshly captured (`None` when re-encoding an old frame,
+    /// e.g. static refinement, idle IDR, or idle LTR refresh).
+    captured_at: Option<Instant>,
     dirty_rects: Vec<DirtyRect>,
     bitstream: Bytes,
 }
@@ -614,9 +620,11 @@ async fn handle_host_udp_session(
         let _ = session.probe_mtu(LAN_UDP_PACKET_LEN as u16, 0);
     }
 
-    // Input injection runs on its own thread: a slow OS injection call (or a blocked desktop
-    // switch) must never delay receiving, NACK handling or paced sending.
-    let (input_tx, input_rx) = std::sync::mpsc::channel::<InputEvent>();
+    // Input injection runs on its own bounded thread: a slow OS injection call (or a blocked
+    // desktop switch) must never delay receiving, NACK handling, paced sending, or session teardown.
+    let (input_tx, input_rx) = std::sync::mpsc::sync_channel::<InputEvent>(256);
+    let input_shutdown = Arc::new(AtomicBool::new(false));
+    let input_shutdown_worker = input_shutdown.clone();
     let input_thread = std::thread::Builder::new()
         .name(format!("velodesk-input-{session_id}"))
         .spawn(move || {
@@ -625,6 +633,9 @@ async fn handle_host_udp_session(
                 Box::new(NoopInjector)
             });
             while let Ok(ev) = input_rx.recv() {
+                if input_shutdown_worker.load(Ordering::Acquire) {
+                    break;
+                }
                 let _ = injector.inject(ev);
             }
         })?;
@@ -632,6 +643,7 @@ async fn handle_host_udp_session(
     clipboard.snapshot_current();
     let mut last_clipboard_poll = Instant::now();
 
+    let ltr_capable = platform_supports_loss_resilient();
     // Decoupled capture + hardware encode OS thread so blocking capture/encode never stalls
     // P0 input injection, NACK retransmissions, or sub-millisecond UDP packet pacing!
     let (ctrl_tx, ctrl_rx) = watch::channel(EncodeControl {
@@ -646,7 +658,7 @@ async fn handle_host_udp_session(
         max_fps: abr_cfg.max_fps,
         refinement_delay_ms: abr_cfg.idle_refinement_delay_ms,
         idr_generation: 1,
-        loss_resilient: is_relay,
+        loss_resilient: is_relay && ltr_capable,
         ltr_ack_id: 0,
         ltr_refresh_generation: 0,
         ltr_refresh_id: 0,
@@ -655,6 +667,8 @@ async fn handle_host_udp_session(
     let (encoded_tx, mut encoded_rx) = mpsc::channel::<WorkerMsg>(8);
     let encoder_ltr = Arc::new(AtomicBool::new(false));
     let encoder_ltr_worker = encoder_ltr.clone();
+    let ltr_supported = Arc::new(AtomicBool::new(ltr_capable));
+    let ltr_supported_worker = ltr_supported.clone();
 
     let enc_thread = std::thread::Builder::new()
         .name(format!("velodesk-enc-{session_id}"))
@@ -665,6 +679,7 @@ async fn handle_host_udp_session(
                 ctrl_rx,
                 encoded_tx,
                 encoder_ltr_worker,
+                ltr_supported_worker,
             );
         })?;
 
@@ -680,8 +695,9 @@ async fn handle_host_udp_session(
         drs_scale_pct: 100,
         last_drs_change: Instant::now() - Duration::from_secs(5),
         idr_generation: 1,
-        recovery: RecoveryPolicy::new(is_relay),
+        recovery: RecoveryPolicy::new(is_relay, ltr_capable),
         encoder_ltr,
+        ltr_supported,
         ltr_ack_id: 0,
         ltr_refresh_generation: 0,
         ltr_refresh_id: 0,
@@ -770,12 +786,11 @@ async fn handle_host_udp_session(
                             flags = flags.with(PacketFlags::LTR_RECOVERY);
                         }
                         let ltr_mark = enc_msg.ltr_mark_id;
-                        // A refinement re-encodes an old capture: its age is not a latency sample.
-                        let host_latency_us = if enc_msg.is_refinement {
-                            0
-                        } else {
-                            enc_msg.captured_at.elapsed().as_micros().clamp(1, u32::MAX as u128) as u32
-                        };
+                        // Only fresh captures carry host capture-to-send latency; re-encoding an
+                        // older frame (refinement, idle IDR, idle LTR refresh) reports 0.
+                        let host_latency_us = enc_msg.captured_at.map_or(0, |captured_at| {
+                            captured_at.elapsed().as_micros().clamp(1, u32::MAX as u128) as u32
+                        });
                         let ltr_ref = if enc_msg.ltr_refresh { enc_msg.ltr_ref_id } else { 0 };
 
                         if !logged_first_send {
@@ -896,6 +911,9 @@ async fn handle_host_udp_session(
             hs_state.last_drs_change = Instant::now();
         }
 
+        if !hs_state.ltr_supported.load(Ordering::Acquire) {
+            hs_state.recovery.disable_ltr();
+        }
         let loss_resilient = hs_state.recovery.poll(Instant::now());
         if loss_resilient != ctrl_tx.borrow().loss_resilient {
             info!(
@@ -928,6 +946,7 @@ async fn handle_host_udp_session(
     }
 
     ctrl_tx.send_modify(|c| c.shutdown = true);
+    input_shutdown.store(true, Ordering::Release);
     drop(encoded_rx);
     drop(input_tx);
     let _ = tokio::task::spawn_blocking(move || {
@@ -948,7 +967,7 @@ fn process_host_datagram(
     now_ms: u64,
     session: &mut VeloSession,
     last_rx: &mut Instant,
-    input_tx: &std::sync::mpsc::Sender<InputEvent>,
+    input_tx: &std::sync::mpsc::SyncSender<InputEvent>,
     clipboard: &mut ClipboardSync,
     state: &mut HostSessionState,
     host_caps: &SessionCapabilities,
@@ -982,9 +1001,12 @@ fn process_host_datagram(
                         info!(session_id, display_id = resolved_id, "cycled active host display");
                     }
                 }
-                SessionEvent::Input(inp) => {
-                    let _ = input_tx.send(inp);
-                }
+                SessionEvent::Input(inp) => match input_tx.try_send(inp) {
+                    Ok(()) => {}
+                    Err(_) => {
+                        tracing::debug!(session_id, "input injection queue full; dropped stale event");
+                    }
+                },
                 SessionEvent::Clipboard(clip) => match clip.decode_utf8_text() {
                     Ok(Some(text)) => {
                         if clipboard.apply_remote_text(&text) {
@@ -1136,6 +1158,7 @@ fn run_capture_encode_worker(
     ctrl_rx: watch::Receiver<EncodeControl>,
     encoded_tx: mpsc::Sender<WorkerMsg>,
     encoder_ltr: Arc<AtomicBool>,
+    ltr_supported: Arc<AtomicBool>,
 ) {
     let initial = *ctrl_rx.borrow();
     let mut active_display_id = initial.display_id;
@@ -1179,11 +1202,14 @@ fn run_capture_encode_worker(
     let mut seen_ltr_refresh_gen: u64 = initial.ltr_refresh_generation;
     let mut last_captured: Option<velodesk_capture::CapturedFrame> = None;
     let mut last_captured_at = Instant::now();
+    let mut captured_frame_fresh = false;
     let mut has_pending_dirty = false;
     let mut pending_dirty_ratio = 0.0f32;
     let mut logged_first_capture = false;
     let mut seen_idr_gen: u64 = 0;
     let mut last_encode_at = Instant::now() - Duration::from_secs(1);
+    let mut last_encode_err: Option<Instant> = None;
+    let mut last_idr_at: Option<Instant> = None;
     let mut last_dirty_at = Instant::now();
     let mut refinement_pending = false;
     let mut last_bitrate = initial.target_bps;
@@ -1232,13 +1258,19 @@ fn run_capture_encode_worker(
         }
 
         // Event-driven capture wait. A dirty frame that is only waiting for the frame interval is
-        // encoded exactly when the interval elapses instead of after the next capture event.
+        // encoded when the interval elapses; a recent encoder drop/error backs off briefly so a
+        // pending resync never busy-spins at 100% CPU.
+        const ENCODE_ERR_BACKOFF: Duration = Duration::from_millis(5);
+        let err_backoff = last_encode_err
+            .and_then(|t| ENCODE_ERR_BACKOFF.checked_sub(t.elapsed()))
+            .filter(|d| !d.is_zero());
         let wait = capture_wait(
             last_captured.is_some(),
             ctrl.idr_generation != seen_idr_gen
                 || ctrl.ltr_refresh_generation != seen_ltr_refresh_gen,
             has_pending_dirty.then(|| frame_interval(&ctrl, pending_dirty_ratio)),
             last_encode_at.elapsed(),
+            err_backoff,
         );
         let captured = match capturer.next_frame(wait) {
             Ok(opt) => opt,
@@ -1285,6 +1317,8 @@ fn run_capture_encode_worker(
             refinement_pending = true;
             last_captured = Some(f);
             last_captured_at = Instant::now();
+            captured_frame_fresh = true;
+            last_encode_err = None;
         }
 
         // Apply closed-loop DRS scale (on macOS via SCK GPU resize; on Windows via D3D11 VP GPU resize).
@@ -1303,18 +1337,15 @@ fn run_capture_encode_worker(
 
         let force_idr = ctrl.idr_generation != seen_idr_gen;
         let want_ltr_refresh = ctrl.ltr_refresh_generation != seen_ltr_refresh_gen;
+        if last_encode_err.is_some_and(|t| t.elapsed() < ENCODE_ERR_BACKOFF) {
+            continue;
+        }
         let mut is_refinement = false;
         let mut encode_bps = ctrl.target_bps;
         let should_encode = if force_idr || want_ltr_refresh {
             true
         } else if has_pending_dirty {
-            if last_encode_at.elapsed() >= frame_interval(&ctrl, pending_dirty_ratio) {
-                has_pending_dirty = false;
-                pending_dirty_ratio = 0.0;
-                true
-            } else {
-                false
-            }
+            last_encode_at.elapsed() >= frame_interval(&ctrl, pending_dirty_ratio)
         } else if refinement_pending
             && last_dirty_at.elapsed() >= Duration::from_millis(ctrl.refinement_delay_ms)
         {
@@ -1358,13 +1389,14 @@ fn run_capture_encode_worker(
             1
         };
 
+        let want_loss_resilient = ctrl.loss_resilient && ltr_supported.load(Ordering::Acquire);
         let need_recreate = encoder.as_ref().is_none_or(|a| {
             a.width != enc_target_w
                 || a.height != enc_target_h
                 || a.codec != ctrl.codec
                 || a.chroma != ctrl.chroma
                 || a.slices != want_slices
-                || a.loss_resilient != ctrl.loss_resilient
+                || a.loss_resilient != want_loss_resilient
         });
         let mut request_kf = force_idr;
         if need_recreate {
@@ -1377,12 +1409,16 @@ fn run_capture_encode_worker(
                     codec: ctrl.codec,
                     chroma: ctrl.chroma,
                     slices_per_frame: want_slices,
-                    loss_resilient: ctrl.loss_resilient,
+                    loss_resilient: want_loss_resilient,
                 },
                 Some(&frame.surface),
             ) {
                 Ok(enc) => {
                     let (enc_w, enc_h) = enc.output_size();
+                    let supports_ltr = enc.supports_ltr();
+                    if want_loss_resilient && !supports_ltr {
+                        ltr_supported.store(false, Ordering::Release);
+                    }
                     info!(
                         session_id,
                         codec = ?enc.codec(),
@@ -1394,18 +1430,18 @@ fn run_capture_encode_worker(
                         enc_h,
                         fps = ctrl.max_fps,
                         gpu_zero_copy = frame.surface.is_gpu_zero_copy(),
-                        loss_resilient = ctrl.loss_resilient,
-                        ltr = enc.supports_ltr(),
+                        loss_resilient = want_loss_resilient && supports_ltr,
+                        ltr = supports_ltr,
                         "video encoder ready"
                     );
-                    encoder_ltr.store(enc.supports_ltr(), Ordering::Release);
+                    encoder_ltr.store(supports_ltr, Ordering::Release);
                     encoder = Some(ActiveEncoder {
                         width: enc_target_w,
                         height: enc_target_h,
                         codec: ctrl.codec,
                         chroma: ctrl.chroma,
                         slices: want_slices,
-                        loss_resilient: ctrl.loss_resilient,
+                        loss_resilient: want_loss_resilient && supports_ltr,
                         enc,
                     });
                     // A new encoder has no references: start with an IDR, forget old LTRs.
@@ -1450,18 +1486,37 @@ fn run_capture_encode_worker(
                         enc.acknowledge_ltr(token);
                         req.ltr_refresh = true;
                     }
-                    _ => req.force_keyframe = true,
+                    _ => {
+                        // Stale LTR request right after an IDR already cleared `ltr_book`: honor
+                        // the IDR throttle instead of firing a second back-to-back IDR.
+                        if last_idr_at.is_some_and(|t| t.elapsed() < Duration::from_millis(350)) {
+                            seen_ltr_refresh_gen = ctrl.ltr_refresh_generation;
+                            if !has_pending_dirty && !is_refinement {
+                                continue;
+                            }
+                        } else {
+                            req.force_keyframe = true;
+                        }
+                    }
                 }
             }
+            // Stamp cadence start *before* encoding so slow encodes do not inflate the period
+            // to `frame_interval + encode_time`.
+            let encode_started = Instant::now();
             match enc.encode_surface_with(&frame.surface, frame.stride, req) {
                 Ok(encoded) => {
-                    last_encode_at = Instant::now();
+                    last_encode_at = encode_started;
+                    last_encode_err = None;
+                    has_pending_dirty = false;
+                    pending_dirty_ratio = 0.0;
+                    let fresh_capture = std::mem::take(&mut captured_frame_fresh);
                     if encoded.is_keyframe {
+                        last_idr_at = Some(encode_started);
                         seen_idr_gen = ctrl.idr_generation;
                         seen_ltr_refresh_gen = ctrl.ltr_refresh_generation;
                         // An IDR flushes every reference: earlier LTRs are gone on both sides.
                         ltr_book.clear();
-                    } else if encoded.ltr_refresh {
+                    } else if encoded.ltr_refresh || want_ltr_refresh {
                         seen_ltr_refresh_gen = ctrl.ltr_refresh_generation;
                     }
                     let ltr_mark_id = encoded.ltr_token.map_or(0, |t| ltr_book.assign(t));
@@ -1478,7 +1533,7 @@ fn run_capture_encode_worker(
                         ltr_mark_id,
                         ltr_refresh: encoded.ltr_refresh,
                         ltr_ref_id: ctrl.ltr_refresh_id,
-                        captured_at: last_captured_at,
+                        captured_at: (!is_refinement && fresh_capture).then_some(last_captured_at),
                         dirty_rects: frame.dirty_rects.clone(),
                         bitstream: encoded.bitstream,
                     };
@@ -1490,7 +1545,9 @@ fn run_capture_encode_worker(
                     }
                 }
                 Err(e) => {
-                    // Low-latency rate control may drop a frame to hold the bitrate.
+                    // Low-latency rate control may drop a frame to hold the bitrate; back off
+                    // briefly so pending IDR/LTR requests never busy-spin the encode thread.
+                    last_encode_err = Some(Instant::now());
                     tracing::debug!(session_id, error = %e, "encoder produced no frame");
                 }
             }
@@ -1517,10 +1574,13 @@ fn capture_wait(
     resync_pending: bool,
     pending_interval: Option<Duration>,
     since_last_encode: Duration,
+    encode_err_backoff: Option<Duration>,
 ) -> Duration {
     const IDLE_POLL: Duration = Duration::from_millis(4);
     if !have_frame {
         Duration::from_millis(25)
+    } else if let Some(backoff) = encode_err_backoff {
+        backoff.min(IDLE_POLL)
     } else if resync_pending {
         Duration::ZERO
     } else if let Some(interval) = pending_interval {
@@ -1558,17 +1618,28 @@ mod tests {
     fn pending_dirty_frame_is_encoded_when_its_interval_elapses() {
         let interval = Duration::from_micros(8_333); // 120fps
         // 7ms after the last encode: wait only the remaining ~1.3ms, not a full poll period.
-        let w = capture_wait(true, false, Some(interval), Duration::from_millis(7));
+        let w = capture_wait(true, false, Some(interval), Duration::from_millis(7), None);
         assert!(w <= Duration::from_micros(1_400) && w >= Duration::from_micros(1_200), "{w:?}");
         // Interval already passed: encode now.
         assert_eq!(
-            capture_wait(true, false, Some(interval), Duration::from_millis(9)),
+            capture_wait(true, false, Some(interval), Duration::from_millis(9), None),
             Duration::ZERO
         );
-        // A resync request (IDR / LTR refresh) never waits.
-        assert_eq!(capture_wait(true, true, None, Duration::ZERO), Duration::ZERO);
+        // A resync request (IDR / LTR refresh) never waits when the encoder is healthy...
+        assert_eq!(capture_wait(true, true, None, Duration::ZERO, None), Duration::ZERO);
+        // ...but backs off briefly after an encoder drop/error instead of busy-spinning.
+        assert_eq!(
+            capture_wait(
+                true,
+                true,
+                None,
+                Duration::ZERO,
+                Some(Duration::from_millis(3))
+            ),
+            Duration::from_millis(3)
+        );
         // Nothing pending: poll for new captures.
-        assert_eq!(capture_wait(true, false, None, Duration::ZERO), Duration::from_millis(4));
-        assert_eq!(capture_wait(false, false, None, Duration::ZERO), Duration::from_millis(25));
+        assert_eq!(capture_wait(true, false, None, Duration::ZERO, None), Duration::from_millis(4));
+        assert_eq!(capture_wait(false, false, None, Duration::ZERO, None), Duration::from_millis(25));
     }
 }

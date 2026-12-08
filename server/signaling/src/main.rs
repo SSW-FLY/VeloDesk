@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, RwLock};
 use tokio_tungstenite::tungstenite::Message;
@@ -154,7 +154,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         online_hosts: RwLock::new(HashMap::new()),
         pending_sessions: RwLock::new(HashMap::new()),
         ip_hits: RwLock::new(HashMap::new()),
-        next_session_id: AtomicU32::new(1000),
+        next_session_id: AtomicU32::new(rand::thread_rng().gen_range(1000..0x7FFF_FFFF)),
         relay_secret: SharedState::derive_secret(&args.relay_secret),
         relay_public_addr: args.relay_public_addr,
         relay_max_bps: args.relay_max_bps,
@@ -352,13 +352,22 @@ async fn handle_connection(
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                let token = RelayToken::issue(
+                let host_token = RelayToken::issue(
                     &state.relay_secret,
                     session_id,
                     now_unix + 600,
                     state.relay_max_bps,
+                    true,
                 );
-                let relay_token_hex = hex::encode(token.to_bytes());
+                let viewer_token = RelayToken::issue(
+                    &state.relay_secret,
+                    session_id,
+                    now_unix + 600,
+                    state.relay_max_bps,
+                    false,
+                );
+                let host_token_hex = hex::encode(host_token.to_bytes());
+                let viewer_token_hex = hex::encode(viewer_token.to_bytes());
 
                 state.pending_sessions.write().await.insert(
                     session_id,
@@ -366,19 +375,19 @@ async fn handle_connection(
                         viewer_tx: tx.clone(),
                         host_pubkey_hex: host_pubkey_hex.clone(),
                         punch_key_hex: punch_key_hex.clone(),
-                        relay_token_hex: relay_token_hex.clone(),
+                        relay_token_hex: viewer_token_hex,
                         created_at: Instant::now(),
                     },
                 );
 
-                // Forward viewer's candidates + punch key + short-lived relay token to the Host.
+                // Forward viewer's candidates + punch key + short-lived host relay token to the Host.
                 let _ = host_tx.send(SignalingMessage::SessionOffer {
                     session_id,
                     peer_public_key_hex: String::new(),
                     peer_candidates: viewer_candidates,
                     punch_key_hex,
                     relay_addr: state.relay_public_addr,
-                    relay_token_hex,
+                    relay_token_hex: host_token_hex,
                 });
                 info!(session_id, target = %target_device_id, %peer_addr, "session offer dispatched to host");
             }

@@ -684,3 +684,55 @@ fn feedback_reports_the_confirmed_ltr_and_an_idr_resets_it() {
         .collect();
     assert_eq!(acked, vec![0]);
 }
+
+#[test]
+fn keyframe_behind_missing_frame_and_completed_p_frame_jumps_immediately() {
+    let (mut host, mut viewer) = pair();
+    assert_eq!(
+        ids(&deliver(&mut viewer, &send(&mut host, 20_000, 1, kf(), 0), 1)),
+        vec![1]
+    );
+
+    // Frame 2 is missing a shard; frame 3 (P-frame) completes and sits in `ready` ahead of frame 4 (IDR).
+    let f2 = send(&mut host, 20_000, 2, PacketFlags::NONE, 8);
+    deliver(&mut viewer, f2.iter().filter(|w| !is_data_shard(w, 2)), 9);
+    assert!(deliver(&mut viewer, &send(&mut host, 20_000, 3, PacketFlags::NONE, 16), 17).is_empty());
+
+    // Frame 4 (IDR) supersedes both missing frame 2 and dependent frame 3 immediately.
+    assert_eq!(
+        ids(&deliver(&mut viewer, &send(&mut host, 20_000, 4, kf(), 24), 25)),
+        vec![4]
+    );
+    assert_eq!(viewer.stats.keyframe_requests_sent, 0);
+    assert!(viewer.stats.video_frames_discarded >= 1);
+}
+
+#[test]
+fn decoder_failure_right_after_ltr_loss_immediately_upgrades_to_idr_request() {
+    let (mut host, mut viewer) = pair();
+    deliver(
+        &mut viewer,
+        &send_ltr(&mut host, ltr_frame(20_000, 1, 1, 0), kf(), 0),
+        1,
+    );
+    deliver(
+        &mut viewer,
+        &send_ltr(&mut host, ltr_frame(20_000, 2, 2, 0), PacketFlags::NONE, 8),
+        9,
+    );
+    // Frame 3 lost -> network loss emits LTR refresh request at t=130.
+    let f3 = send_ltr(&mut host, ltr_frame(20_000, 3, 3, 0), PacketFlags::NONE, 16);
+    deliver(&mut viewer, f3.iter().filter(|w| !is_data_shard(w, 0)), 17);
+    viewer.tick(130).unwrap();
+    assert_eq!(
+        keyframe_request_ltr(&pump(&mut viewer, &mut host, 130)),
+        vec![2]
+    );
+
+    // 20ms later (< 100ms throttle) the decoder fails: must immediately send an IDR request (0).
+    viewer.request_keyframe(150).unwrap();
+    assert_eq!(
+        keyframe_request_ltr(&pump(&mut viewer, &mut host, 150)),
+        vec![0]
+    );
+}

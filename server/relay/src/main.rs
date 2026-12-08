@@ -9,7 +9,7 @@ use dashmap::DashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use velodesk_protocol::{RelayBindPacket, HEADER_LEN};
 use velodesk_transport::{
     bind_tuned_udp_socket_reuseport, build_stun_binding_response, parse_stun_binding_request,
@@ -45,7 +45,7 @@ struct TokenBucket {
 }
 
 impl TokenBucket {
-    fn new(max_bps: u32) -> Self {
+    fn new(max_bps: u32, now: Instant) -> Self {
         let bytes_per_sec = (max_bps as f64 / 8.0).max(64_000.0);
         // Allow 500ms burst headroom (min 512 KB) so 4K IDR / refinement frames never tail-drop.
         let capacity_bytes = (bytes_per_sec * 0.50).max(512_000.0);
@@ -53,13 +53,12 @@ impl TokenBucket {
             bytes_per_sec,
             capacity_bytes,
             tokens: capacity_bytes,
-            last_refill: Instant::now(),
+            last_refill: now,
         }
     }
 
-    fn allow(&mut self, bytes: usize) -> bool {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+    fn allow(&mut self, bytes: usize, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
         self.last_refill = now;
         self.tokens = (self.tokens + elapsed * self.bytes_per_sec).min(self.capacity_bytes);
         if self.tokens >= bytes as f64 {
@@ -74,10 +73,13 @@ impl TokenBucket {
 struct UdpSessionSlot {
     viewer: Option<SocketAddr>,
     host: Option<SocketAddr>,
-    /// Last time (unix secs) each bound address sent traffic: an active address is pinned.
-    viewer_seen_secs: u64,
-    host_seen_secs: u64,
-    limiter: TokenBucket,
+    /// Monotonic time each bound address last sent traffic: an active address is pinned.
+    viewer_seen: Option<Instant>,
+    host_seen: Option<Instant>,
+    /// Separate per-direction rate limiters so host video bursts never starve viewer Feedback /
+    /// NACK / InputEvent packets heading back to the host.
+    host_to_viewer: TokenBucket,
+    viewer_to_host: TokenBucket,
     last_active_secs: AtomicU64,
 }
 
@@ -85,14 +87,15 @@ struct UdpSessionSlot {
 /// another address. Relay tokens travel in the clear, so without this an on-path observer could
 /// replay one to redirect the session (it still could not decrypt it). Legitimate NAT rebinding
 /// leaves the old address silent, so the new bind is accepted once this window passes.
-const REBIND_GRACE_SECS: u64 = 5;
+const REBIND_GRACE: Duration = Duration::from_secs(5);
 
 type TcpPeerTx = mpsc::Sender<Vec<u8>>;
 
 struct TcpSessionSlot {
     viewer: Option<TcpPeerTx>,
     host: Option<TcpPeerTx>,
-    limiter: TokenBucket,
+    host_to_viewer: TokenBucket,
+    viewer_to_host: TokenBucket,
     last_active_secs: AtomicU64,
 }
 
@@ -197,6 +200,10 @@ async fn run_udp_relay(bind: SocketAddr, secret: [u8; 32]) {
         };
         handles.push(tokio::spawn(udp_relay_worker(sock, sessions.clone(), secret)));
     }
+    if handles.is_empty() {
+        error!(%bind, "UDP relay failed to bind any worker sockets");
+        return;
+    }
     info!(%bind, workers = handles.len(), "UDP relay workers running");
     for h in handles {
         let _ = h.await;
@@ -216,36 +223,44 @@ async fn udp_relay_worker(
         }
     };
     let mut rx = RecvBatch::new(batch_sock.gro_segments());
-    let mut forwards: Vec<(SocketAddr, Bytes)> = Vec::with_capacity(64);
+    let mut forward_dsts: Vec<SocketAddr> = Vec::with_capacity(64);
+    let mut forward_pkts: Vec<Bytes> = Vec::with_capacity(64);
     let mut replies: Vec<SocketAddr> = Vec::new();
     loop {
         if batch_sock.recv(&mut rx).await.is_err() {
             continue;
         }
         let now = now_unix();
-        rx.for_each(|pkt, src| match route_udp_datagram(&sessions, &secret, pkt, src, now) {
-            RelayAction::Forward(dst) => forwards.push((dst, Bytes::copy_from_slice(pkt))),
-            RelayAction::AckBind(to) => replies.push(to),
-            RelayAction::Drop => {}
+        let now_inst = Instant::now();
+        rx.for_each(|pkt, src| {
+            match route_udp_datagram(&sessions, &secret, pkt, src, now, now_inst) {
+                RelayAction::Forward(dst) => {
+                    forward_dsts.push(dst);
+                    forward_pkts.push(Bytes::copy_from_slice(pkt));
+                }
+                RelayAction::AckBind(to) => replies.push(to),
+                RelayAction::Drop => {}
+            }
         });
         for to in replies.drain(..) {
             let _ = batch_sock
                 .send_all(to, &[Bytes::from_static(&RelayBindPacket::ACK_MAGIC)])
                 .await;
         }
-        // Group consecutive datagrams per destination so they can leave as one GSO send.
+        // Group consecutive datagrams per destination so they can leave as one GSO send without
+        // allocating a fresh Vec per run.
         let mut i = 0;
-        while i < forwards.len() {
-            let dst = forwards[i].0;
+        while i < forward_dsts.len() {
+            let dst = forward_dsts[i];
             let mut j = i + 1;
-            while j < forwards.len() && forwards[j].0 == dst {
+            while j < forward_dsts.len() && forward_dsts[j] == dst {
                 j += 1;
             }
-            let run: Vec<Bytes> = forwards[i..j].iter().map(|(_, b)| b.clone()).collect();
-            let _ = batch_sock.send_all(dst, &run).await;
+            let _ = batch_sock.send_all(dst, &forward_pkts[i..j]).await;
             i = j;
         }
-        forwards.clear();
+        forward_dsts.clear();
+        forward_pkts.clear();
     }
 }
 
@@ -262,37 +277,41 @@ fn route_udp_datagram(
     pkt: &[u8],
     src: SocketAddr,
     now: u64,
+    now_inst: Instant,
 ) -> RelayAction {
-    // 1. Authenticated RelayBindPacket.
+    // 1. Authenticated role-bound RelayBindPacket.
     if let Some(bind_pkt) = RelayBindPacket::decode(pkt) {
-        if !bind_pkt.token.verify(secret, now) {
-            warn!(%src, session_id = bind_pkt.token.session_id, "rejected invalid/expired relay token");
+        if !bind_pkt.verify(secret, now) {
+            warn!(%src, session_id = bind_pkt.token.session_id, "rejected invalid/expired/role-mismatched relay token");
             return RelayAction::Drop;
         }
         let sid = bind_pkt.token.session_id;
         let mut slot = sessions.entry(sid).or_insert_with(|| UdpSessionSlot {
             viewer: None,
             host: None,
-            viewer_seen_secs: 0,
-            host_seen_secs: 0,
-            limiter: TokenBucket::new(bind_pkt.token.max_bps),
+            viewer_seen: None,
+            host_seen: None,
+            host_to_viewer: TokenBucket::new(bind_pkt.token.max_bps, now_inst),
+            viewer_to_host: TokenBucket::new(bind_pkt.token.max_bps, now_inst),
             last_active_secs: AtomicU64::new(now),
         });
         let (bound, seen) = if bind_pkt.is_host {
-            (slot.host, slot.host_seen_secs)
+            (slot.host, slot.host_seen)
         } else {
-            (slot.viewer, slot.viewer_seen_secs)
+            (slot.viewer, slot.viewer_seen)
         };
-        if bound.is_some_and(|b| b != src) && now.saturating_sub(seen) < REBIND_GRACE_SECS {
+        if bound.is_some_and(|b| b != src)
+            && seen.is_some_and(|t| now_inst.saturating_duration_since(t) < REBIND_GRACE)
+        {
             warn!(session_id = sid, is_host = bind_pkt.is_host, %src, "rejected rebind of an active relay peer");
             return RelayAction::Drop;
         }
         if bind_pkt.is_host {
             slot.host = Some(src);
-            slot.host_seen_secs = now;
+            slot.host_seen = Some(now_inst);
         } else {
             slot.viewer = Some(src);
-            slot.viewer_seen_secs = now;
+            slot.viewer_seen = Some(now_inst);
         }
         slot.last_active_secs.store(now, Ordering::Relaxed);
         drop(slot);
@@ -308,19 +327,24 @@ fn route_udp_datagram(
     let Some(mut slot) = sessions.get_mut(&session_id) else {
         return RelayAction::Drop;
     };
-    slot.last_active_secs.store(now, Ordering::Relaxed);
-    let dst = if slot.viewer == Some(src) {
-        slot.viewer_seen_secs = now;
-        slot.host
+    if slot.viewer == Some(src) {
+        slot.viewer_seen = Some(now_inst);
+        slot.last_active_secs.store(now, Ordering::Relaxed);
+        let dst = slot.host;
+        match dst {
+            Some(d) if slot.viewer_to_host.allow(pkt.len(), now_inst) => RelayAction::Forward(d),
+            _ => RelayAction::Drop,
+        }
     } else if slot.host == Some(src) {
-        slot.host_seen_secs = now;
-        slot.viewer
+        slot.host_seen = Some(now_inst);
+        slot.last_active_secs.store(now, Ordering::Relaxed);
+        let dst = slot.viewer;
+        match dst {
+            Some(d) if slot.host_to_viewer.allow(pkt.len(), now_inst) => RelayAction::Forward(d),
+            _ => RelayAction::Drop,
+        }
     } else {
-        None
-    };
-    match dst {
-        Some(d) if slot.limiter.allow(pkt.len()) => RelayAction::Forward(d),
-        _ => RelayAction::Drop,
+        RelayAction::Drop
     }
 }
 
@@ -361,7 +385,8 @@ async fn handle_tcp_peer(
         return Ok(());
     };
     let now = now_unix();
-    if !bind_pkt.token.verify(&secret, now) {
+    let now_inst = Instant::now();
+    if !bind_pkt.verify(&secret, now) {
         warn!(%peer_addr, "rejected invalid TCP relay token");
         return Ok(());
     }
@@ -370,12 +395,14 @@ async fn handle_tcp_peer(
     let sid = bind_pkt.token.session_id;
     let is_host = bind_pkt.is_host;
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
+    let my_tx = tx.clone();
 
     {
         let mut slot = sessions.entry(sid).or_insert_with(|| TcpSessionSlot {
             viewer: None,
             host: None,
-            limiter: TokenBucket::new(bind_pkt.token.max_bps),
+            host_to_viewer: TokenBucket::new(bind_pkt.token.max_bps, now_inst),
+            viewer_to_host: TokenBucket::new(bind_pkt.token.max_bps, now_inst),
             last_active_secs: AtomicU64::new(now),
         });
         if is_host {
@@ -414,12 +441,15 @@ async fn handle_tcp_peer(
 
         let peer_tx = if let Some(mut slot) = sessions.get_mut(&sid) {
             slot.last_active_secs.store(now_unix(), Ordering::Relaxed);
-            if slot.limiter.allow(len) {
-                if is_host {
+            let now_inst = Instant::now();
+            if is_host {
+                if slot.host_to_viewer.allow(len, now_inst) {
                     slot.viewer.clone()
                 } else {
-                    slot.host.clone()
+                    None
                 }
+            } else if slot.viewer_to_host.allow(len, now_inst) {
+                slot.host.clone()
             } else {
                 None
             }
@@ -435,8 +465,10 @@ async fn handle_tcp_peer(
     write_task.abort();
     let should_remove = if let Some(mut slot) = sessions.get_mut(&sid) {
         if is_host {
-            slot.host = None;
-        } else {
+            if slot.host.as_ref().is_some_and(|t| t.same_channel(&my_tx)) {
+                slot.host = None;
+            }
+        } else if slot.viewer.as_ref().is_some_and(|t| t.same_channel(&my_tx)) {
             slot.viewer = None;
         }
         slot.host.is_none() && slot.viewer.is_none()
@@ -454,9 +486,17 @@ mod tests {
     use super::*;
     use velodesk_protocol::RelayToken;
 
-    fn bind(sessions: &DashMap<u32, UdpSessionSlot>, secret: &[u8; 32], token: RelayToken, is_host: bool, src: SocketAddr, now: u64) -> RelayAction {
+    fn bind(
+        sessions: &DashMap<u32, UdpSessionSlot>,
+        secret: &[u8; 32],
+        token: RelayToken,
+        is_host: bool,
+        src: SocketAddr,
+        now: u64,
+        now_inst: Instant,
+    ) -> RelayAction {
         let pkt = RelayBindPacket { is_host, token }.encode();
-        route_udp_datagram(sessions, secret, &pkt, src, now)
+        route_udp_datagram(sessions, secret, &pkt, src, now, now_inst)
     }
 
     fn media(session_id: u32) -> Vec<u8> {
@@ -471,24 +511,33 @@ mod tests {
         let secret = [7u8; 32];
         let sessions = DashMap::new();
         let now = 1_000_000u64;
-        let token = RelayToken::issue(&secret, 42, now + 600, 50_000_000);
+        let t0 = Instant::now();
+        let host_token = RelayToken::issue(&secret, 42, now + 600, 50_000_000, true);
+        let viewer_token = RelayToken::issue(&secret, 42, now + 600, 50_000_000, false);
         let host: SocketAddr = "10.0.0.1:5000".parse().unwrap();
         let viewer: SocketAddr = "10.0.0.2:6000".parse().unwrap();
         let attacker: SocketAddr = "10.6.6.6:6666".parse().unwrap();
 
-        assert_eq!(bind(&sessions, &secret, token, true, host, now), RelayAction::AckBind(host));
-        assert_eq!(bind(&sessions, &secret, token, false, viewer, now), RelayAction::AckBind(viewer));
-        assert_eq!(route_udp_datagram(&sessions, &secret, &media(42), host, now), RelayAction::Forward(viewer));
-        assert_eq!(route_udp_datagram(&sessions, &secret, &media(42), viewer, now), RelayAction::Forward(host));
-        assert_eq!(route_udp_datagram(&sessions, &secret, &media(42), attacker, now), RelayAction::Drop);
+        // A sniffed host token cannot be flipped to claim the unoccupied viewer slot.
+        assert_eq!(bind(&sessions, &secret, host_token, true, host, now, t0), RelayAction::AckBind(host));
+        assert_eq!(
+            bind(&sessions, &secret, host_token, false, attacker, now, t0),
+            RelayAction::Drop
+        );
 
-        // A replayed token from another address cannot steal the viewer slot while it is active.
-        assert_eq!(bind(&sessions, &secret, token, false, attacker, now + 1), RelayAction::Drop);
-        assert_eq!(route_udp_datagram(&sessions, &secret, &media(42), host, now + 1), RelayAction::Forward(viewer));
+        assert_eq!(bind(&sessions, &secret, viewer_token, false, viewer, now, t0), RelayAction::AckBind(viewer));
+        assert_eq!(route_udp_datagram(&sessions, &secret, &media(42), host, now, t0), RelayAction::Forward(viewer));
+        assert_eq!(route_udp_datagram(&sessions, &secret, &media(42), viewer, now, t0), RelayAction::Forward(host));
+        assert_eq!(route_udp_datagram(&sessions, &secret, &media(42), attacker, now, t0), RelayAction::Drop);
+
+        // A replayed viewer token from another address cannot steal the active viewer slot.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(bind(&sessions, &secret, viewer_token, false, attacker, now + 1, t1), RelayAction::Drop);
+        assert_eq!(route_udp_datagram(&sessions, &secret, &media(42), host, now + 1, t1), RelayAction::Forward(viewer));
 
         // Forged tokens are rejected outright.
-        let forged = RelayToken::issue(&[9u8; 32], 42, now + 600, 50_000_000);
-        assert_eq!(bind(&sessions, &secret, forged, true, attacker, now + 1), RelayAction::Drop);
+        let forged = RelayToken::issue(&[9u8; 32], 42, now + 600, 50_000_000, true);
+        assert_eq!(bind(&sessions, &secret, forged, true, attacker, now + 1, t1), RelayAction::Drop);
     }
 
     #[test]
@@ -496,16 +545,58 @@ mod tests {
         let secret = [7u8; 32];
         let sessions = DashMap::new();
         let now = 2_000_000u64;
-        let token = RelayToken::issue(&secret, 77, now + 600, 50_000_000);
+        let t0 = Instant::now();
+        let host_token = RelayToken::issue(&secret, 77, now + 600, 50_000_000, true);
+        let viewer_token = RelayToken::issue(&secret, 77, now + 600, 50_000_000, false);
         let host: SocketAddr = "10.0.0.1:5000".parse().unwrap();
         let viewer_old: SocketAddr = "10.0.0.2:6000".parse().unwrap();
         let viewer_new: SocketAddr = "10.0.0.2:6001".parse().unwrap();
-        bind(&sessions, &secret, token, true, host, now);
-        bind(&sessions, &secret, token, false, viewer_old, now);
+        bind(&sessions, &secret, host_token, true, host, now, t0);
+        bind(&sessions, &secret, viewer_token, false, viewer_old, now, t0);
         // The old mapping went quiet (NAT rebinding): the new address takes over.
-        let later = now + REBIND_GRACE_SECS + 1;
-        assert_eq!(bind(&sessions, &secret, token, false, viewer_new, later), RelayAction::AckBind(viewer_new));
-        assert_eq!(route_udp_datagram(&sessions, &secret, &media(77), host, later), RelayAction::Forward(viewer_new));
+        let later_unix = now + REBIND_GRACE.as_secs() + 1;
+        let later_inst = t0 + REBIND_GRACE + Duration::from_secs(1);
+        assert_eq!(
+            bind(&sessions, &secret, viewer_token, false, viewer_new, later_unix, later_inst),
+            RelayAction::AckBind(viewer_new)
+        );
+        assert_eq!(
+            route_udp_datagram(&sessions, &secret, &media(77), host, later_unix, later_inst),
+            RelayAction::Forward(viewer_new)
+        );
+    }
+
+    #[test]
+    fn host_video_burst_exhausting_rate_limit_does_not_starve_viewer_feedback() {
+        let secret = [5u8; 32];
+        let sessions = DashMap::new();
+        let now = 3_000_000u64;
+        let t0 = Instant::now();
+        let host_token = RelayToken::issue(&secret, 88, now + 600, 1_000_000, true);
+        let viewer_token = RelayToken::issue(&secret, 88, now + 600, 1_000_000, false);
+        let host: SocketAddr = "10.0.0.1:5000".parse().unwrap();
+        let viewer: SocketAddr = "10.0.0.2:6000".parse().unwrap();
+        bind(&sessions, &secret, host_token, true, host, now, t0);
+        bind(&sessions, &secret, viewer_token, false, viewer, now, t0);
+
+        // Exhaust host -> viewer token bucket completely (capacity = 512 KB floor).
+        let mut big = media(88);
+        big.resize(1200, 0xAA);
+        let mut dropped = false;
+        for _ in 0..600 {
+            if route_udp_datagram(&sessions, &secret, &big, host, now, t0) == RelayAction::Drop {
+                dropped = true;
+                break;
+            }
+        }
+        assert!(dropped, "host -> viewer bucket must rate-limit excessive bursts");
+
+        // Viewer -> host Feedback / NACK / InputEvent must still pass unaffected.
+        let feedback = media(88);
+        assert_eq!(
+            route_udp_datagram(&sessions, &secret, &feedback, viewer, now, t0),
+            RelayAction::Forward(host)
+        );
     }
 
     #[tokio::test]
@@ -518,9 +609,10 @@ mod tests {
 
         let host = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let viewer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let token = RelayToken::issue(&secret, 5, now_unix() + 600, 400_000_000);
+        let host_token = RelayToken::issue(&secret, 5, now_unix() + 600, 400_000_000, true);
+        let viewer_token = RelayToken::issue(&secret, 5, now_unix() + 600, 400_000_000, false);
         let mut ack = [0u8; 16];
-        for (sock, is_host) in [(&host, true), (&viewer, false)] {
+        for (sock, is_host, token) in [(&host, true, host_token), (&viewer, false, viewer_token)] {
             sock.send_to(&RelayBindPacket { is_host, token }.encode(), relay_addr).await.unwrap();
             let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut ack)).await.unwrap().unwrap();
             assert_eq!(&ack[..n], &RelayBindPacket::ACK_MAGIC);

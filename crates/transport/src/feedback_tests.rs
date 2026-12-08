@@ -258,3 +258,67 @@ fn frame_timing_reports_host_latency_and_receive_time_including_nack_wait() {
         "host latency carried; receive time includes the NACK round trip"
     );
 }
+
+#[test]
+fn loss_tracker_counts_loss_accurately_starting_from_seq_zero() {
+    use crate::LossTracker;
+    let mut lt = LossTracker::new();
+    for seq in 0..10u64 {
+        if seq == 5 {
+            continue;
+        }
+        lt.record_seq(seq);
+    }
+    assert_eq!(lt.loss_permille(50), 100, "1 of 10 packets lost = 100‰");
+}
+
+#[test]
+fn sub_ms_lan_feedback_echo_rounding_does_not_drop_rtt_samples() {
+    let (mut host, mut viewer) = pair();
+    // Simulate Feedback sent at t=50 echoed back at t=99 with echo_delay_ms=50 (1ms rounding skew).
+    host.tick(50).unwrap();
+    let host_fb = host.drain_outbound(16, 50).unwrap();
+    for (_, w) in host_fb {
+        viewer.on_datagram(&w, 100).unwrap();
+    }
+    viewer.tick(150).unwrap();
+    let viewer_fb = viewer.drain_outbound(16, 150).unwrap();
+    let mut rtt_events = Vec::new();
+    for (_, w) in viewer_fb {
+        for ev in host.on_datagram(&w, 99).unwrap() {
+            if let SessionEvent::RttUpdated(r) = ev {
+                rtt_events.push(r);
+            }
+        }
+    }
+    assert_eq!(rtt_events, vec![1], "1ms rounding skew must clamp to 1ms, not wrap/drop");
+}
+
+#[test]
+fn oversized_control_packet_is_rejected_at_enqueue_without_dropping_other_packets() {
+    use velodesk_protocol::{CursorImage, CursorUpdate, InputEvent, MAX_PLAINTEXT_PAYLOAD_LEN};
+
+    let (mut host, _viewer) = pair();
+    host.enqueue_input(InputEvent::MouseMoveRel { dx: 5, dy: -3 });
+    let huge_cursor = CursorUpdate {
+        visible: true,
+        hash: 42,
+        image: Some(CursorImage {
+            width: 128,
+            height: 128,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_zstd: Bytes::from(vec![0xAB; MAX_PLAINTEXT_PAYLOAD_LEN + 200]),
+        }),
+    };
+    assert!(
+        host.enqueue_cursor(&huge_cursor, 10).is_err(),
+        "oversized cursor must fail fast at enqueue time"
+    );
+    let drained = host.drain_outbound(16, 10).unwrap();
+    assert_eq!(
+        drained.len(),
+        1,
+        "previously queued P0 input packet must still be drained cleanly"
+    );
+}

@@ -394,7 +394,13 @@ impl ScreenCapturer for WindowsDxgiCapturer {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
-            let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            // `AcquireNextFrame` takes integer milliseconds; avoid truncating sub-ms waits to 0
+            // (which would busy-spin during the last millisecond of every frame interval).
+            let timeout_ms = if timeout.is_zero() {
+                0
+            } else {
+                timeout.as_millis().clamp(1, u32::MAX as u128) as u32
+            };
 
             match self
                 .duplication

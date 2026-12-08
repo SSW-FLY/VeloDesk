@@ -196,7 +196,9 @@ fn ensure_native_renderer(
         _ => return None,
     };
 
-    match NativeRenderer::attach(surface_handle) {
+    // SAFETY: `surface_handle` comes from the live main Tauri window and outlives the renderer
+    // (which is detached/dropped on window teardown).
+    match unsafe { NativeRenderer::attach(surface_handle) } {
         Ok(renderer) => {
             let target = renderer.decoder_device_target();
             let name = renderer.renderer_name().to_string();

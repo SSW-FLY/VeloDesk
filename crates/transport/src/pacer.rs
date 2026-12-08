@@ -54,17 +54,28 @@ impl Pacer {
         base.max(drain).max(Self::MIN_RATE_BPS)
     }
 
-    /// Re-plans the rate for the current backlog: `rate_for` whenever the backlog grows (a new
-    /// frame was queued), otherwise the previous plan is kept until the queue drains.
+    /// Re-plans the rate for the current backlog: raises `drain_bps` whenever the backlog grows
+    /// (a new frame was queued), otherwise keeps the previous plan until the queue drains.
     pub fn update(&mut self, target_bps: u32, queued_bytes: usize, frame_interval: Duration) {
         if queued_bytes == 0 {
             self.drain_bps = 0;
         } else if queued_bytes > self.last_queued {
-            self.drain_bps = Self::rate_for(target_bps, queued_bytes, frame_interval);
+            self.drain_bps = self
+                .drain_bps
+                .max(Self::rate_for(target_bps, queued_bytes, frame_interval));
         }
         self.last_queued = queued_bytes;
         let rate = Self::rate_for(target_bps, 0, frame_interval).max(self.drain_bps);
         self.set_rate(rate);
+    }
+
+    /// Records the media bytes remaining after a drain pass so the next `update` accurately
+    /// detects both an emptied queue (clearing any elevated IDR drain rate) and newly queued frames.
+    pub fn on_drained(&mut self, remaining_bytes: usize) {
+        if remaining_bytes == 0 {
+            self.drain_bps = 0;
+        }
+        self.last_queued = remaining_bytes;
     }
 
     pub fn set_rate(&mut self, rate_bps: u64) {
@@ -164,5 +175,29 @@ mod tests {
         let idr = Pacer::rate_for(20_000_000, 600_000, frame);
         assert!((280_000_000..=300_000_000).contains(&idr), "{idr}");
         assert_eq!(Pacer::rate_for(100_000, 0, frame), Pacer::MIN_RATE_BPS);
+    }
+
+    #[test]
+    fn on_drained_clears_stale_idr_rate_and_detects_mid_drain_backlog_growth() {
+        let frame = Duration::from_micros(16_667);
+        let mut p = Pacer::new(Pacer::MIN_RATE_BPS);
+        // 1. A 600 KB IDR elevates drain_bps to ~288 Mbps, drains down to 30 KB, then empties.
+        p.update(10_000_000, 600_000, frame);
+        assert!(p.rate_bps() > 250_000_000);
+        p.update(10_000_000, 30_000, frame);
+        p.on_drained(0);
+        // Next small P-frame arrives immediately before an idle tick: must use base 25 Mbps, not 288 Mbps.
+        p.update(10_000_000, 20_000, frame);
+        assert_eq!(p.rate_bps(), 25_000_000);
+
+        // 2. Partial drain followed by a new frame: total bytes (120 KB) < prior start (150 KB),
+        //    yet grew from post-drain remainder (10 KB -> 120 KB) so drain_bps must rise.
+        p.on_drained(0);
+        p.update(10_000_000, 150_000, frame);
+        let first_rate = p.rate_bps();
+        p.on_drained(10_000);
+        // Suppose target_bps dropped or a larger frame arrives after draining to 10 KB:
+        p.update(10_000_000, 300_000, frame);
+        assert!(p.rate_bps() > first_rate);
     }
 }

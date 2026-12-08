@@ -52,10 +52,12 @@ pub fn mailbox<T>() -> (MailboxSender<T>, MailboxReceiver<T>) {
 impl<T> MailboxSender<T> {
     /// Stores `value`, replacing an unconsumed one. Returns true if a value was replaced.
     pub fn publish(&self, value: T) -> bool {
-        let replaced = {
+        let prev = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.slot.replace(value).is_some()
+            st.slot.replace(value)
         };
+        let replaced = prev.is_some();
+        drop(prev);
         if replaced {
             self.inner.replaced.fetch_add(1, Ordering::Relaxed);
         }

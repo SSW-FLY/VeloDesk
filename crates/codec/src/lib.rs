@@ -187,6 +187,11 @@ pub trait VideoDecoder: Send {
     }
 }
 
+/// True on platforms whose hardware encoder implements Long Term Reference loss-resilient mode.
+pub const fn platform_supports_loss_resilient() -> bool {
+    cfg!(target_os = "macos")
+}
+
 /// Creates the platform-native zero-latency hardware encoder, optionally binding directly to
 /// the capturer's GPU device/surface for true 0-copy VRAM streaming.
 pub fn create_hardware_encoder_for_surface(

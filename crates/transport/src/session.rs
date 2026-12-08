@@ -6,7 +6,7 @@ use velodesk_protocol::{
     DisplayConfigMsg, FeedbackPacket, InputEvent, KeepalivePacket, KeyframeReq, MsgType,
     MtuProbePacket, NackPacket, PacketFlags, PacketHeader, ProtocolError, SessionCrypto,
     VideoFramePayload, VideoSlicePayload, WirePacket, AEAD_TAG_LEN, DEFAULT_UDP_PACKET_LEN,
-    HEADER_LEN, MAX_UDP_PACKET_LEN,
+    HEADER_LEN, MAX_PLAINTEXT_PAYLOAD_LEN, MAX_UDP_PACKET_LEN,
 };
 
 use crate::abr::{AbrConfig, AbrController};
@@ -105,6 +105,7 @@ pub struct VeloSession {
     outbound_clipboard: Option<OutboundClipboard>,
     inbound_clipboard: Option<InboundClipboard>,
     last_keyframe_req_ms: Option<u64>,
+    last_keyframe_req_ltr: Option<u16>,
     /// `(peer send_ts_ms, local receive time)` of the latest peer feedback, echoed back for RTT.
     last_peer_feedback: Option<(u32, u64)>,
     last_completed_clipboard_id: u32,
@@ -131,6 +132,7 @@ impl VeloSession {
             outbound_clipboard: None,
             inbound_clipboard: None,
             last_keyframe_req_ms: None,
+            last_keyframe_req_ltr: None,
             last_peer_feedback: None,
             last_completed_clipboard_id: 0,
             last_feedback_sent_ms: 0,
@@ -353,15 +355,10 @@ impl VeloSession {
         Ok(())
     }
 
-    /// Drains up to `max_packets` outbound encrypted UDP datagrams strictly in P0 -> P1 -> P2 order.
-    /// Packets are sealed here, at send time: each gets the next transport sequence and the
-    /// current send timestamp (`time_delta_ms`) for one-way delay measurement.
-    pub fn drain_outbound(&mut self, max_packets: usize, now_ms: u64) -> Result<Vec<(Priority, Bytes)>> {
-        let mut out = Vec::with_capacity(max_packets.min(64));
-        while out.len() < max_packets {
-            let Some((prio, item)) = self.scheduler.pop_next() else {
-                break;
-            };
+    /// Pops one item from the scheduler and seals it with the next transport sequence and send
+    /// timestamp. Oversized individual packets are skipped rather than aborting a whole batch.
+    fn pop_and_seal_one(&mut self, now_ms: u64) -> Result<Option<(Priority, Bytes)>> {
+        while let Some((prio, item)) = self.scheduler.pop_next() {
             let mut packet = match item {
                 OutboundItem::Packet(p) => p,
                 OutboundItem::Input(ev) => {
@@ -370,9 +367,35 @@ impl VeloSession {
                 }
             };
             packet.header.time_delta_ms = (now_ms & 0xFFFF) as u16;
-            let datagram = self.crypto.seal(&packet)?;
-            self.stats.bytes_sent += datagram.len() as u64;
-            out.push((prio, datagram));
+            match self.crypto.seal(&packet) {
+                Ok(datagram) => {
+                    self.stats.bytes_sent += datagram.len() as u64;
+                    return Ok(Some((prio, datagram)));
+                }
+                Err(ProtocolError::PayloadTooLarge { actual, max }) => {
+                    tracing::warn!(
+                        msg_type = ?packet.header.msg_type,
+                        actual,
+                        max,
+                        "dropped oversized outbound packet instead of aborting batch"
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Drains up to `max_packets` outbound encrypted UDP datagrams strictly in P0 -> P1 -> P2 order.
+    /// Packets are sealed here, at send time: each gets the next transport sequence and the
+    /// current send timestamp (`time_delta_ms`) for one-way delay measurement.
+    pub fn drain_outbound(&mut self, max_packets: usize, now_ms: u64) -> Result<Vec<(Priority, Bytes)>> {
+        let mut out = Vec::with_capacity(max_packets.min(64));
+        while out.len() < max_packets {
+            let Some(sealed) = self.pop_and_seal_one(now_ms)? else {
+                break;
+            };
+            out.push(sealed);
         }
         Ok(out)
     }
@@ -398,12 +421,13 @@ impl VeloSession {
             if prio != Priority::P0Control && !pacer.can_send() {
                 break;
             }
-            let mut batch = self.drain_outbound(1, now_ms)?;
-            if let Some((p, d)) = batch.pop() {
-                pacer.consume(d.len());
-                out.push((p, d));
-            }
+            let Some((p, d)) = self.pop_and_seal_one(now_ms)? else {
+                break;
+            };
+            pacer.consume(d.len());
+            out.push((p, d));
         }
+        pacer.on_drained(self.scheduler.queued_media_bytes());
         Ok(out)
     }
 
@@ -610,12 +634,18 @@ impl VeloSession {
                 let fb = FeedbackPacket::decode(&pkt.payload)?;
                 // RTT from the timestamp echo: our own send time, minus the peer's hold time.
                 if fb.echo_ts_ms != 0 {
-                    let rtt = (now_ms as u32)
-                        .wrapping_sub(fb.echo_ts_ms)
-                        .wrapping_sub(fb.echo_delay_ms as u32);
-                    if rtt < 10_000 {
-                        self.on_rtt_sample(rtt as u16);
-                        events.push(SessionEvent::RttUpdated(self.loss_tracker.rtt_ms));
+                    let elapsed = (now_ms as u32).wrapping_sub(fb.echo_ts_ms);
+                    let delay = fb.echo_delay_ms as u32;
+                    if elapsed < 10_000 {
+                        if elapsed >= delay {
+                            self.on_rtt_sample((elapsed - delay) as u16);
+                            events.push(SessionEvent::RttUpdated(self.loss_tracker.rtt_ms));
+                        } else if delay - elapsed <= 2 {
+                            // Sub-ms LAN rounding can make peer hold time look 1-2ms longer than
+                            // elapsed; clamp to 0ms (smoothed floor is 1ms) instead of dropping it.
+                            self.on_rtt_sample(0);
+                            events.push(SessionEvent::RttUpdated(self.loss_tracker.rtt_ms));
+                        }
                     }
                 }
                 self.last_peer_feedback = Some((fb.send_ts_ms, now_ms));
@@ -693,8 +723,8 @@ impl VeloSession {
             self.last_feedback_sent_ms = now_ms;
             self.loss_tracker.decay_idle(now_ms);
             let (echo_ts_ms, echo_delay_ms) = match self.last_peer_feedback {
-                Some((ts, rx_at)) if ts != 0 => {
-                    (ts, now_ms.saturating_sub(rx_at).min(u16::MAX as u64) as u16)
+                Some((ts, rx_at)) if ts != 0 && now_ms.saturating_sub(rx_at) < u16::MAX as u64 => {
+                    (ts, now_ms.saturating_sub(rx_at) as u16)
                 }
                 _ => (0, 0),
             };
@@ -793,10 +823,12 @@ impl VeloSession {
         let _ = self.video_rx.take_loss_pending();
         self.loss_tracker.confirmed_ltr_id = self.video_rx.confirmed_ltr();
         self.stats.video_frames_discarded = self.video_rx.counters.frames_discarded;
-        let recently = self
-            .last_keyframe_req_ms
-            .is_some_and(|t| now_ms.saturating_sub(t) < 100);
-        if !recently {
+        // Never suppress upgrading a recent LTR refresh request to a mandatory IDR (`preferred_ltr_id == 0`).
+        let recently_idr = self.last_keyframe_req_ltr == Some(0)
+            && self
+                .last_keyframe_req_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) < 100);
+        if !recently_idr {
             self.send_keyframe_req(now_ms)?;
         }
         Ok(())
@@ -852,6 +884,7 @@ impl VeloSession {
             self.control_packet(MsgType::KeyframeReq, PacketFlags::NONE, req.encode(), now_ms)?;
         self.scheduler.push_p0(sealed);
         self.last_keyframe_req_ms = Some(now_ms);
+        self.last_keyframe_req_ltr = Some(req.preferred_ltr_id);
         self.stats.keyframe_requests_sent += 1;
         Ok(())
     }
@@ -875,6 +908,13 @@ impl VeloSession {
         payload: Bytes,
         now_ms: u64,
     ) -> Result<WirePacket> {
+        if payload.len() > MAX_PLAINTEXT_PAYLOAD_LEN {
+            return Err(ProtocolError::PayloadTooLarge {
+                actual: payload.len(),
+                max: MAX_PLAINTEXT_PAYLOAD_LEN,
+            }
+            .into());
+        }
         let seq = self.next_control_seq;
         self.next_control_seq = self.next_control_seq.wrapping_add(1).max(1);
         let pkt = WirePacket::new(

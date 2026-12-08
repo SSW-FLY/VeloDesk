@@ -9,7 +9,7 @@ use crate::header::{
     MAX_PLAINTEXT_PAYLOAD_LEN,
 };
 
-/// Default conservative shard payload size (1168B -> 1200B encrypted UDP packet).
+/// Default conservative shard payload size (1164B -> 1200B encrypted UDP packet).
 pub const DEFAULT_SHARD_LEN: usize = DEFAULT_PLAINTEXT_PAYLOAD_LEN;
 
 /// Maximum shard payload size when PMTUD confirms 1440B+ path MTU.
@@ -92,7 +92,7 @@ impl AdaptiveFecPolicy {
     }
 }
 
-/// Fragments a video frame using conservative 1200B MTU (`DEFAULT_SHARD_LEN = 1168B`).
+/// Fragments a video frame using conservative 1200B MTU (`DEFAULT_SHARD_LEN = 1164B`).
 pub fn fragment_frame(
     session_id: u32,
     frame_id: u32,

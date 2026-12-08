@@ -1014,7 +1014,7 @@ impl NackPacket {
     }
 }
 
-/// Periodic receiver-to-sender congestion & LTR acknowledgement report (16 bytes).
+/// Periodic receiver-to-sender congestion & LTR acknowledgement report (26 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FeedbackPacket {
     pub rtt_ms: u16,
@@ -1264,8 +1264,16 @@ pub struct RelayToken {
 impl RelayToken {
     pub const WIRE_LEN: usize = 32;
 
-    pub fn issue(secret: &[u8; 32], session_id: u32, expiry_unix: u64, max_bps: u32) -> Self {
-        let mac = Self::compute_mac(secret, session_id, expiry_unix, max_bps);
+    /// Issues a role-bound relay token (`is_host` is authenticated inside the MAC so an observer
+    /// cannot flip the role bit in a sniffed `RelayBindPacket` to claim the opposite peer's slot).
+    pub fn issue(
+        secret: &[u8; 32],
+        session_id: u32,
+        expiry_unix: u64,
+        max_bps: u32,
+        is_host: bool,
+    ) -> Self {
+        let mac = Self::compute_mac(secret, session_id, expiry_unix, max_bps, is_host);
         Self {
             session_id,
             expiry_unix,
@@ -1274,20 +1282,28 @@ impl RelayToken {
         }
     }
 
-    pub fn verify(&self, secret: &[u8; 32], now_unix: u64) -> bool {
+    pub fn verify(&self, secret: &[u8; 32], now_unix: u64, is_host: bool) -> bool {
         if now_unix > self.expiry_unix {
             return false;
         }
-        let expected = Self::compute_mac(secret, self.session_id, self.expiry_unix, self.max_bps);
+        let expected =
+            Self::compute_mac(secret, self.session_id, self.expiry_unix, self.max_bps, is_host);
         constant_time_eq(&self.mac, &expected)
     }
 
-    fn compute_mac(secret: &[u8; 32], session_id: u32, expiry_unix: u64, max_bps: u32) -> [u8; 16] {
+    fn compute_mac(
+        secret: &[u8; 32],
+        session_id: u32,
+        expiry_unix: u64,
+        max_bps: u32,
+        is_host: bool,
+    ) -> [u8; 16] {
         let mut h = blake3::Hasher::new_keyed(secret);
-        h.update(b"velodesk-relay-token-v1");
+        h.update(b"velodesk-relay-token-v2");
         h.update(&session_id.to_be_bytes());
         h.update(&expiry_unix.to_be_bytes());
         h.update(&max_bps.to_be_bytes());
+        h.update(&[u8::from(is_host)]);
         let out = h.finalize();
         let mut mac = [0u8; 16];
         mac.copy_from_slice(&out.as_bytes()[..16]);
@@ -1337,6 +1353,10 @@ impl RelayBindPacket {
         out[4] = u8::from(self.is_host);
         out[5..37].copy_from_slice(&self.token.to_bytes());
         out
+    }
+
+    pub fn verify(&self, secret: &[u8; 32], now_unix: u64) -> bool {
+        self.token.verify(secret, now_unix, self.is_host)
     }
 
     pub fn decode(data: &[u8]) -> Option<Self> {

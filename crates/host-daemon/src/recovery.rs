@@ -23,7 +23,9 @@ pub(crate) enum RecoveryAction {
 }
 
 pub(crate) struct RecoveryPolicy {
-    /// Relayed paths are lossy and high-RTT: always loss-resilient.
+    /// Whether this host's encoder platform supports LTR loss-resilient mode.
+    ltr_capable: bool,
+    /// Relayed paths are lossy and high-RTT: always loss-resilient when supported.
     forced: bool,
     loss_resilient: bool,
     recent_requests: VecDeque<Instant>,
@@ -41,15 +43,25 @@ impl RecoveryPolicy {
     const IDR_THROTTLE: Duration = Duration::from_millis(350);
     const LTR_THROTTLE: Duration = Duration::from_millis(150);
 
-    pub fn new(is_relay: bool) -> Self {
+    pub fn new(is_relay: bool, ltr_capable: bool) -> Self {
+        let forced = is_relay && ltr_capable;
         Self {
-            forced: is_relay,
-            loss_resilient: is_relay,
+            ltr_capable,
+            forced,
+            loss_resilient: forced,
             recent_requests: VecDeque::new(),
             last_request: None,
             last_idr: None,
             last_ltr: None,
         }
+    }
+
+    /// Disables loss-resilient mode switching when the hardware encoder reports no LTR support
+    /// (e.g. legacy Intel Macs without low-latency rate control), avoiding useless recreations.
+    pub fn disable_ltr(&mut self) {
+        self.ltr_capable = false;
+        self.forced = false;
+        self.loss_resilient = false;
     }
 
     #[cfg(test)]
@@ -65,20 +77,17 @@ impl RecoveryPolicy {
         encoder_ltr: bool,
         now: Instant,
     ) -> RecoveryAction {
-        self.last_request = Some(now);
-        self.recent_requests.push_back(now);
-        self.prune(now);
-        if !self.loss_resilient && self.recent_requests.len() >= Self::LOSSES_TO_ENABLE {
-            self.loss_resilient = true;
-        }
-
         if preferred_ltr_id != 0 && encoder_ltr {
-            if self
+            let throttled = self
                 .last_ltr
                 .is_some_and(|t| now.duration_since(t) < Self::LTR_THROTTLE)
-            {
+                || self
+                    .last_idr
+                    .is_some_and(|t| now.duration_since(t) < Self::LTR_THROTTLE);
+            if throttled {
                 return RecoveryAction::None;
             }
+            self.record_accepted_request(now);
             self.last_ltr = Some(now);
             return RecoveryAction::LtrRefresh(preferred_ltr_id);
         }
@@ -88,8 +97,21 @@ impl RecoveryPolicy {
         {
             return RecoveryAction::None;
         }
+        self.record_accepted_request(now);
         self.last_idr = Some(now);
         RecoveryAction::Idr
+    }
+
+    fn record_accepted_request(&mut self, now: Instant) {
+        self.last_request = Some(now);
+        self.recent_requests.push_back(now);
+        self.prune(now);
+        if self.ltr_capable
+            && !self.loss_resilient
+            && self.recent_requests.len() >= Self::LOSSES_TO_ENABLE
+        {
+            self.loss_resilient = true;
+        }
     }
 
     /// Re-evaluates the encoder mode; returns the mode to run with.
@@ -166,7 +188,7 @@ mod tests {
     #[test]
     fn ltr_refresh_when_viewer_holds_an_ltr_and_encoder_supports_it() {
         let t0 = Instant::now();
-        let mut p = RecoveryPolicy::new(true);
+        let mut p = RecoveryPolicy::new(true, true);
         assert!(p.loss_resilient());
         assert_eq!(
             p.on_resync_request(7, true, t0),
@@ -186,6 +208,11 @@ mod tests {
             p.on_resync_request(0, true, t0 + Duration::from_millis(300)),
             RecoveryAction::Idr
         );
+        // Right after an IDR, an in-flight LTR request is throttled instead of piling on.
+        assert_eq!(
+            p.on_resync_request(7, true, t0 + Duration::from_millis(350)),
+            RecoveryAction::None
+        );
         assert_eq!(
             p.on_resync_request(7, false, t0 + Duration::from_millis(700)),
             RecoveryAction::Idr
@@ -195,10 +222,15 @@ mod tests {
     #[test]
     fn repeated_losses_enable_resilient_mode_and_clean_path_disables_it() {
         let t0 = Instant::now();
-        let mut p = RecoveryPolicy::new(false);
+        let mut p = RecoveryPolicy::new(false, true);
         assert!(!p.poll(t0));
         assert_eq!(p.on_resync_request(0, false, t0), RecoveryAction::Idr);
-        assert!(!p.poll(t0), "a single loss does not switch modes");
+        // A throttled duplicate from the same loss event must not flip resilient mode on.
+        assert_eq!(
+            p.on_resync_request(0, false, t0 + Duration::from_millis(100)),
+            RecoveryAction::None
+        );
+        assert!(!p.poll(t0 + Duration::from_millis(100)), "throttled duplicate does not switch modes");
         p.on_resync_request(0, false, t0 + Duration::from_secs(3));
         assert!(p.poll(t0 + Duration::from_secs(3)));
         assert!(
@@ -208,14 +240,24 @@ mod tests {
         assert!(!p.poll(t0 + Duration::from_secs(64)));
 
         // Losses far apart never switch modes.
-        let mut q = RecoveryPolicy::new(false);
+        let mut q = RecoveryPolicy::new(false, true);
         q.on_resync_request(0, false, t0);
         q.on_resync_request(0, false, t0 + Duration::from_secs(30));
         assert!(!q.poll(t0 + Duration::from_secs(30)));
 
-        // Relayed paths stay resilient.
-        let mut r = RecoveryPolicy::new(true);
+        // Relayed paths stay resilient when LTR is supported.
+        let mut r = RecoveryPolicy::new(true, true);
         assert!(r.poll(t0 + Duration::from_secs(3600)));
+
+        // Non-LTR platforms (Windows, legacy Intel Macs) never enable resilient mode.
+        let mut w = RecoveryPolicy::new(true, false);
+        assert!(!w.loss_resilient());
+        assert_eq!(w.on_resync_request(0, false, t0), RecoveryAction::Idr);
+        assert_eq!(
+            w.on_resync_request(0, false, t0 + Duration::from_secs(1)),
+            RecoveryAction::Idr
+        );
+        assert!(!w.poll(t0 + Duration::from_secs(1)));
     }
 
     #[test]

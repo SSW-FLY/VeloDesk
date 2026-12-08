@@ -8,6 +8,7 @@
 
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -21,12 +22,19 @@ const MAX_GSO_BYTES: usize = 65_000;
 pub struct BatchSocket {
     sock: Arc<UdpSocket>,
     state: UdpSocketState,
+    /// Latched true when a segmentation-offload send fails while single-datagram send succeeds
+    /// (on Windows `quinn-udp` does not automatically lower `max_gso_segments` on driver rejection).
+    gso_disabled: AtomicBool,
 }
 
 impl BatchSocket {
     pub fn new(sock: Arc<UdpSocket>) -> io::Result<Self> {
         let state = UdpSocketState::new((&*sock).into())?;
-        Ok(Self { sock, state })
+        Ok(Self {
+            sock,
+            state,
+            gso_disabled: AtomicBool::new(false),
+        })
     }
 
     pub fn socket(&self) -> &Arc<UdpSocket> {
@@ -35,7 +43,11 @@ impl BatchSocket {
 
     /// Datagrams per segmentation-offload send (1 = no offload on this platform).
     pub fn max_gso_segments(&self) -> usize {
-        self.state.max_gso_segments()
+        if self.gso_disabled.load(Ordering::Relaxed) {
+            1
+        } else {
+            self.state.max_gso_segments()
+        }
     }
 
     /// Datagrams the kernel may coalesce into one receive buffer (1 = no GRO/URO).
@@ -44,10 +56,13 @@ impl BatchSocket {
     }
 
     /// Sends `datagrams` to `dest` in order, coalescing runs of equal-sized datagrams.
+    /// A single-datagram error (e.g. `EMSGSIZE` on an MTU probe with DF set, or transient
+    /// `ENOBUFS`) never aborts remaining datagrams in the batch; the last error is returned.
     pub async fn send_all(&self, dest: SocketAddr, datagrams: &[Bytes]) -> io::Result<()> {
-        let max_segs = self.max_gso_segments().max(1);
+        let mut last_err: Option<io::Error> = None;
         let mut i = 0;
         while i < datagrams.len() {
+            let max_segs = self.max_gso_segments().max(1);
             let len = datagrams[i].len();
             let mut j = i + 1;
             if max_segs > 1 && len > 0 {
@@ -57,22 +72,36 @@ impl BatchSocket {
                 }
             }
             if j - i == 1 {
-                self.send_one(dest, &datagrams[i], None).await?;
+                if let Err(e) = self.send_one(dest, &datagrams[i], None).await {
+                    last_err = Some(e);
+                }
             } else {
                 let mut buf = Vec::with_capacity((j - i) * len);
                 for d in &datagrams[i..j] {
                     buf.extend_from_slice(d);
                 }
                 if self.send_one(dest, &buf, Some(len)).await.is_err() {
-                    // Some drivers reject offload; quinn-udp then disables it. Send one by one.
+                    // Driver rejected offload (or transient error); fall back to one-by-one.
+                    // If single-datagram send succeeds, latch offload off so Windows USO drivers
+                    // don't hit this copy+fail path on every subsequent batch.
+                    let mut single_ok = false;
                     for d in &datagrams[i..j] {
-                        self.send_one(dest, d, None).await?;
+                        match self.send_one(dest, d, None).await {
+                            Ok(()) => single_ok = true,
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                    if single_ok && self.state.max_gso_segments() > 1 {
+                        self.gso_disabled.store(true, Ordering::Relaxed);
                     }
                 }
             }
             i = j;
         }
-        Ok(())
+        match last_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     async fn send_one(
@@ -102,10 +131,9 @@ impl BatchSocket {
         let n = self
             .sock
             .async_io(Interest::READABLE, || {
-                let mut slices: Vec<IoSliceMut<'_>> = bufs
-                    .iter_mut()
-                    .map(|b| IoSliceMut::new(&mut b[..]))
-                    .collect();
+                let mut iter = bufs.iter_mut();
+                let mut slices: [IoSliceMut<'_>; BATCH_SIZE] =
+                    std::array::from_fn(|_| IoSliceMut::new(&mut iter.next().unwrap()[..]));
                 self.state.recv((&*self.sock).into(), &mut slices, metas)
             })
             .await?;

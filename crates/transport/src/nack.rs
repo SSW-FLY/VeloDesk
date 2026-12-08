@@ -52,7 +52,7 @@ impl RetransmitCache {
         }
     }
 
-    /// Looks up all still-cached encrypted shards requested by a receiver NACK.
+    /// Looks up all still-cached plaintext `VideoData` shards requested by a receiver NACK.
     /// An empty `missing_indices` list asks for the whole frame (the receiver saw none of it).
     pub fn lookup_nack(&mut self, nack: &NackPacket, now_ms: u64) -> Vec<WirePacket> {
         self.evict_expired(now_ms);
@@ -104,8 +104,8 @@ pub struct LossTracker {
     recv_samples: VecDeque<(u64, usize)>,
     /// Highest transport sequence received.
     seq_highest: Option<u64>,
-    /// `seq_highest` when the last loss interval was closed.
-    seq_interval_base: u64,
+    /// Lowest transport sequence expected in the current open loss interval (inclusive).
+    seq_next_expected: u64,
     /// Datagrams received since the last interval was closed.
     interval_received: u64,
     /// Closed intervals: (closed_at_ms, expected, received).
@@ -139,7 +139,7 @@ impl LossTracker {
         Self {
             recv_samples: VecDeque::with_capacity(256),
             seq_highest: None,
-            seq_interval_base: 0,
+            seq_next_expected: 0,
             interval_received: 0,
             loss_intervals: VecDeque::with_capacity(16),
             prev_timing: None,
@@ -158,7 +158,7 @@ impl LossTracker {
         match self.seq_highest {
             None => {
                 self.seq_highest = Some(seq);
-                self.seq_interval_base = seq.saturating_sub(1);
+                self.seq_next_expected = seq;
             }
             Some(h) if seq > h => self.seq_highest = Some(seq),
             _ => {}
@@ -176,13 +176,17 @@ impl LossTracker {
         match self.prev_timing {
             Some((prev_tx, prev_rx)) if sender_delta_ms != prev_tx => {
                 let tx_diff = sender_delta_ms.wrapping_sub(prev_tx) as i16 as i64;
-                let rx_diff = now_ms.saturating_sub(prev_rx) as i64;
-                if (1..1000).contains(&tx_diff) && rx_diff < 1000 {
-                    let instant_grad = (rx_diff - tx_diff).clamp(-100, 100) as f32;
-                    self.smoothed_gradient_ms =
-                        self.smoothed_gradient_ms * 0.85 + instant_grad * 0.15;
+                if tx_diff > 0 {
+                    let rx_diff = now_ms.saturating_sub(prev_rx) as i64;
+                    if tx_diff < 1000 && rx_diff < 1000 {
+                        let instant_grad = (rx_diff - tx_diff).clamp(-100, 100) as f32;
+                        self.smoothed_gradient_ms =
+                            self.smoothed_gradient_ms * 0.85 + instant_grad * 0.15;
+                    }
+                    // Only advance timing anchor on forward send timestamps so late/reordered
+                    // shards do not pull `prev_timing` backward and inject false negative gradient.
+                    self.prev_timing = Some((sender_delta_ms, now_ms));
                 }
-                self.prev_timing = Some((sender_delta_ms, now_ms));
             }
             None => {
                 self.prev_timing = Some((sender_delta_ms, now_ms));
@@ -233,10 +237,11 @@ impl LossTracker {
     /// the span of transport sequence numbers. Late (reordered) packets count when they arrive.
     pub fn loss_permille(&mut self, now_ms: u64) -> u16 {
         if let Some(h) = self.seq_highest {
-            let expected = h.saturating_sub(self.seq_interval_base);
+            let next = h.saturating_add(1);
+            let expected = next.saturating_sub(self.seq_next_expected);
             self.loss_intervals
                 .push_back((now_ms, expected, self.interval_received));
-            self.seq_interval_base = h;
+            self.seq_next_expected = next;
             self.interval_received = 0;
         }
         self.prune(now_ms);
