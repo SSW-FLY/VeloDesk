@@ -76,6 +76,7 @@ pub enum ChromaFormat {
     Yuv420 = 1,
     Yuv444 = 2,
     Yuv420P10 = 3,
+    Yuv422P10 = 4,
 }
 
 impl TryFrom<u8> for ChromaFormat {
@@ -85,6 +86,7 @@ impl TryFrom<u8> for ChromaFormat {
             1 => Ok(Self::Yuv420),
             2 => Ok(Self::Yuv444),
             3 => Ok(Self::Yuv420P10),
+            4 => Ok(Self::Yuv422P10),
             _ => Err(ProtocolError::InvalidField("chroma_format")),
         }
     }
@@ -104,12 +106,14 @@ pub mod chroma_flags {
     pub const YUV420_8: u8 = 1 << 0;
     pub const YUV420_10: u8 = 1 << 1;
     pub const YUV444_8: u8 = 1 << 2;
+    pub const YUV422_10: u8 = 1 << 3;
 
     pub fn flag_for(chroma: ChromaFormat) -> u8 {
         match chroma {
             ChromaFormat::Yuv420 => YUV420_8,
             ChromaFormat::Yuv420P10 => YUV420_10,
             ChromaFormat::Yuv444 => YUV444_8,
+            ChromaFormat::Yuv422P10 => YUV422_10,
         }
     }
 
@@ -131,6 +135,7 @@ pub mod feature_flags {
     pub const LTR_RECOVERY: u16 = 1 << 3;
     pub const SLICE_STREAMING: u16 = 1 << 4;
     pub const DYNAMIC_RESOLUTION: u16 = 1 << 5;
+    pub const FULL_RANGE_COLOR: u16 = 1 << 6;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -221,6 +226,8 @@ impl SessionCapabilities {
         let common_chromas = host.chromas & viewer.chromas;
         let chroma = if (common_chromas & chroma_flags::YUV444_8) != 0 {
             ChromaFormat::Yuv444
+        } else if (common_chromas & chroma_flags::YUV422_10) != 0 {
+            ChromaFormat::Yuv422P10
         } else if (common_chromas & chroma_flags::YUV420_10) != 0 {
             ChromaFormat::Yuv420P10
         } else {

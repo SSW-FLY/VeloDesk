@@ -52,6 +52,8 @@ pub struct CaptureConfig {
     /// Optional capture resolution ceiling (0 = native physical pixel resolution).
     pub max_width: u16,
     pub max_height: u16,
+    /// Capture full-range (0..255 / 0..1023) YUV when supported by the negotiated pipeline.
+    pub full_range: bool,
 }
 
 impl Default for CaptureConfig {
@@ -63,6 +65,7 @@ impl Default for CaptureConfig {
             preferred_format: PixelFormat::Nv12,
             max_width: 0,
             max_height: 0,
+            full_range: false,
         }
     }
 }

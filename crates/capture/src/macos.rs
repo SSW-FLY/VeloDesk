@@ -1,9 +1,9 @@
 use std::ffi::c_void;
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use velodesk_protocol::DirtyRect;
+use velodesk_protocol::{CursorUpdate, DirtyRect};
 
 use crate::{
     CaptureConfig, CaptureError, CapturedFrame, DisplayInfo, FrameSurface, PixelFormat, Result,
@@ -41,20 +41,34 @@ type VdPixelBufferCallback = extern "C" fn(
     user_ctx: *mut c_void,
 );
 
+type VdCaptureStopCallback = extern "C" fn(user_ctx: *mut c_void);
+
 extern "C" {
     fn vd_mac_pixelbuffer_retain(pb: *mut c_void);
     fn vd_mac_pixelbuffer_release(pb: *mut c_void);
     fn vd_mac_has_screen_permission() -> bool;
     fn vd_mac_request_screen_permission() -> bool;
     fn vd_mac_enumerate_displays(out_list: *mut VdDisplayInfo, max_count: u32) -> u32;
+    fn vd_mac_cursor_capture_available() -> bool;
+    fn vd_mac_capture_cursor(
+        out_rgba: *mut u8,
+        rgba_cap: usize,
+        out_w: *mut u16,
+        out_h: *mut u16,
+        out_hx: *mut u16,
+        out_hy: *mut u16,
+        out_visible: *mut bool,
+    ) -> bool;
     fn vd_mac_capture_start(
         display_id: u32,
         target_fps: u8,
         show_cursor: bool,
         pixel_format_mode: u8,
+        full_range: bool,
         max_width: u16,
         max_height: u16,
         callback: VdPixelBufferCallback,
+        on_stop: VdCaptureStopCallback,
         user_ctx: *mut c_void,
     ) -> *mut c_void;
     fn vd_mac_capture_update_config(
@@ -130,8 +144,96 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
         .collect()
 }
 
+pub fn cursor_capture_available() -> bool {
+    unsafe { vd_mac_cursor_capture_available() }
+}
+
+/// 1-slot latest-frame mailbox: a slow encode drops the *stale* IOSurface outside the mutex and
+/// keeps the newest captured frame, eliminating capture-side queueing latency.
+struct CaptureMailboxInner {
+    latest: Option<CapturedFrame>,
+    stopped: bool,
+}
+
+struct CaptureMailbox {
+    inner: Mutex<CaptureMailboxInner>,
+    cv: Condvar,
+}
+
+impl CaptureMailbox {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(CaptureMailboxInner {
+                latest: None,
+                stopped: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn publish(&self, frame: CapturedFrame) {
+        let displaced = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.latest.replace(frame)
+        };
+        // Release any overwritten CVPixelBufferRef outside the mutex so SCK callback never blocks.
+        drop(displaced);
+        self.cv.notify_one();
+    }
+
+    fn mark_stopped(&self) {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stopped = true;
+        }
+        self.cv.notify_all();
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Result<Option<CapturedFrame>> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(frame) = guard.latest.take() {
+            return Ok(Some(frame));
+        }
+        if guard.stopped {
+            return Err(CaptureError::DesktopSwitched);
+        }
+        if timeout.is_zero() {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Ok(None);
+            }
+            let (next_guard, wait_res) = self
+                .cv
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if let Some(frame) = guard.latest.take() {
+                return Ok(Some(frame));
+            }
+            if guard.stopped {
+                return Err(CaptureError::DesktopSwitched);
+            }
+            if wait_res.timed_out() {
+                return Ok(None);
+            }
+        }
+    }
+}
+
 struct CallbackState {
-    tx: SyncSender<CapturedFrame>,
+    mailbox: Arc<CaptureMailbox>,
+}
+
+extern "C" fn on_mac_stream_stopped(user_ctx: *mut c_void) {
+    if user_ctx.is_null() {
+        return;
+    }
+    let state = unsafe { &*(user_ctx as *const CallbackState) };
+    state.mailbox.mark_stopped();
 }
 
 extern "C" fn on_mac_pixelbuffer(
@@ -148,7 +250,7 @@ extern "C" fn on_mac_pixelbuffer(
     if retained_pixel_buffer.is_null() {
         return;
     }
-    // Always wrap immediately in RAII so even early returns or channel full drops release cleanly!
+    // Always wrap immediately in RAII so even early returns release cleanly!
     let pb = unsafe { MacPixelBuffer::from_retained(retained_pixel_buffer) };
     if user_ctx.is_null() {
         return;
@@ -183,14 +285,19 @@ extern "C" fn on_mac_pixelbuffer(
         surface: FrameSurface::MacPixelBuffer(pb),
         data: Bytes::new(), // Zero CPU bytes copied!
     };
-    let _ = state.tx.try_send(frame);
+    state.mailbox.publish(frame);
 }
 
-/// Native Apple Silicon ScreenCaptureKit zero-copy IOSurface NV12/BGRA capturer (up to 120fps).
+/// Native Apple Silicon ScreenCaptureKit zero-copy IOSurface NV12/P010/BGRA capturer (up to 120fps).
 pub struct MacScreenCapturer {
     handle: *mut c_void,
-    rx: Receiver<CapturedFrame>,
+    mailbox: Arc<CaptureMailbox>,
     _cb_state: Box<CallbackState>,
+    extract_cursor: bool,
+    cursor_rgba_buf: Vec<u8>,
+    last_cursor_hash: Option<u64>,
+    last_cursor_visible: Option<bool>,
+    last_cursor_poll: Instant,
 }
 
 unsafe impl Send for MacScreenCapturer {}
@@ -202,9 +309,10 @@ impl MacScreenCapturer {
                 "macOS Screen Recording permission not granted; enable VeloDesk in System Settings -> Privacy & Security -> Screen Recording",
             ));
         }
-        // Capacity 2 guarantees zero frame queue bloat while keeping latest IOSurface live.
-        let (tx, rx) = mpsc::sync_channel(2);
-        let mut cb_state = Box::new(CallbackState { tx });
+        let mailbox = Arc::new(CaptureMailbox::new());
+        let mut cb_state = Box::new(CallbackState {
+            mailbox: mailbox.clone(),
+        });
         let ctx_ptr = (&mut *cb_state as *mut CallbackState) as *mut c_void;
 
         let pixel_format_mode: u8 = match cfg.preferred_format {
@@ -218,9 +326,11 @@ impl MacScreenCapturer {
                 cfg.target_fps,
                 cfg.include_cursor,
                 pixel_format_mode,
+                cfg.full_range,
                 cfg.max_width,
                 cfg.max_height,
                 on_mac_pixelbuffer,
+                on_mac_stream_stopped,
                 ctx_ptr,
             )
         };
@@ -231,26 +341,92 @@ impl MacScreenCapturer {
         }
         Ok(Self {
             handle,
-            rx,
+            mailbox,
             _cb_state: cb_state,
+            extract_cursor: !cfg.include_cursor && cursor_capture_available(),
+            cursor_rgba_buf: vec![0u8; 128 * 128 * 4],
+            last_cursor_hash: None,
+            last_cursor_visible: None,
+            last_cursor_poll: Instant::now() - Duration::from_secs(1),
         })
+    }
+
+    fn poll_cursor_update(&mut self) -> Option<CursorUpdate> {
+        if !self.extract_cursor || self.last_cursor_poll.elapsed() < Duration::from_millis(33) {
+            return None;
+        }
+        self.last_cursor_poll = Instant::now();
+        let mut w = 0u16;
+        let mut h = 0u16;
+        let mut hx = 0u16;
+        let mut hy = 0u16;
+        let mut visible = true;
+        let ok = unsafe {
+            vd_mac_capture_cursor(
+                self.cursor_rgba_buf.as_mut_ptr(),
+                self.cursor_rgba_buf.len(),
+                &mut w,
+                &mut h,
+                &mut hx,
+                &mut hy,
+                &mut visible,
+            )
+        };
+        if !ok {
+            return None;
+        }
+        if !visible {
+            if self.last_cursor_visible == Some(false) {
+                return None;
+            }
+            self.last_cursor_visible = Some(false);
+            return Some(CursorUpdate {
+                hash: self.last_cursor_hash.unwrap_or(0),
+                visible: false,
+                image: None,
+            });
+        }
+        let len = (w as usize) * (h as usize) * 4;
+        if len == 0 || len > self.cursor_rgba_buf.len() {
+            return None;
+        }
+        let rgba = &self.cursor_rgba_buf[..len];
+        let mut h64 = 0xcbf2_9ce4_8422_2325u64;
+        for b in [
+            (w >> 8) as u8,
+            w as u8,
+            (h >> 8) as u8,
+            h as u8,
+            (hx >> 8) as u8,
+            hx as u8,
+            (hy >> 8) as u8,
+            hy as u8,
+        ]
+        .into_iter()
+        .chain(rgba.iter().copied())
+        {
+            h64 ^= b as u64;
+            h64 = h64.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if self.last_cursor_visible == Some(true) && self.last_cursor_hash == Some(h64) {
+            return None;
+        }
+        let update = CursorUpdate::from_rgba(w, h, hx, hy, rgba).ok()?;
+        self.last_cursor_visible = Some(true);
+        self.last_cursor_hash = Some(h64);
+        Some(update)
     }
 }
 
 impl ScreenCapturer for MacScreenCapturer {
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
-        match self.rx.recv_timeout(timeout) {
-            Ok(mut frame) => {
-                while let Ok(newer) = self.rx.try_recv() {
-                    frame = newer;
-                }
-                Ok(Some(frame))
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(CaptureError::Backend("ScreenCaptureKit stream closed".into()))
+        let mut frame_opt = self.mailbox.recv_timeout(timeout)?;
+        if let Some(frame) = frame_opt.as_mut() {
+            if frame.cursor.is_none() {
+                frame.cursor = self.poll_cursor_update();
             }
         }
+        Ok(frame_opt)
     }
 
     fn update_output(&mut self, width: u16, height: u16, target_fps: u8) -> Result<()> {
@@ -273,5 +449,62 @@ impl Drop for MacScreenCapturer {
             unsafe { vd_mac_capture_stop(self.handle) };
             self.handle = std::ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_frame(ts: u64) -> CapturedFrame {
+        CapturedFrame {
+            width: 64,
+            height: 64,
+            stride: 256,
+            format: PixelFormat::Bgra8,
+            timestamp_ms: ts,
+            dirty_rects: vec![],
+            cursor: None,
+            surface: FrameSurface::CpuBgra(Bytes::new()),
+            data: Bytes::new(),
+        }
+    }
+
+    #[test]
+    fn capture_mailbox_overwrites_stale_frame_and_reports_stream_stop() {
+        let mb = CaptureMailbox::new();
+        mb.publish(dummy_frame(1));
+        mb.publish(dummy_frame(2));
+        mb.publish(dummy_frame(3));
+
+        // Latest frame always wins; frames 1 and 2 were discarded without blocking.
+        let f = mb.recv_timeout(Duration::from_millis(5)).unwrap().unwrap();
+        assert_eq!(f.timestamp_ms, 3);
+        assert!(mb.recv_timeout(Duration::ZERO).unwrap().is_none());
+
+        // Stream stop callback wakes consumer with DesktopSwitched for automatic recovery.
+        mb.mark_stopped();
+        assert!(matches!(
+            mb.recv_timeout(Duration::from_millis(5)),
+            Err(CaptureError::DesktopSwitched)
+        ));
+    }
+
+    #[test]
+    fn mac_cursor_capture_is_safe_when_headless() {
+        let mut buf = vec![0u8; 128 * 128 * 4];
+        let (mut w, mut h, mut hx, mut hy, mut vis) = (0u16, 0u16, 0u16, 0u16, true);
+        // Must never crash when called outside an NSApplication runloop.
+        let _ = unsafe {
+            vd_mac_capture_cursor(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut w,
+                &mut h,
+                &mut hx,
+                &mut hy,
+                &mut vis,
+            )
+        };
     }
 }

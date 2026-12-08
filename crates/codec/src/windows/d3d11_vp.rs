@@ -15,9 +15,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_RATIONAL,
-    DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 
 use crate::{CodecError, Result};
@@ -39,6 +39,7 @@ pub struct D3D11VideoPreprocessor {
     dst_width: u32,
     dst_height: u32,
     output_format: DXGI_FORMAT,
+    full_range: bool,
     /// Cached `ID3D11VideoProcessorInputView` per DXGI ring texture COM pointer.
     /// Holds a strong COM reference to the texture so raw pointer addresses can never alias.
     input_views: HashMap<usize, (ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
@@ -61,6 +62,7 @@ impl D3D11VideoPreprocessor {
         dst_height: u32,
         fps: u32,
         output_format: DXGI_FORMAT,
+        full_range: bool,
     ) -> Result<Self> {
         unsafe {
             let video_device: ID3D11VideoDevice = device
@@ -107,7 +109,7 @@ impl D3D11VideoPreprocessor {
             );
 
             let is_rgb_out = output_format == DXGI_FORMAT_B8G8R8A8_UNORM;
-            // Configure exact sRGB (0-255) -> BT.709 Video Range (16-235) or RGB Full (for 4:4:4 scaling).
+            // Configure exact sRGB (0-255) -> BT.709 Video/Full Range or RGB Full (for 4:4:4 scaling).
             // Prefer DXGI_COLOR_SPACE_TYPE via ID3D11VideoContext1 (Win10+), with legacy struct fallback.
             if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
                 vc1.VideoProcessorSetStreamColorSpace1(
@@ -119,6 +121,8 @@ impl D3D11VideoPreprocessor {
                     &processor,
                     if is_rgb_out {
                         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                    } else if full_range {
+                        DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
                     } else {
                         DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
                     },
@@ -132,8 +136,8 @@ impl D3D11VideoPreprocessor {
                     _bitfield: (1 << 2) | (2 << 4), // RGB Full 0-255, BT.709
                 };
                 let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                    _bitfield: if is_rgb_out {
-                        (1 << 2) | (2 << 4)
+                    _bitfield: if is_rgb_out || full_range {
+                        (1 << 2) | (2 << 4) // Full 0-255, BT.709
                     } else {
                         (1 << 2) | (1 << 4) // YCbCr BT.709 Studio 16-235
                     },
@@ -223,6 +227,7 @@ impl D3D11VideoPreprocessor {
                 dst_width,
                 dst_height,
                 output_format,
+                full_range,
                 input_views: HashMap::with_capacity(8),
                 nv12_pool,
                 pool_idx: 0,
@@ -239,6 +244,7 @@ impl D3D11VideoPreprocessor {
         &self.context
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn matches(
         &self,
         device: &ID3D11Device,
@@ -247,6 +253,7 @@ impl D3D11VideoPreprocessor {
         dst_w: u32,
         dst_h: u32,
         output_format: DXGI_FORMAT,
+        full_range: bool,
     ) -> bool {
         self.device.as_raw() == device.as_raw()
             && self.src_width == src_w
@@ -254,11 +261,13 @@ impl D3D11VideoPreprocessor {
             && self.dst_width == dst_w
             && self.dst_height == dst_h
             && self.output_format == output_format
+            && self.full_range == full_range
     }
 
     pub fn format_for_chroma(chroma: velodesk_protocol::ChromaFormat) -> DXGI_FORMAT {
         match chroma {
-            velodesk_protocol::ChromaFormat::Yuv420P10 => DXGI_FORMAT_P010,
+            velodesk_protocol::ChromaFormat::Yuv420P10
+            | velodesk_protocol::ChromaFormat::Yuv422P10 => DXGI_FORMAT_P010,
             velodesk_protocol::ChromaFormat::Yuv444 => DXGI_FORMAT_B8G8R8A8_UNORM,
             velodesk_protocol::ChromaFormat::Yuv420 => DXGI_FORMAT_NV12,
         }

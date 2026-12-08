@@ -550,10 +550,55 @@ mod tests {
 
     #[test]
     fn chroma_requests_are_clamped_to_what_the_host_can_encode() {
-        let mac = chroma_flags::YUV420_8 | chroma_flags::YUV420_10;
+        let mac = chroma_flags::YUV420_8 | chroma_flags::YUV420_10 | chroma_flags::YUV422_10;
         assert_eq!(chroma_flags::clamp(ChromaFormat::Yuv444, mac), ChromaFormat::Yuv420);
+        assert_eq!(chroma_flags::clamp(ChromaFormat::Yuv422P10, mac), ChromaFormat::Yuv422P10);
         assert_eq!(chroma_flags::clamp(ChromaFormat::Yuv420P10, mac), ChromaFormat::Yuv420P10);
-        let win = mac | chroma_flags::YUV444_8;
+        let win = chroma_flags::YUV420_8 | chroma_flags::YUV420_10 | chroma_flags::YUV444_8;
         assert_eq!(chroma_flags::clamp(ChromaFormat::Yuv444, win), ChromaFormat::Yuv444);
+        assert_eq!(chroma_flags::clamp(ChromaFormat::Yuv422P10, win), ChromaFormat::Yuv420);
+    }
+
+    #[test]
+    fn full_range_flag_yuv422_10_negotiation_and_viewport_update_roundtrip() {
+        let h = PacketHeader::new(
+            MsgType::VideoData,
+            PacketFlags::NONE
+                .with(PacketFlags::KEYFRAME)
+                .with(PacketFlags::FULL_RANGE),
+            0x9999,
+            1,
+            0,
+            1,
+            0,
+        );
+        let dec = PacketHeader::decode(&h.to_bytes()).unwrap();
+        assert!(dec.flags.is_full_range());
+        assert!(dec.flags.is_keyframe());
+        assert!(!dec.flags.is_ltr_recovery());
+
+        let mac_caps = SessionCapabilities {
+            codecs: codec_flags::H264 | codec_flags::H265,
+            chromas: chroma_flags::YUV420_8 | chroma_flags::YUV420_10 | chroma_flags::YUV422_10,
+            features: feature_flags::STRIPED_FEC | feature_flags::FULL_RANGE_COLOR,
+            scaling_mode: ScalingMode::FitViewport,
+            viewport_width: 2560,
+            viewport_height: 1600,
+            ..SessionCapabilities::default()
+        };
+        let neg = SessionCapabilities::negotiate(&mac_caps, &mac_caps);
+        assert_eq!(neg.chroma, ChromaFormat::Yuv422P10);
+        assert_ne!(neg.features & feature_flags::FULL_RANGE_COLOR, 0);
+        assert_eq!(neg.scaling_mode, ScalingMode::FitViewport);
+        assert_eq!((neg.viewport_width, neg.viewport_height), (2560, 1600));
+
+        let vp = DisplayConfigMsg::ViewportUpdate {
+            viewport_width: 1920,
+            viewport_height: 1080,
+            scale_factor_x100: 200,
+            scaling_mode: ScalingMode::FitViewport,
+            max_fps: 120,
+        };
+        assert_eq!(DisplayConfigMsg::decode(&vp.encode()).unwrap(), vp);
     }
 }

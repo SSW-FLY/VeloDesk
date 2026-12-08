@@ -128,6 +128,13 @@ impl NativeRenderer {
         let _ = sharpness;
     }
 
+    pub fn set_vsync_smooth(&self, smooth: bool) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.inner.set_vsync_smooth(smooth);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = smooth;
+    }
+
     pub fn set_hud_rect(&self, rect: HudHitRect) {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.inner.set_hud_rect(rect);
@@ -199,6 +206,7 @@ mod tests {
                 chroma: ChromaFormat::Yuv420,
                 slices_per_frame: 1,
                 loss_resilient: false,
+                full_range: false,
             },
             Some(&surface),
         )
@@ -259,6 +267,7 @@ mod tests {
                 chroma: ChromaFormat::Yuv420P10,
                 slices_per_frame: 1,
                 loss_resilient: false,
+                full_range: false,
             },
             Some(&surface),
         )
@@ -292,6 +301,120 @@ mod tests {
         assert!(
             avg_gpu_ms < 6.0,
             "4K 10-bit P010 Metal zero-copy CAS pass should be sub-6ms on Apple Silicon (got {avg_gpu_ms:.2}ms)"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_silicon_metal_p010_and_full_range_color_accuracy_and_catmull_rom_scale_benchmark() {
+        use velodesk_capture::macos::MacPixelBuffer;
+
+        // 1. P010 Studio neutral gray (Y=512, U=512, V=512): exact 10-bit formula must have R==G==B
+        //    with zero green shift (expected ~130/255).
+        let gray_raw = unsafe {
+            velodesk_codec::macos::vd_vt_create_test_p010_solid_iosurface(64, 64, 512, 512, 512, false)
+        };
+        assert!(!gray_raw.is_null());
+        let gray_pb = unsafe { MacPixelBuffer::from_retained(gray_raw) };
+        let mut rgba = [0u8; 4];
+        let ok = unsafe {
+            crate::macos::vd_metal_test_render_sample_rgba(
+                gray_pb.as_ptr(),
+                false,
+                rgba.as_mut_ptr(),
+            )
+        };
+        assert!(ok, "Metal P010 Studio gray render must succeed");
+        let max_ch = rgba[0].max(rgba[1]).max(rgba[2]);
+        let min_ch = rgba[0].min(rgba[1]).min(rgba[2]);
+        assert!(
+            max_ch - min_ch <= 1,
+            "P010 neutral gray must have zero tint (got RGB={:?})",
+            &rgba[..3]
+        );
+        assert!(
+            (129..=132).contains(&rgba[0]),
+            "P010 Studio Y=512 expected ~130, got RGB={:?}",
+            &rgba[..3]
+        );
+
+        // 2. P010 Studio pure white (Y=940, U=512, V=512) must hit 255 without dim clipping!
+        let white_raw = unsafe {
+            velodesk_codec::macos::vd_vt_create_test_p010_solid_iosurface(64, 64, 940, 512, 512, false)
+        };
+        assert!(!white_raw.is_null());
+        let white_pb = unsafe { MacPixelBuffer::from_retained(white_raw) };
+        let ok = unsafe {
+            crate::macos::vd_metal_test_render_sample_rgba(
+                white_pb.as_ptr(),
+                false,
+                rgba.as_mut_ptr(),
+            )
+        };
+        assert!(ok);
+        assert!(
+            rgba[0] >= 254 && rgba[1] >= 254 && rgba[2] >= 254,
+            "P010 Studio pure white must hit 255 (got RGB={:?})",
+            &rgba[..3]
+        );
+
+        // 3. P010 Full Range white (Y=1023, U=512, V=512) and black (Y=0, U=512, V=512).
+        let fr_white_raw = unsafe {
+            velodesk_codec::macos::vd_vt_create_test_p010_solid_iosurface(64, 64, 1023, 512, 512, true)
+        };
+        let fr_white_pb = unsafe { MacPixelBuffer::from_retained(fr_white_raw) };
+        assert!(unsafe {
+            crate::macos::vd_metal_test_render_sample_rgba(
+                fr_white_pb.as_ptr(),
+                true,
+                rgba.as_mut_ptr(),
+            )
+        });
+        assert!(
+            rgba[0] >= 254 && rgba[1] >= 254 && rgba[2] >= 254,
+            "P010 Full-Range white must hit 255 (got RGB={:?})",
+            &rgba[..3]
+        );
+
+        let fr_black_raw = unsafe {
+            velodesk_codec::macos::vd_vt_create_test_p010_solid_iosurface(64, 64, 0, 512, 512, true)
+        };
+        let fr_black_pb = unsafe { MacPixelBuffer::from_retained(fr_black_raw) };
+        assert!(unsafe {
+            crate::macos::vd_metal_test_render_sample_rgba(
+                fr_black_pb.as_ptr(),
+                true,
+                rgba.as_mut_ptr(),
+            )
+        });
+        assert!(
+            rgba[0] <= 1 && rgba[1] <= 1 && rgba[2] <= 1,
+            "P010 Full-Range black must hit 0 (got RGB={:?})",
+            &rgba[..3]
+        );
+
+        // 4. 4K (3840x2160) -> 1080p (1920x1080) adaptive 5-tap Catmull-Rom + CAS + IGN dithering benchmark.
+        let pb_4k_raw = unsafe { velodesk_codec::macos::vd_vt_create_test_p010_iosurface(3840, 2160) };
+        assert!(!pb_4k_raw.is_null());
+        let pb_4k = unsafe { MacPixelBuffer::from_retained(pb_4k_raw) };
+        let mut avg_scale_ms = 0.0f64;
+        let ok = unsafe {
+            crate::macos::vd_metal_benchmark_offscreen_scaled(
+                pb_4k.as_ptr(),
+                1920,
+                1080,
+                30,
+                &mut avg_scale_ms,
+            )
+        };
+        assert!(ok, "Metal 4K->1080p Catmull-Rom benchmark must succeed");
+        println!(
+            "Apple Silicon Metal 4K P010 -> 1080p Catmull-Rom + CAS + IGN Dithering: avg={:.2}ms",
+            avg_scale_ms
+        );
+        assert!(
+            avg_scale_ms < 2.5,
+            "4K->1080p Catmull-Rom render should be fast (got {avg_scale_ms:.2}ms)"
         );
     }
 }

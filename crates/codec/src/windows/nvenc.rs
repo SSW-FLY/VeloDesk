@@ -22,7 +22,7 @@ use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-use crate::{CodecError, EncodedPacket, Result};
+use crate::{CodecError, EncodeRequest, EncodedPacket, Result};
 
 // ============================================================================
 // NVENC API 12.1 C ABI (verified against nvEncodeAPI.h n12.1.14.1 on Win64)
@@ -114,6 +114,12 @@ const NV_ENC_PRESET_P2_GUID: GUID = GUID {
     Data3: 0x4381,
     Data4: [0x93, 0xf0, 0xdf, 0x13, 0xf9, 0xc2, 0x7d, 0xab],
 };
+const NV_ENC_PRESET_P3_GUID: GUID = GUID {
+    Data1: 0x36850110,
+    Data2: 0x3a07,
+    Data3: 0x441f,
+    Data4: [0x94, 0xd5, 0x36, 0x70, 0x63, 0x1f, 0x91, 0xf6],
+};
 
 type NVENCSTATUS = u32;
 const NV_ENC_SUCCESS: NVENCSTATUS = 0;
@@ -127,6 +133,7 @@ const NV_ENC_BUFFER_FORMAT_ARGB: u32 = 0x0100_0000;
 const NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME: u32 = 0x01;
 const NV_ENC_PARAMS_RC_VBR: u32 = 0x1;
 const NV_ENC_MULTI_PASS_DISABLED: u32 = 0x0;
+const NV_ENC_TWO_PASS_QUARTER_RESOLUTION: u32 = 0x1;
 const NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY: u32 = 3;
 const NV_ENC_PIC_STRUCT_FRAME: u32 = 0x01;
 const NV_ENC_PIC_TYPE_IDR: u32 = 0x03;
@@ -141,6 +148,7 @@ const NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709: u32 = 1;
 const NV_ENC_VUI_MATRIX_COEFFS_BT709: u32 = 1;
 const NV_ENC_CAPS_SUPPORT_INTRA_REFRESH: u32 = 25;
 const NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE: u32 = 20;
+const NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION: u32 = 28;
 const NV_ENC_CAPS_SUPPORT_YUV444_ENCODE: u32 = 33;
 const NV_ENC_CAPS_SUPPORT_10BIT_ENCODE: u32 = 39;
 const NV_ENC_CAPS_SINGLE_SLICE_INTRA_REFRESH: u32 = 50;
@@ -1083,6 +1091,12 @@ pub struct NvencEncoder {
     fps: u8,
     bitrate_bps: u32,
     supports_dyn_bitrate: bool,
+    use_quality_rc: bool,
+    refinement_qp_active: bool,
+    rfi_enabled: bool,
+    dpb_depth: u64,
+    last_submitted_ts: Option<u64>,
+    last_acked_ts: Option<u64>,
     frame_idx: u32,
     /// Cached `nvEncRegisterResource` handles per pooled VRAM texture pointer.
     registered: HashMap<usize, (ID3D11Texture2D, *mut c_void)>,
@@ -1101,6 +1115,8 @@ impl NvencEncoder {
         height: u16,
         bitrate_bps: u32,
         fps: u8,
+        full_range: bool,
+        loss_resilient: bool,
     ) -> Result<Self> {
         unsafe {
             let dll_name: Vec<u16> = "nvEncodeAPI64.dll\0".encode_utf16().collect();
@@ -1119,6 +1135,8 @@ impl NvencEncoder {
                 height,
                 bitrate_bps,
                 fps,
+                full_range,
+                loss_resilient,
             );
             if res.is_err() {
                 let _ = FreeLibrary(dll);
@@ -1138,6 +1156,8 @@ impl NvencEncoder {
         height: u16,
         bitrate_bps: u32,
         fps: u8,
+        full_range: bool,
+        loss_resilient: bool,
     ) -> Result<Self> {
         let get_max_ver_sym = GetProcAddress(
             dll,
@@ -1209,6 +1229,8 @@ impl NvencEncoder {
             height,
             bitrate_bps,
             fps,
+            full_range,
+            loss_resilient,
         ) {
             Ok(enc) => Ok(enc),
             Err((err, api_back)) => {
@@ -1233,6 +1255,8 @@ impl NvencEncoder {
         height: u16,
         bitrate_bps: u32,
         fps: u8,
+        full_range: bool,
+        loss_resilient: bool,
     ) -> std::result::Result<Self, (CodecError, Box<NV_ENCODE_API_FUNCTION_LIST>)> {
         let codec_guid = match codec {
             VideoCodec::Av1 => NV_ENC_CODEC_AV1_GUID,
@@ -1288,13 +1312,19 @@ impl NvencEncoder {
         let supports_dyn_bitrate = query_cap(NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE) > 0;
         let supports_yuv444 = query_cap(NV_ENC_CAPS_SUPPORT_YUV444_ENCODE) > 0;
         let supports_10bit = query_cap(NV_ENC_CAPS_SUPPORT_10BIT_ENCODE) > 0;
+        let rfi_enabled = loss_resilient
+            && codec != VideoCodec::Av1
+            && query_cap(NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) > 0
+            && api.nvEncInvalidateRefFrames.is_some();
 
         // Negotiate effective chroma & D3D11 input format against real NVIDIA GPU capabilities.
         let (actual_chroma, input_buffer_format) = match (requested_chroma, codec) {
             (ChromaFormat::Yuv444, VideoCodec::H265 | VideoCodec::H264) if supports_yuv444 => {
                 (ChromaFormat::Yuv444, NV_ENC_BUFFER_FORMAT_ARGB)
             }
-            (ChromaFormat::Yuv420P10, VideoCodec::H265 | VideoCodec::Av1) if supports_10bit => {
+            (ChromaFormat::Yuv420P10 | ChromaFormat::Yuv422P10, VideoCodec::H265 | VideoCodec::Av1)
+                if supports_10bit =>
+            {
                 (ChromaFormat::Yuv420P10, NV_ENC_BUFFER_FORMAT_YUV420_10BIT)
             }
             _ => (ChromaFormat::Yuv420, NV_ENC_BUFFER_FORMAT_NV12),
@@ -1304,51 +1334,65 @@ impl NvencEncoder {
         } else {
             slices_per_frame.clamp(1, 8)
         };
-        let allow_ir = supports_intra_refresh && (eff_slices <= 1 || !single_slice_ir_only);
+        // Prefer RFI DPB invalidation over rolling Intra Refresh when loss-resilient mode is active.
+        let allow_ir =
+            !rfi_enabled && supports_intra_refresh && (eff_slices <= 1 || !single_slice_ir_only);
 
-        // 3. Load NVIDIA Ultra-Low-Latency preset config (prefer P1 for 4K@120fps ceiling, fallback P2).
+        // 3. Load NVIDIA Ultra-Low-Latency preset config:
+        //    <= 4K@60fps prefers P3 + Quarter-Res 2-Pass + Spatial AQ for crisp desktop text;
+        //    > 4K@60fps (e.g. 4K@120fps) stays on P1 1-pass to guarantee frame-budget headroom.
         let Some(get_preset_ex) = api.nvEncGetEncodePresetConfigEx else {
             return Err((CodecError::Init("nvEncGetEncodePresetConfigEx missing".into()), api));
         };
+        let fps = fps.clamp(15, 120);
+        let pixel_rate = (width as u64) * (height as u64) * (fps as u64);
+        let prefer_quality = pixel_rate <= 3840 * 2160 * 60;
+        let preset_candidates: &[GUID] = if prefer_quality {
+            &[NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P2_GUID, NV_ENC_PRESET_P1_GUID]
+        } else {
+            &[NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID]
+        };
         let mut preset_guid = NV_ENC_PRESET_P1_GUID;
         let mut preset_cfg: Box<NV_ENC_PRESET_CONFIG> = Box::new(std::mem::zeroed());
-        preset_cfg.version = NV_ENC_PRESET_CONFIG_VER;
-        preset_cfg.presetCfg.version = NV_ENC_CONFIG_VER;
-        let mut st = get_preset_ex(
-            encoder,
-            codec_guid,
-            preset_guid,
-            NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-            preset_cfg.as_mut(),
-        );
-        if st != NV_ENC_SUCCESS {
-            preset_guid = NV_ENC_PRESET_P2_GUID;
+        let mut last_st = 0u32;
+        let mut preset_loaded = false;
+        for &cand in preset_candidates {
             preset_cfg = Box::new(std::mem::zeroed());
             preset_cfg.version = NV_ENC_PRESET_CONFIG_VER;
             preset_cfg.presetCfg.version = NV_ENC_CONFIG_VER;
-            st = get_preset_ex(
+            let st = get_preset_ex(
                 encoder,
                 codec_guid,
-                preset_guid,
+                cand,
                 NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
                 preset_cfg.as_mut(),
             );
-            if st != NV_ENC_SUCCESS {
-                return Err((
-                    CodecError::Init(format!("nvEncGetEncodePresetConfigEx failed: status={st}")),
-                    api,
-                ));
+            if st == NV_ENC_SUCCESS {
+                preset_guid = cand;
+                preset_loaded = true;
+                break;
             }
+            last_st = st;
+        }
+        if !preset_loaded {
+            return Err((
+                CodecError::Init(format!(
+                    "nvEncGetEncodePresetConfigEx failed: status={last_st}"
+                )),
+                api,
+            ));
         }
 
         // 4. Customize NV_ENC_CONFIG for zero-reorder remote desktop streaming.
-        let fps = fps.clamp(15, 120);
+        let mut use_quality_rc = prefer_quality;
         let mut config: Box<NV_ENC_CONFIG> = Box::new(preset_cfg.presetCfg);
         config.version = NV_ENC_CONFIG_VER;
         config.profileGUID = match (codec, actual_chroma) {
             (VideoCodec::Av1, _) => NV_ENC_AV1_PROFILE_MAIN_GUID,
             (VideoCodec::H265, ChromaFormat::Yuv444) => NV_ENC_HEVC_PROFILE_FREXT_GUID,
-            (VideoCodec::H265, ChromaFormat::Yuv420P10) => NV_ENC_HEVC_PROFILE_MAIN10_GUID,
+            (VideoCodec::H265, ChromaFormat::Yuv420P10 | ChromaFormat::Yuv422P10) => {
+                NV_ENC_HEVC_PROFILE_MAIN10_GUID
+            }
             (VideoCodec::H265, ChromaFormat::Yuv420) => NV_ENC_HEVC_PROFILE_MAIN_GUID,
             (VideoCodec::H264, ChromaFormat::Yuv444) => NV_ENC_H264_PROFILE_HIGH_444_GUID,
             (VideoCodec::H264, _) => NV_ENC_H264_PROFILE_HIGH_GUID,
@@ -1357,8 +1401,9 @@ impl NvencEncoder {
         config.frameIntervalP = 1; // 0 B-frames -> zero reorder latency!
         config.frameFieldMode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
 
-        Self::apply_rc_params(&mut config.rcParams, bitrate_bps, fps);
+        Self::apply_rc_params(&mut config.rcParams, bitrate_bps, fps, use_quality_rc, false);
 
+        let dpb_depth: u64 = 8;
         let ir_period = (fps as u32 * 2).max(60);
         match codec {
             VideoCodec::H264 => {
@@ -1366,6 +1411,9 @@ impl NvencEncoder {
                 h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
                 h.chromaFormatIDC = if actual_chroma == ChromaFormat::Yuv444 { 3 } else { 1 };
                 h.entropyCodingMode = NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
+                if rfi_enabled {
+                    h.maxNumRefFrames = dpb_depth as u32;
+                }
                 if eff_slices >= 2 {
                     h.sliceMode = 3; // Number of slices per frame
                     h.sliceModeData = eff_slices as u32;
@@ -1380,7 +1428,7 @@ impl NvencEncoder {
                 }
                 h.h264VUIParameters.videoSignalTypePresentFlag = 1;
                 h.h264VUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-                h.h264VUIParameters.videoFullRangeFlag = 0; // Studio 16-235
+                h.h264VUIParameters.videoFullRangeFlag = u32::from(full_range);
                 h.h264VUIParameters.colourDescriptionPresentFlag = 1;
                 h.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
                 h.h264VUIParameters.transferCharacteristics =
@@ -1390,6 +1438,9 @@ impl NvencEncoder {
             VideoCodec::H265 => {
                 let h = &mut config.encodeCodecConfig.hevcConfig;
                 h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+                if rfi_enabled {
+                    h.maxNumRefFramesInDPB = dpb_depth as u32;
+                }
                 if eff_slices >= 2 {
                     h.sliceMode = 3; // Number of slices per frame
                     h.sliceModeData = eff_slices as u32;
@@ -1410,7 +1461,7 @@ impl NvencEncoder {
                 }
                 h.hevcVUIParameters.videoSignalTypePresentFlag = 1;
                 h.hevcVUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-                h.hevcVUIParameters.videoFullRangeFlag = 0;
+                h.hevcVUIParameters.videoFullRangeFlag = u32::from(full_range);
                 h.hevcVUIParameters.colourDescriptionPresentFlag = 1;
                 h.hevcVUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
                 h.hevcVUIParameters.transferCharacteristics =
@@ -1440,7 +1491,7 @@ impl NvencEncoder {
                 a.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
                 a.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
                 a.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_BT709;
-                a.colorRange = 0; // Studio 16-235
+                a.colorRange = u32::from(full_range);
             }
         }
 
@@ -1465,7 +1516,15 @@ impl NvencEncoder {
         let Some(init_fn) = api.nvEncInitializeEncoder else {
             return Err((CodecError::Init("nvEncInitializeEncoder missing".into()), api));
         };
-        let st = init_fn(encoder, init_params.as_mut());
+        let mut st = init_fn(encoder, init_params.as_mut());
+        if st != NV_ENC_SUCCESS && use_quality_rc {
+            // Older GPUs/drivers may reject 2-pass quarter-res + Spatial AQ in ULL; fall back cleanly to P1 1-pass.
+            use_quality_rc = false;
+            init_params.presetGUID = NV_ENC_PRESET_P1_GUID;
+            Self::apply_rc_params(&mut config.rcParams, bitrate_bps, fps, false, false);
+            init_params.encodeConfig = config.as_mut();
+            st = init_fn(encoder, init_params.as_mut());
+        }
         if st != NV_ENC_SUCCESS {
             let detail = Self::last_error_string(&api, encoder);
             return Err((
@@ -1493,6 +1552,9 @@ impl NvencEncoder {
         tracing::info!(
             ?codec,
             chroma = ?actual_chroma,
+            full_range,
+            quality_rc = use_quality_rc,
+            rfi_enabled,
             slices = eff_slices,
             width,
             height,
@@ -1519,12 +1581,24 @@ impl NvencEncoder {
             fps,
             bitrate_bps,
             supports_dyn_bitrate,
+            use_quality_rc,
+            refinement_qp_active: false,
+            rfi_enabled,
+            dpb_depth,
+            last_submitted_ts: None,
+            last_acked_ts: None,
             frame_idx: 0,
             registered: HashMap::with_capacity(6),
         })
     }
 
-    fn apply_rc_params(rc: &mut NV_ENC_RC_PARAMS, bitrate_bps: u32, fps: u8) {
+    fn apply_rc_params(
+        rc: &mut NV_ENC_RC_PARAMS,
+        bitrate_bps: u32,
+        fps: u8,
+        use_quality_rc: bool,
+        tight_max_qp: bool,
+    ) {
         let bps = bitrate_bps.max(500_000);
         let max_bps = ((bps as u64) * 135 / 100).min(u32::MAX as u64) as u32;
         let vbv = ((bps / (fps as u32).max(15)) * 2).max(256_000);
@@ -1533,12 +1607,28 @@ impl NvencEncoder {
         rc.maxBitRate = max_bps;
         rc.vbvBufferSize = vbv;
         rc.vbvInitialDelay = vbv;
-        rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+        rc.multiPass = if use_quality_rc {
+            NV_ENC_TWO_PASS_QUARTER_RESOLUTION
+        } else {
+            NV_ENC_MULTI_PASS_DISABLED
+        };
         rc.lookaheadDepth = 0;
         rc.lowDelayKeyFrameScale = 2;
-        // bit 5: enableLookahead=0, bit 9: zeroReorderDelay=1
+        // NV_ENC_RC_PARAMS bitfields (verified against nvEncodeAPI.h 12.1):
+        // bit 1: enableMaxQP, bit 3: enableAQ (Spatial), bit 5: enableLookahead=0,
+        // bit 9: zeroReorderDelay=1, bits 12..15: aqStrength (1..15).
+        rc.bitfields = set_bits(rc.bitfields, 1, 1, u32::from(tight_max_qp));
+        rc.bitfields = set_bits(rc.bitfields, 3, 1, u32::from(use_quality_rc));
         rc.bitfields = set_bits(rc.bitfields, 5, 1, 0);
         rc.bitfields = set_bits(rc.bitfields, 9, 1, 1);
+        rc.bitfields = set_bits(rc.bitfields, 12, 4, if use_quality_rc { 8 } else { 0 });
+        if tight_max_qp {
+            rc.maxQP = NV_ENC_QP {
+                qpInterP: 20,
+                qpInterB: 22,
+                qpIntra: 18,
+            };
+        }
     }
 
     unsafe fn last_error_string(api: &NV_ENCODE_API_FUNCTION_LIST, encoder: *mut c_void) -> String {
@@ -1569,24 +1659,50 @@ impl NvencEncoder {
         (self.width, self.height)
     }
 
-    pub fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<()> {
-        self.bitrate_bps = bitrate_bps;
+    pub fn supports_ltr(&self) -> bool {
+        self.rfi_enabled
+    }
+
+    pub fn acknowledge_ltr(&mut self, token: u64) {
+        if self.rfi_enabled {
+            self.last_acked_ts = Some(token);
+        }
+    }
+
+    unsafe fn reconfigure_rc(&mut self, tight_max_qp: bool) {
         if !self.supports_dyn_bitrate {
-            return Ok(());
+            return;
         }
         let Some(reconf_fn) = self.api.nvEncReconfigureEncoder else {
-            return Ok(());
+            return;
         };
+        Self::apply_rc_params(
+            &mut self.config.rcParams,
+            self.bitrate_bps,
+            self.fps,
+            self.use_quality_rc,
+            tight_max_qp,
+        );
+        self.init_params.encodeConfig = self.config.as_mut();
+        let mut reconf: NV_ENC_RECONFIGURE_PARAMS = std::mem::zeroed();
+        reconf.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        reconf.reInitEncodeParams = *self.init_params;
+        let st = reconf_fn(self.encoder, &mut reconf);
+        if st != NV_ENC_SUCCESS {
+            tracing::debug!(
+                status = st,
+                bitrate_bps = self.bitrate_bps,
+                tight_max_qp,
+                "nvEncReconfigureEncoder returned non-zero"
+            );
+        }
+    }
+
+    pub fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<()> {
+        self.bitrate_bps = bitrate_bps;
+        self.refinement_qp_active = false;
         unsafe {
-            Self::apply_rc_params(&mut self.config.rcParams, bitrate_bps, self.fps);
-            self.init_params.encodeConfig = self.config.as_mut();
-            let mut reconf: NV_ENC_RECONFIGURE_PARAMS = std::mem::zeroed();
-            reconf.version = NV_ENC_RECONFIGURE_PARAMS_VER;
-            reconf.reInitEncodeParams = *self.init_params;
-            let st = reconf_fn(self.encoder, &mut reconf);
-            if st != NV_ENC_SUCCESS {
-                tracing::debug!(status = st, bitrate_bps, "nvEncReconfigureEncoder returned non-zero");
-            }
+            self.reconfigure_rc(false);
         }
         Ok(())
     }
@@ -1597,7 +1713,67 @@ impl NvencEncoder {
         nv12_tex: &ID3D11Texture2D,
         force_keyframe: bool,
     ) -> Result<EncodedPacket> {
+        self.encode_nv12_texture_with(
+            nv12_tex,
+            EncodeRequest {
+                force_keyframe,
+                ltr_refresh: false,
+                is_refinement: false,
+            },
+        )
+    }
+
+    /// Encodes a VRAM-resident surface with per-frame refinement QP tightening and RFI loss recovery.
+    pub fn encode_nv12_texture_with(
+        &mut self,
+        nv12_tex: &ID3D11Texture2D,
+        req: EncodeRequest,
+    ) -> Result<EncodedPacket> {
         unsafe {
+            // Static desktop refinement: temporarily clamp maxQP={20,22,18} so text edges sharpen
+            // crisply on the single idle refinement frame, then restore unconstrained VBR on motion.
+            let want_tight_qp = req.is_refinement && !req.force_keyframe && !req.ltr_refresh;
+            if want_tight_qp != self.refinement_qp_active && self.supports_dyn_bitrate {
+                self.reconfigure_rc(want_tight_qp);
+                self.refinement_qp_active = want_tight_qp;
+            }
+
+            // Reference Frame Invalidation (RFI): when the viewer asks for an LTR refresh after
+            // losing frames, invalidate all frames after the viewer's confirmed timestamp if that
+            // reference is still inside our DPB window; otherwise fall back cleanly to an IDR.
+            let mut force_keyframe = req.force_keyframe;
+            let mut used_rfi = false;
+            if req.ltr_refresh && !force_keyframe {
+                if self.rfi_enabled {
+                    if let (Some(acked), Some(last), Some(inv_fn)) = (
+                        self.last_acked_ts,
+                        self.last_submitted_ts,
+                        self.api.nvEncInvalidateRefFrames,
+                    ) {
+                        if last >= acked && last.saturating_sub(acked) < self.dpb_depth {
+                            let mut all_ok = true;
+                            for bad_ts in (acked + 1)..=last {
+                                if inv_fn(self.encoder, bad_ts) != NV_ENC_SUCCESS {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            if all_ok {
+                                used_rfi = true;
+                            } else {
+                                force_keyframe = true;
+                            }
+                        } else {
+                            force_keyframe = true;
+                        }
+                    } else {
+                        force_keyframe = true;
+                    }
+                } else {
+                    force_keyframe = true;
+                }
+            }
+
             let key = nv12_tex.as_raw() as usize;
             let reg_handle = if let Some(&(_, handle)) = self.registered.get(&key) {
                 handle
@@ -1682,8 +1858,9 @@ impl NvencEncoder {
             } else {
                 0
             };
+            let ts = self.frame_idx as u64;
             pic.frameIdx = self.frame_idx;
-            pic.inputTimeStamp = self.frame_idx as u64;
+            pic.inputTimeStamp = ts;
             pic.inputDuration = 1;
             self.frame_idx = self.frame_idx.wrapping_add(1);
 
@@ -1726,7 +1903,16 @@ impl NvencEncoder {
                 return Err(CodecError::Encode("NVENC returned 0-byte bitstream".into()));
             }
 
-            Ok(EncodedPacket::new(self.codec, is_kf, bytes))
+            self.last_submitted_ts = Some(ts);
+            if is_kf {
+                self.last_acked_ts = None;
+            }
+            let mut pkt = EncodedPacket::new(self.codec, is_kf, bytes);
+            if self.rfi_enabled {
+                pkt.ltr_token = Some(ts);
+                pkt.ltr_refresh = used_rfi && !is_kf;
+            }
+            Ok(pkt)
         }
     }
 

@@ -84,7 +84,7 @@
   - `0x30` `Nack`（缺失分片索引；空列表 = 整帧重发） / `0x31` `Feedback` / `0x32` `KeyframeReq` / `0x33` `Keepalive` / `0x34` `MtuProbe`
   - `0x40` `Clipboard` / `0x41` `FileChunk` / `0x42` `ClipboardAck`
   - `0x50` `PunchPing` / `0x51` `PunchPong`
-- **`Flags (u8)`**：`bit0 ENCRYPTED`（包头整体作为 AAD）、`bit1 KEYFRAME`、`bit2 REFINEMENT`（静止后的精修帧）、`bit3 LTR_MARK`、`bit4 COMPRESSED`、`bit5 SLICE_MODE`（子帧切片）、`bit6 LTR_RECOVERY`（仅参考已确认 LTR 的恢复帧）。
+- **`Flags (u8)`**：`bit0 ENCRYPTED`（包头整体作为 AAD）、`bit1 KEYFRAME`、`bit2 REFINEMENT`（静止后的精修帧）、`bit3 LTR_MARK`、`bit4 COMPRESSED`、`bit5 SLICE_MODE`（子帧切片）、`bit6 LTR_RECOVERY`（仅参考已确认 LTR 的恢复帧）、`bit7 FULL_RANGE`（Full Range 0..255/0..1023 色彩范围标记）。
 - **`SessionID (u32)`**：会话标识，中转节点仅据此（字节 2..6）盲转，不解密。
 - **`Seq (u32)`**：每个方向独立、按发送顺序递增的传输序号（取 64 位计数的低 32 位，接收端按"最接近已见最高序号"还原）。每个数据报在出队发送时才分配序号并加密，重传也换新序号。用途：
   - AEAD nonce = `方向盐(4B) ‖ seq64(8B)`，同一密钥下 nonce 永不重复；
@@ -109,7 +109,8 @@
    - 主机在丢包环境（走中继，或 10 秒内 ≥2 次恢复请求）把编码器切到抗丢包模式：VideoToolbox 低延迟码控 + LTR（每帧带确认令牌）；干净链路 60 秒后切回快速模式（低延迟码控在 M4 上让 HEVC 编码耗时约翻倍，故不常开）；
    - 查看端通过 Feedback 回报已交付的最新 LTR，主机据此向编码器确认；
    - 网络丢帧时请求里带上已确认 LTR，主机回一个只参考该 LTR 的 P 帧（`LTR_RECOVERY`），查看端从它恢复；实测解码结果与完整解码逐像素一致；
-   - 解码器出错 / 解码队列溢出时，参考状态未知，只接受 IDR；不支持 LTR 的编码器（当前 Windows 路径）一律回退 IDR。
+   - 解码器出错 / 解码队列溢出时，参考状态未知，只接受 IDR；Windows NVENC 路径支持 Reference Frame Invalidation (RFI) 无黑屏恢复，不支持 LTR/RFI 的编码器回退 IDR。
+   - 详见流畅度与高画质深度优化设计文档：[`docs/smooth-high-quality-design.md`](docs/smooth-high-quality-design.md)。
 6. **平滑发送与批量收发**：媒体按 `max(2.5×目标码率, 当前积压÷帧间隔)` 的令牌桶发送（积压增长时重新规划、直到清空），控制包不节流；Linux（GSO/GRO、recvmmsg）与 Windows（USO/URO）上批量收发，macOS 退化为逐包。
 7. **码率控制**：VideoToolbox 在 `AverageBitRate` 之外加 1 秒窗口 1.5 倍的 `DataRateLimits`，抑制密集屏幕内容下 2–3 倍的码率超标。
 8. **呈现只保留最新帧**：解码后的帧放入"信箱"，呈现线程总取最新一帧，慢时跳过旧帧而不是排队积累延迟。

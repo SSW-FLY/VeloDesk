@@ -144,6 +144,8 @@ impl PacketFlags {
     /// LTR refresh: a P-frame predicted only from a Long Term Reference the receiver confirmed,
     /// so a receiver that lost frames can resume decoding here without an IDR.
     pub const LTR_RECOVERY: u8 = 1 << 6;
+    /// Video pixels in this frame are full-range (0..255 / 0..1023) rather than studio/video range.
+    pub const FULL_RANGE: u8 = 1 << 7;
 
     pub fn with(self, flag: u8) -> Self {
         Self(self.0 | flag)
@@ -183,6 +185,10 @@ impl PacketFlags {
 
     pub fn is_ltr_recovery(self) -> bool {
         self.has(Self::LTR_RECOVERY)
+    }
+
+    pub fn is_full_range(self) -> bool {
+        self.has(Self::FULL_RANGE)
     }
 }
 

@@ -202,10 +202,11 @@ fn paced_drain_spreads_a_large_frame_but_never_holds_input() {
         .unwrap();
     assert_eq!(now.first().map(|(p, _)| *p), Some(Priority::P0Control));
 
-    // The rest drains within about one frame interval at 1ms ticks.
+    // The rest drains smoothly at the bounded 4x IDR cap (40 Mbps for 10 Mbps target -> ~60ms
+    // instead of blasting 150+ Mbps into a 10 Mbps router queue).
     let mut sent = first.len() + now.len();
     let mut done_at = None;
-    for ms in 1..=40u64 {
+    for ms in 1..=80u64 {
         sent += host
             .drain_outbound_paced(&mut pacer, frame_interval, ms, ms * 1000)
             .unwrap()
@@ -217,8 +218,8 @@ fn paced_drain_spreads_a_large_frame_but_never_holds_input() {
     }
     let done_at = done_at.expect("frame must finish draining");
     assert!(
-        (8..=20).contains(&done_at),
-        "frame drained after {done_at}ms"
+        (40..=70).contains(&done_at),
+        "300KB IDR on 10Mbps link should drain smoothly in 40..=70ms, got {done_at}ms"
     );
     assert!(sent > 250);
 }

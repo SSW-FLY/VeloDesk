@@ -16,7 +16,7 @@ use velodesk_host::{
     QualityPreset,
 };
 use velodesk_input::{has_accessibility_permission, request_accessibility_permission};
-use velodesk_protocol::{ChromaFormat, DeviceId, InputEvent, SpecialAction};
+use velodesk_protocol::{ChromaFormat, DeviceId, InputEvent, ScalingMode, SpecialAction};
 use velodesk_renderer::{HudHitRect, NativeRenderer, RenderSurfaceHandle};
 use velodesk_viewer::{
     connect_viewer_with_device, ConnectParams, LiveTelemetry, RemoteDisplayState, ViewerHandle,
@@ -337,7 +337,8 @@ async fn connect_remote(
                 let mut packet = Vec::with_capacity(5 + frame.data.len());
                 packet.extend_from_slice(&frame.width.to_be_bytes());
                 packet.extend_from_slice(&frame.height.to_be_bytes());
-                packet.push(frame.format as u8);
+                let fmt_byte = (frame.format as u8) | if frame.full_range { 0x80 } else { 0 };
+                packet.push(fmt_byte);
                 packet.extend_from_slice(&frame.data);
                 if on_frame.send(InvokeResponseBody::Raw(packet)).is_err() {
                     break;
@@ -361,6 +362,7 @@ async fn disconnect_remote(app: AppHandle, state: State<'_, AppState>) -> Result
         if let Some(r) = guard.as_ref() {
             r.set_input_callback(None);
             r.set_active(false);
+            r.set_vsync_smooth(false);
             r.reset_cursor();
         }
     }
@@ -374,6 +376,16 @@ async fn set_cas_sharpness(state: State<'_, AppState>, sharpness: f32) -> Result
     if let Ok(guard) = state.native_renderer.lock() {
         if let Some(r) = guard.as_ref() {
             r.set_cas_sharpness(sharpness);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_vsync_smooth(state: State<'_, AppState>, smooth: bool) -> Result<(), String> {
+    if let Ok(guard) = state.native_renderer.lock() {
+        if let Some(r) = guard.as_ref() {
+            r.set_vsync_smooth(smooth);
         }
     }
     Ok(())
@@ -442,12 +454,37 @@ async fn select_remote_display(state: State<'_, AppState>, display_id: u32) -> R
 async fn set_remote_chroma(state: State<'_, AppState>, chroma: String) -> Result<(), String> {
     let fmt = match chroma.as_str() {
         "yuv420" => ChromaFormat::Yuv420,
-        "yuv444" => ChromaFormat::Yuv444,
         "p010" => ChromaFormat::Yuv420P10,
-        _ => return Err("unknown chroma format (expected yuv420, p010, or yuv444)".into()),
+        "yuv422_10" => ChromaFormat::Yuv422P10,
+        "yuv444" => ChromaFormat::Yuv444,
+        _ => {
+            return Err(
+                "unknown chroma format (expected yuv420, p010, yuv422_10, or yuv444)".into(),
+            )
+        }
     };
     if let Some(v) = state.active_viewer.lock().await.as_ref() {
         v.request_chroma(fmt);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn update_viewport(
+    state: State<'_, AppState>,
+    width: u16,
+    height: u16,
+    scale_factor_x100: u16,
+    scaling_mode: String,
+    max_fps: u8,
+) -> Result<(), String> {
+    let mode = match scaling_mode.as_str() {
+        "fit" | "fit_viewport" => ScalingMode::FitViewport,
+        "native" => ScalingMode::Native,
+        _ => return Err("unknown scaling mode (expected fit or native)".into()),
+    };
+    if let Some(v) = state.active_viewer.lock().await.as_ref() {
+        v.update_viewport(width, height, scale_factor_x100, mode, max_fps);
     }
     Ok(())
 }
@@ -643,11 +680,13 @@ fn main() {
             connect_remote,
             disconnect_remote,
             set_cas_sharpness,
+            set_vsync_smooth,
             set_hud_bounds,
             get_telemetry,
             get_remote_displays,
             select_remote_display,
             set_remote_chroma,
+            update_viewport,
             send_mouse_abs,
             send_mouse_button,
             send_mouse_wheel,

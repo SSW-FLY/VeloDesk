@@ -23,7 +23,9 @@ struct VdUniforms {
     float4 contentRect;   // xy = normalized offset, zw = normalized size (object-fit: contain)
     float2 invVideoSize;  // (1.0 / videoWidth, 1.0 / videoHeight)
     float  casSharpness;  // 0.0 = off, 0.45 = crisp desktop default, 1.0 = max
-    uint   pixelFormat;   // 0 = NV12 (BT.709 Video Range), 1 = BGRA8
+    uint   pixelFormat;   // 0=NV12_Studio, 1=BGRA8, 2=P010_Studio, 3=NV12_Full, 4=P010_Full
+    float2 videoSize;     // (videoWidth, videoHeight)
+    float2 contentPxSize; // (contentRect.z * targetW, contentRect.w * targetH)
 };
 
 struct VertexOut {
@@ -40,6 +42,13 @@ vertex VertexOut vd_fullscreen_vs(uint vid [[vertex_id]]) {
     return out;
 }
 
+inline float3 yuv_bt709_to_rgb(float y, float2 uv) {
+    float r = y + 1.5748 * uv.y;
+    float g = y - 0.18732427 * uv.x - 0.46812427 * uv.y;
+    float b = y + 1.8556 * uv.x;
+    return clamp(float3(r, g, b), 0.0, 1.0);
+}
+
 inline float3 sample_video_rgb(
     float2 vuv,
     texture2d<float, access::sample> texY,
@@ -47,16 +56,68 @@ inline float3 sample_video_rgb(
     sampler samp,
     uint pixelFormat
 ) {
-    if (pixelFormat == 0u) {
-        float y = (texY.sample(samp, vuv).r - 0.0627451) * 1.16438356;
-        float2 uv = texUV.sample(samp, vuv).rg - float2(0.5019608);
-        float r = y + 1.79274107 * uv.y;
-        float g = y - 0.21324861 * uv.x - 0.53290933 * uv.y;
-        float b = y + 2.11240179 * uv.x;
-        return clamp(float3(r, g, b), 0.0, 1.0);
-    } else {
+    if (pixelFormat == 1u) {
         return texY.sample(samp, vuv).rgb;
     }
+    float rawY = texY.sample(samp, vuv).r;
+    float2 rawUV = texUV.sample(samp, vuv).rg;
+    float y;
+    float2 uv;
+    if (pixelFormat == 2u) {
+        // 10-bit P010 Studio (64..940 Y, 64..960 UV shifted left 6 bits in R16/RG16 UNORM)
+        y = (rawY - 0.062500954) * 1.16893194;
+        uv = (rawUV - float2(0.50000763)) * 1.14283970;
+    } else if (pixelFormat == 3u) {
+        // 8-bit NV12 Full Range (0..255)
+        y = rawY;
+        uv = rawUV - float2(0.50196078);
+    } else if (pixelFormat == 4u) {
+        // 10-bit P010 Full Range (0..1023 shifted left 6 bits -> max 65472/65535)
+        y = rawY * 1.00096224;
+        uv = (rawUV - float2(0.50000763)) * 1.00096224;
+    } else {
+        // 8-bit NV12 Studio (16..235 Y, 16..240 UV)
+        y = (rawY - 0.06274510) * 1.16438356;
+        uv = (rawUV - float2(0.50196078)) * 1.13839286;
+    }
+    return yuv_bt709_to_rgb(y, uv);
+}
+
+// 5-tap hardware-bilinear Catmull-Rom bicubic filter (preserves crisp text edges when scaling).
+inline float3 sample_catmull_rom(
+    float2 vuv,
+    texture2d<float, access::sample> texY,
+    texture2d<float, access::sample> texUV,
+    sampler samp,
+    constant VdUniforms &u
+) {
+    float2 samplePos = vuv * u.videoSize;
+    float2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    float2 f = samplePos - texPos1;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-5));
+
+    float2 tc0 = (texPos1 - 1.0) * u.invVideoSize;
+    float2 tc3 = (texPos1 + 2.0) * u.invVideoSize;
+    float2 tc12 = (texPos1 + offset12) * u.invVideoSize;
+
+    float3 sum =
+        sample_video_rgb(float2(tc12.x, tc0.y),  texY, texUV, samp, u.pixelFormat) * (w12.x * w0.y) +
+        sample_video_rgb(float2(tc0.x,  tc12.y), texY, texUV, samp, u.pixelFormat) * (w0.x  * w12.y) +
+        sample_video_rgb(float2(tc12.x, tc12.y), texY, texUV, samp, u.pixelFormat) * (w12.x * w12.y) +
+        sample_video_rgb(float2(tc3.x,  tc12.y), texY, texUV, samp, u.pixelFormat) * (w3.x  * w12.y) +
+        sample_video_rgb(float2(tc12.x, tc3.y),  texY, texUV, samp, u.pixelFormat) * (w12.x * w3.y);
+    float wSum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return clamp(sum / max(wSum, 1e-5), 0.0, 1.0);
+}
+
+inline float3 apply_ign_dither(float3 rgb, float2 fragXY) {
+    float ign = fract(52.9829189 * fract(dot(fragXY, float2(0.06711056, 0.00583715))));
+    return clamp(rgb + float3((ign - 0.5) / 255.0), 0.0, 1.0);
 }
 
 fragment float4 vd_video_cas_fs(
@@ -72,27 +133,36 @@ fragment float4 vd_video_cas_fs(
         return float4(0.0, 0.0, 0.0, 1.0);
     }
 
-    float3 e = sample_video_rgb(vuv, texY, texUV, linSampler, u.pixelFormat);
-    if (u.casSharpness <= 0.01) {
-        return float4(e, 1.0);
+    bool isScaled = (fabs(u.contentPxSize.x - u.videoSize.x) > 1.5)
+                 || (fabs(u.contentPxSize.y - u.videoSize.y) > 1.5);
+    float3 e = isScaled
+        ? sample_catmull_rom(vuv, texY, texUV, linSampler, u)
+        : sample_video_rgb(vuv, texY, texUV, linSampler, u.pixelFormat);
+
+    float3 outRgb = e;
+    if (u.casSharpness > 0.01) {
+        // AMD FidelityFX CAS (Contrast Adaptive Sharpening) 5-tap single-pass filter.
+        float2 dx = float2(u.invVideoSize.x, 0.0);
+        float2 dy = float2(0.0, u.invVideoSize.y);
+        float3 b = sample_video_rgb(vuv - dy, texY, texUV, linSampler, u.pixelFormat);
+        float3 d = sample_video_rgb(vuv - dx, texY, texUV, linSampler, u.pixelFormat);
+        float3 f = sample_video_rgb(vuv + dx, texY, texUV, linSampler, u.pixelFormat);
+        float3 h = sample_video_rgb(vuv + dy, texY, texUV, linSampler, u.pixelFormat);
+
+        float3 mn = min(min(min(b, d), min(f, h)), e);
+        float3 mx = max(max(max(b, d), max(f, h)), e);
+        float3 amp = clamp(min(mn, 1.0 - mx) / max(mx, float3(1e-5)), 0.0, 1.0);
+        float effSharp = isScaled ? (u.casSharpness * 0.65) : u.casSharpness;
+        float peak = -1.0 / mix(8.0, 5.0, clamp(effSharp, 0.0, 1.0));
+        float3 w = sqrt(amp) * peak;
+
+        outRgb = clamp((e + (b + d + f + h) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
     }
 
-    // AMD FidelityFX CAS (Contrast Adaptive Sharpening) 5-tap single-pass filter.
-    float2 dx = float2(u.invVideoSize.x, 0.0);
-    float2 dy = float2(0.0, u.invVideoSize.y);
-    float3 b = sample_video_rgb(vuv - dy, texY, texUV, linSampler, u.pixelFormat);
-    float3 d = sample_video_rgb(vuv - dx, texY, texUV, linSampler, u.pixelFormat);
-    float3 f = sample_video_rgb(vuv + dx, texY, texUV, linSampler, u.pixelFormat);
-    float3 h = sample_video_rgb(vuv + dy, texY, texUV, linSampler, u.pixelFormat);
-
-    float3 mn = min(min(min(b, d), min(f, h)), e);
-    float3 mx = max(max(max(b, d), max(f, h)), e);
-    float3 amp = clamp(min(mn, 1.0 - mx) / max(mx, float3(1e-5)), 0.0, 1.0);
-    float peak = -1.0 / mix(8.0, 5.0, clamp(u.casSharpness, 0.0, 1.0));
-    float3 w = sqrt(amp) * peak;
-
-    float3 sharpened = (e + (b + d + f + h) * w) / (1.0 + 4.0 * w);
-    return float4(clamp(sharpened, 0.0, 1.0), 1.0);
+    if (u.pixelFormat != 1u || isScaled || u.casSharpness > 0.01) {
+        outRgb = apply_ign_dither(outRgb, in.position.xy);
+    }
+    return float4(outRgb, 1.0);
 }
 )MSL";
 
@@ -101,6 +171,8 @@ typedef struct {
     float invVideoSize[2];
     float casSharpness;
     uint32_t pixelFormat;
+    float videoSize[2];
+    float contentPxSize[2];
 } VdUniforms;
 
 // Native input event kinds sent directly from NSEvent local monitor into Rust (<0.05ms, 0 JS IPC!)
@@ -276,6 +348,7 @@ static NSView *vd_find_webview(NSView *root, int depth) {
 @property (nonatomic, assign) CGFloat viewScale;
 @property (nonatomic, assign) uint16_t lastVideoW;
 @property (nonatomic, assign) uint16_t lastVideoH;
+@property (nonatomic, assign) uint32_t presentCount;
 @property (nonatomic, assign) float casSharpness;
 @property (nonatomic, assign) BOOL active;
 @property (nonatomic, assign) CGRect hudRectTopLeft;
@@ -677,6 +750,10 @@ static NSView *vd_find_webview(NSView *root, int depth) {
     u.invVideoSize[1] = 1.0f / fmaxf(1.0f, (float)vh);
     u.casSharpness = sharpness;
     u.pixelFormat = fmt;
+    u.videoSize[0] = fmaxf(1.0f, (float)vw);
+    u.videoSize[1] = fmaxf(1.0f, (float)vh);
+    u.contentPxSize[0] = u.contentRect[2] * tw;
+    u.contentPxSize[1] = u.contentRect[3] * th;
 
     id<MTLCommandBuffer> cmd = [self.cmdQueue commandBuffer];
     if (!cmd) return NO;
@@ -711,7 +788,23 @@ static inline BOOL vd_pb_is_10bit_biplanar(OSType pf) {
         || pf == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange;
 }
 
-- (BOOL)presentPixelBuffer:(CVPixelBufferRef)pb width:(uint16_t)vw height:(uint16_t)vh {
+static inline BOOL vd_pb_is_full_range(OSType pf) {
+    return pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        || pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        || pf == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange;
+}
+
+static inline uint32_t vd_shader_format_for_pb(OSType pf, BOOL fullRangeHint) {
+    if (pf == kCVPixelFormatType_32BGRA) return 1u;
+    BOOL is10bit = vd_pb_is_10bit_biplanar(pf);
+    BOOL isFull = fullRangeHint || vd_pb_is_full_range(pf);
+    if (is10bit) {
+        return isFull ? 4u : 2u;
+    }
+    return isFull ? 3u : 0u;
+}
+
+- (BOOL)presentPixelBuffer:(CVPixelBufferRef)pb width:(uint16_t)vw height:(uint16_t)vh fullRange:(BOOL)fullRangeHint {
     if (!pb || !self.metalLayer || !self.texCache) return NO;
     @autoreleasepool {
         pthread_mutex_lock(&_mu);
@@ -753,12 +846,16 @@ static inline BOOL vd_pb_is_10bit_biplanar(OSType pf) {
                                  drawable:drawable
                              waitComplete:NO];
             CFRelease(cvRgba);
-            CVMetalTextureCacheFlush(self.texCache, 0);
+            self.presentCount++;
+            if ((self.presentCount % 30u) == 0u) {
+                CVMetalTextureCacheFlush(self.texCache, 0);
+            }
             return ok;
         }
 
         // Zero-copy IOSurface NV12 (8-bit R8/RG8) or P010/Main42210 (10-bit R16/RG16) via CVMetalTextureCache!
         BOOL is10bit = vd_pb_is_10bit_biplanar(pf);
+        uint32_t shaderFmt = vd_shader_format_for_pb(pf, fullRangeHint);
         MTLPixelFormat fmtY = is10bit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
         MTLPixelFormat fmtUV = is10bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
         CVMetalTextureRef cvY = NULL;
@@ -787,7 +884,7 @@ static inline BOOL vd_pb_is_10bit_biplanar(OSType pf) {
                                 texUV:texUV
                                videoW:(vw ? vw : (uint16_t)yW)
                                videoH:(vh ? vh : (uint16_t)yH)
-                          pixelFormat:0
+                          pixelFormat:shaderFmt
                              toTarget:drawable.texture
                           targetWidth:(float)drawable.texture.width
                          targetHeight:(float)drawable.texture.height
@@ -796,7 +893,10 @@ static inline BOOL vd_pb_is_10bit_biplanar(OSType pf) {
 
         CFRelease(cvY);
         CFRelease(cvUV);
-        CVMetalTextureCacheFlush(self.texCache, 0);
+        self.presentCount++;
+        if ((self.presentCount % 30u) == 0u) {
+            CVMetalTextureCacheFlush(self.texCache, 0);
+        }
         return ok;
     }
 }
@@ -805,10 +905,11 @@ static inline BOOL vd_pb_is_10bit_biplanar(OSType pf) {
                      len:(size_t)len
                    width:(uint16_t)vw
                   height:(uint16_t)vh
-                  isNv12:(BOOL)isNv12 {
+                  isNv12:(BOOL)isNv12
+               fullRange:(BOOL)fullRange {
     if (!pixels || !self.metalLayer || vw == 0 || vh == 0) return NO;
     @autoreleasepool {
-        uint32_t fmt = isNv12 ? 0u : 1u;
+        uint32_t fmt = isNv12 ? (fullRange ? 3u : 0u) : 1u;
         if (self.fallbackW != vw || self.fallbackH != vh || self.fallbackFmt != fmt || !self.fallbackTexY) {
             MTLTextureDescriptor *dY = [MTLTextureDescriptor
                 texture2DDescriptorWithPixelFormat:(isNv12 ? MTLPixelFormatR8Unorm : MTLPixelFormatBGRA8Unorm)
@@ -884,6 +985,14 @@ static inline BOOL vd_pb_is_10bit_biplanar(OSType pf) {
     pthread_mutex_unlock(&_mu);
 }
 
+- (void)setVsyncSmooth:(BOOL)smooth {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.metalLayer && [self.metalLayer respondsToSelector:@selector(setDisplaySyncEnabled:)]) {
+            self.metalLayer.displaySyncEnabled = smooth;
+        }
+    });
+}
+
 - (void)setHudRectLocked:(CGRect)rect visible:(BOOL)visible {
     pthread_mutex_lock(&_mu);
     self.hudRectTopLeft = rect;
@@ -942,6 +1051,12 @@ void vd_metal_renderer_set_cas(void *raw, float sharpness) {
     [r setCasSharpnessLocked:sharpness];
 }
 
+void vd_metal_renderer_set_vsync(void *raw, bool smooth) {
+    if (!raw) return;
+    VdMetalRenderer *r = (__bridge VdMetalRenderer *)raw;
+    [r setVsyncSmooth:smooth ? YES : NO];
+}
+
 void vd_metal_renderer_set_hud_rect(void *raw, float x, float y, float w, float h, bool visible) {
     if (!raw) return;
     VdMetalRenderer *r = (__bridge VdMetalRenderer *)raw;
@@ -954,10 +1069,16 @@ void vd_metal_renderer_set_input_cb(void *raw, VdMacInputCallback cb, void *ctx)
     [r setInputCallbackLocked:cb ctx:ctx];
 }
 
-bool vd_metal_renderer_present_pixelbuffer(void *raw, void *raw_pb, uint16_t w, uint16_t h) {
+bool vd_metal_renderer_present_pixelbuffer(
+    void *raw,
+    void *raw_pb,
+    uint16_t w,
+    uint16_t h,
+    bool full_range
+) {
     if (!raw || !raw_pb) return false;
     VdMetalRenderer *r = (__bridge VdMetalRenderer *)raw;
-    return [r presentPixelBuffer:(CVPixelBufferRef)raw_pb width:w height:h] ? true : false;
+    return [r presentPixelBuffer:(CVPixelBufferRef)raw_pb width:w height:h fullRange:full_range ? YES : NO] ? true : false;
 }
 
 bool vd_metal_renderer_present_cpu(
@@ -966,11 +1087,17 @@ bool vd_metal_renderer_present_cpu(
     size_t len,
     uint16_t w,
     uint16_t h,
-    bool is_nv12
+    bool is_nv12,
+    bool full_range
 ) {
     if (!raw || !pixels) return false;
     VdMetalRenderer *r = (__bridge VdMetalRenderer *)raw;
-    return [r presentCpuPixels:pixels len:len width:w height:h isNv12:is_nv12 ? YES : NO] ? true : false;
+    return [r presentCpuPixels:pixels
+                           len:len
+                         width:w
+                        height:h
+                        isNv12:is_nv12 ? YES : NO
+                     fullRange:full_range ? YES : NO] ? true : false;
 }
 
 void vd_metal_renderer_apply_cursor(
@@ -1013,7 +1140,13 @@ void vd_metal_renderer_destroy(void *raw) {
 /// Real Apple Silicon GPU headless benchmark helper: binds an IOSurface NV12 CVPixelBuffer via
 /// CVMetalTextureCache, executes our full 4K BT.709 + AMD FidelityFX CAS Metal render pass into an
 /// offscreen 4K BGRA8 render target, waits for GPU completion, and returns total GPU elapsed microseconds.
-bool vd_metal_benchmark_offscreen_4k(void *raw_pb, uint32_t iterations, double *out_avg_ms) {
+bool vd_metal_benchmark_offscreen_scaled(
+    void *raw_pb,
+    uint16_t dst_w,
+    uint16_t dst_h,
+    uint32_t iterations,
+    double *out_avg_ms
+) {
     if (!raw_pb || iterations == 0 || !out_avg_ms) return false;
     @autoreleasepool {
         VdMetalRenderer *r = [[VdMetalRenderer alloc] initWithNsView:nil];
@@ -1022,6 +1155,7 @@ bool vd_metal_benchmark_offscreen_4k(void *raw_pb, uint32_t iterations, double *
         CVPixelBufferRef pb = (CVPixelBufferRef)raw_pb;
         OSType pf = CVPixelBufferGetPixelFormatType(pb);
         BOOL is10bit = vd_pb_is_10bit_biplanar(pf);
+        uint32_t shaderFmt = vd_shader_format_for_pb(pf, NO);
         MTLPixelFormat fmtY = is10bit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
         MTLPixelFormat fmtUV = is10bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
         size_t yW = CVPixelBufferGetWidthOfPlane(pb, 0);
@@ -1032,11 +1166,13 @@ bool vd_metal_benchmark_offscreen_4k(void *raw_pb, uint32_t iterations, double *
             [r shutdown];
             return false;
         }
+        size_t rtW = dst_w > 0 ? (size_t)dst_w : yW;
+        size_t rtH = dst_h > 0 ? (size_t)dst_h : yH;
 
         MTLTextureDescriptor *td = [MTLTextureDescriptor
             texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                         width:yW
-                                        height:yH
+                                         width:rtW
+                                        height:rtH
                                      mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget;
         td.storageMode = MTLStorageModePrivate;
@@ -1055,10 +1191,10 @@ bool vd_metal_benchmark_offscreen_4k(void *raw_pb, uint32_t iterations, double *
                        texUV:CVMetalTextureGetTexture(cvUV)
                       videoW:(uint16_t)yW
                       videoH:(uint16_t)yH
-                 pixelFormat:0
+                 pixelFormat:shaderFmt
                     toTarget:rt
-                 targetWidth:(float)yW
-                targetHeight:(float)yH
+                 targetWidth:(float)rtW
+                targetHeight:(float)rtH
                     drawable:nil
                 waitComplete:YES];
             if (cvY) CFRelease(cvY);
@@ -1080,19 +1216,95 @@ bool vd_metal_benchmark_offscreen_4k(void *raw_pb, uint32_t iterations, double *
                        texUV:CVMetalTextureGetTexture(cvUV)
                       videoW:(uint16_t)yW
                       videoH:(uint16_t)yH
-                 pixelFormat:0
+                 pixelFormat:shaderFmt
                     toTarget:rt
-                 targetWidth:(float)yW
-                targetHeight:(float)yH
+                 targetWidth:(float)rtW
+                targetHeight:(float)rtH
                     drawable:nil
                 waitComplete:YES];
             CFRelease(cvY);
             CFRelease(cvUV);
-            CVMetalTextureCacheFlush(r.texCache, 0);
+            if ((i % 30u) == 29u) {
+                CVMetalTextureCacheFlush(r.texCache, 0);
+            }
         }
         double elapsed_ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
         *out_avg_ms = elapsed_ms / (double)iterations;
         [r shutdown];
         return true;
+    }
+}
+
+bool vd_metal_benchmark_offscreen_4k(void *raw_pb, uint32_t iterations, double *out_avg_ms) {
+    return vd_metal_benchmark_offscreen_scaled(raw_pb, 0, 0, iterations, out_avg_ms);
+}
+
+/// Renders one frame offscreen into a shared BGRA8 texture and reads back the center pixel as RGBA.
+bool vd_metal_test_render_sample_rgba(void *raw_pb, bool full_range, uint8_t *out_rgba) {
+    if (!raw_pb || !out_rgba) return false;
+    @autoreleasepool {
+        VdMetalRenderer *r = [[VdMetalRenderer alloc] initWithNsView:nil];
+        if (!r || !r.texCache) return false;
+        [r setCasSharpnessLocked:0.0f];
+
+        CVPixelBufferRef pb = (CVPixelBufferRef)raw_pb;
+        OSType pf = CVPixelBufferGetPixelFormatType(pb);
+        BOOL is10bit = vd_pb_is_10bit_biplanar(pf);
+        uint32_t shaderFmt = vd_shader_format_for_pb(pf, full_range ? YES : NO);
+        MTLPixelFormat fmtY = is10bit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
+        MTLPixelFormat fmtUV = is10bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
+        size_t yW = CVPixelBufferGetWidthOfPlane(pb, 0);
+        size_t yH = CVPixelBufferGetHeightOfPlane(pb, 0);
+        size_t uvW = CVPixelBufferGetWidthOfPlane(pb, 1);
+        size_t uvH = CVPixelBufferGetHeightOfPlane(pb, 1);
+        if (yW == 0 || yH == 0) {
+            [r shutdown];
+            return false;
+        }
+
+        MTLTextureDescriptor *td = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                         width:yW
+                                        height:yH
+                                     mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> rt = [r.device newTextureWithDescriptor:td];
+        if (!rt) {
+            [r shutdown];
+            return false;
+        }
+
+        CVMetalTextureRef cvY = NULL, cvUV = NULL;
+        CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, r.texCache, pb, NULL, fmtY, yW, yH, 0, &cvY);
+        CVReturn r1 = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, r.texCache, pb, NULL, fmtUV, uvW, uvH, 1, &cvUV);
+        if (r0 != kCVReturnSuccess || r1 != kCVReturnSuccess || !cvY || !cvUV) {
+            if (cvY) CFRelease(cvY);
+            if (cvUV) CFRelease(cvUV);
+            [r shutdown];
+            return false;
+        }
+        BOOL ok = [r drawTexturesY:CVMetalTextureGetTexture(cvY)
+                             texUV:CVMetalTextureGetTexture(cvUV)
+                            videoW:(uint16_t)yW
+                            videoH:(uint16_t)yH
+                       pixelFormat:shaderFmt
+                          toTarget:rt
+                       targetWidth:(float)yW
+                      targetHeight:(float)yH
+                          drawable:nil
+                      waitComplete:YES];
+        CFRelease(cvY);
+        CFRelease(cvUV);
+        if (ok) {
+            uint8_t bgra[4] = {0, 0, 0, 255};
+            [rt getBytes:bgra bytesPerRow:4 fromRegion:MTLRegionMake2D(yW / 2, yH / 2, 1, 1) mipmapLevel:0];
+            out_rgba[0] = bgra[2]; // R
+            out_rgba[1] = bgra[1]; // G
+            out_rgba[2] = bgra[0]; // B
+            out_rgba[3] = bgra[3]; // A
+        }
+        [r shutdown];
+        return ok ? true : false;
     }
 }

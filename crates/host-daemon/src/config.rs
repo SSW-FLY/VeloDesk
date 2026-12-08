@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
@@ -131,19 +132,76 @@ pub fn generate_temp_password() -> String {
         .collect()
 }
 
+/// Supervisor-shared brute-force lockout table so 5-strike IP blocking persists across connections.
+#[derive(Default)]
+pub struct AuthLockoutTable {
+    failed_attempts: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+}
+
+impl AuthLockoutTable {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn is_locked_out(&self, peer_ip: IpAddr) -> bool {
+        let mut map = self
+            .failed_attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&(fails, last)) = map.get(&peer_ip) {
+            if fails >= 5 {
+                if last.elapsed() < Duration::from_secs(300) {
+                    return true;
+                }
+                map.remove(&peer_ip);
+            }
+        }
+        false
+    }
+
+    pub fn record_success(&self, peer_ip: IpAddr) {
+        self.failed_attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&peer_ip);
+    }
+
+    pub fn record_failure(&self, peer_ip: IpAddr) {
+        let mut map = self
+            .failed_attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Bound memory under distributed probing.
+        if map.len() >= 1024 && !map.contains_key(&peer_ip) {
+            map.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(300));
+        }
+        let entry = map.entry(peer_ip).or_insert((0, Instant::now()));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = Instant::now();
+    }
+}
+
 /// Local zero-plaintext dual-password authenticator with 5-strike brute-force IP lockout.
 pub struct LocalAuthGuard {
     temp_verifier: Option<PasswordVerifier>,
     permanent_verifier: Option<PasswordVerifier>,
-    failed_attempts: HashMap<IpAddr, (u32, Instant)>,
+    lockout: Arc<AuthLockoutTable>,
 }
 
 impl LocalAuthGuard {
     pub fn new(temp_password: Option<&str>, permanent: Option<PasswordVerifier>) -> Self {
+        Self::with_lockout(temp_password, permanent, AuthLockoutTable::new())
+    }
+
+    pub fn with_lockout(
+        temp_password: Option<&str>,
+        permanent: Option<PasswordVerifier>,
+        lockout: Arc<AuthLockoutTable>,
+    ) -> Self {
         Self {
             temp_verifier: temp_password.map(PasswordVerifier::from_password),
             permanent_verifier: permanent,
-            failed_attempts: HashMap::new(),
+            lockout,
         }
     }
 
@@ -158,15 +216,7 @@ impl LocalAuthGuard {
     }
 
     pub fn is_locked_out(&mut self, peer_ip: IpAddr) -> bool {
-        if let Some(&(fails, last)) = self.failed_attempts.get(&peer_ip) {
-            if fails >= 5 {
-                if last.elapsed() < Duration::from_secs(300) {
-                    return true;
-                }
-                self.failed_attempts.remove(&peer_ip);
-            }
-        }
-        false
+        self.lockout.is_locked_out(peer_ip)
     }
 
     /// Verifies encrypted zero-plaintext proof against either permanent or temporary verifier.
@@ -177,7 +227,7 @@ impl LocalAuthGuard {
         challenge_nonce: &[u8; 32],
         proof: &AuthProof,
     ) -> bool {
-        if self.is_locked_out(peer_ip) {
+        if self.lockout.is_locked_out(peer_ip) {
             return false;
         }
         let ok_perm = self
@@ -188,15 +238,10 @@ impl LocalAuthGuard {
             .is_some_and(|v| v.verify_proof(auth_key, challenge_nonce, proof));
 
         if ok_perm || ok_temp {
-            self.failed_attempts.remove(&peer_ip);
+            self.lockout.record_success(peer_ip);
             true
         } else {
-            let entry = self
-                .failed_attempts
-                .entry(peer_ip)
-                .or_insert((0, Instant::now()));
-            entry.0 += 1;
-            entry.1 = Instant::now();
+            self.lockout.record_failure(peer_ip);
             false
         }
     }

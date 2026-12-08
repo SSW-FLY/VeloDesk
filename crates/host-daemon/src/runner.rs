@@ -34,7 +34,7 @@ use velodesk_transport::{
     DEFAULT_UDP_SOCKET_BUF_BYTES,
 };
 
-use crate::config::{HostConfig, LocalAuthGuard, QualityPreset};
+use crate::config::{AuthLockoutTable, HostConfig, LocalAuthGuard, QualityPreset};
 use crate::recovery::{LtrBook, RecoveryAction, RecoveryPolicy};
 
 #[derive(Debug, Clone)]
@@ -57,7 +57,12 @@ pub struct LiveHostSettings {
 struct EncodeControl {
     codec: VideoCodec,
     chroma: ChromaFormat,
+    full_range: bool,
+    is_relay: bool,
     display_id: u32,
+    scaling_mode: ScalingMode,
+    viewport_width: u16,
+    viewport_height: u16,
     drs_scale_pct: u8,
     slices_per_frame: u8,
     target_bps: u32,
@@ -80,8 +85,12 @@ struct HostSessionState {
     active_display_id: u32,
     negotiated_codec: VideoCodec,
     negotiated_chroma: ChromaFormat,
+    negotiated_full_range: bool,
     negotiated_max_fps: u8,
     negotiated_slices: u8,
+    scaling_mode: ScalingMode,
+    viewport_width: u16,
+    viewport_height: u16,
     drs_scale_pct: u8,
     last_drs_change: Instant,
     idr_generation: u64,
@@ -107,6 +116,7 @@ struct EncodedFrameMsg {
     height: u16,
     codec: VideoCodec,
     chroma: ChromaFormat,
+    full_range: bool,
     is_keyframe: bool,
     is_refinement: bool,
     /// LTR ID of this frame (0 if it is not a Long Term Reference).
@@ -129,7 +139,9 @@ fn local_host_capabilities(max_fps: u8) -> SessionCapabilities {
 
     #[cfg(target_os = "windows")]
     let chromas = chroma_flags::YUV420_8 | chroma_flags::YUV420_10 | chroma_flags::YUV444_8;
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    let chromas = chroma_flags::YUV420_8 | chroma_flags::YUV420_10 | chroma_flags::YUV422_10;
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let chromas = chroma_flags::YUV420_8 | chroma_flags::YUV420_10;
 
     #[cfg(target_os = "windows")]
@@ -137,8 +149,22 @@ fn local_host_capabilities(max_fps: u8) -> SessionCapabilities {
         | feature_flags::DYNAMIC_RESOLUTION
         | feature_flags::HARDWARE_CURSOR
         | feature_flags::INTRA_REFRESH
-        | feature_flags::SLICE_STREAMING;
-    #[cfg(not(target_os = "windows"))]
+        | feature_flags::LTR_RECOVERY
+        | feature_flags::SLICE_STREAMING
+        | feature_flags::FULL_RANGE_COLOR;
+    #[cfg(target_os = "macos")]
+    let features = {
+        let mut f = feature_flags::STRIPED_FEC
+            | feature_flags::DYNAMIC_RESOLUTION
+            | feature_flags::LTR_RECOVERY
+            | feature_flags::SLICE_STREAMING
+            | feature_flags::FULL_RANGE_COLOR;
+        if velodesk_capture::macos::cursor_capture_available() {
+            f |= feature_flags::HARDWARE_CURSOR;
+        }
+        f
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let features = feature_flags::STRIPED_FEC
         | feature_flags::DYNAMIC_RESOLUTION
         | feature_flags::SLICE_STREAMING;
@@ -214,6 +240,7 @@ pub async fn run_host_supervisor(
     let mut current = settings_rx.borrow().clone();
     let identity = current.cfg.identity();
     let pub_hex = hex::encode(identity.public_key_bytes());
+    let auth_lockout = AuthLockoutTable::new();
 
     let mut status = HostRuntimeStatus {
         online: false,
@@ -353,22 +380,24 @@ pub async fn run_host_supervisor(
                                             s.active_sessions = s.active_sessions.saturating_add(1);
                                         });
                                     }
-                                    let session_status_tx = status_tx.clone();
+                                     let session_status_tx = status_tx.clone();
+                                     let session_lockout = auth_lockout.clone();
 
-                                    tokio::spawn(async move {
-                                        if let Err(e) = handle_host_udp_session(
-                                            sock,
-                                            session_id,
-                                            id_clone,
-                                            temp_pw,
-                                            perm_v,
-                                            preset,
-                                            peer_candidates,
-                                            punch_key_hex,
-                                            relay_addr,
-                                            relay_token_hex,
-                                            use_synthetic_fallback,
-                                        )
+                                     tokio::spawn(async move {
+                                         if let Err(e) = handle_host_udp_session(
+                                             sock,
+                                             session_id,
+                                             id_clone,
+                                             temp_pw,
+                                             perm_v,
+                                             session_lockout,
+                                             preset,
+                                             peer_candidates,
+                                             punch_key_hex,
+                                             relay_addr,
+                                             relay_token_hex,
+                                             use_synthetic_fallback,
+                                         )
                                         .await
                                         {
                                             warn!(session_id, error = %e, "host streaming session ended");
@@ -413,6 +442,7 @@ async fn handle_host_udp_session(
     identity: DeviceIdentity,
     temp_password: Option<String>,
     perm_verifier: Option<velodesk_protocol::PasswordVerifier>,
+    auth_lockout: Arc<AuthLockoutTable>,
     preset: QualityPreset,
     viewer_candidates: Vec<IceCandidate>,
     punch_key_hex: String,
@@ -513,8 +543,9 @@ async fn handle_host_udp_session(
         }
     };
 
-    // 3. Encrypted zero-plaintext password challenge & verification (5-strike brute-force lock).
-    let mut auth_guard = LocalAuthGuard::new(temp_password.as_deref(), perm_verifier);
+    // 3. Encrypted zero-plaintext password challenge & verification (supervisor-shared 5-strike lock).
+    let mut auth_guard =
+        LocalAuthGuard::with_lockout(temp_password.as_deref(), perm_verifier, auth_lockout);
     let mut challenge_nonce = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut challenge_nonce);
     let challenge = AuthChallenge {
@@ -649,7 +680,12 @@ async fn handle_host_udp_session(
     let (ctrl_tx, ctrl_rx) = watch::channel(EncodeControl {
         codec: initial_codec,
         chroma: ChromaFormat::Yuv420,
+        full_range: false,
+        is_relay,
         display_id: initial_display_id,
+        scaling_mode: ScalingMode::Native,
+        viewport_width: 0,
+        viewport_height: 0,
         drs_scale_pct: 100,
         slices_per_frame: 1,
         target_bps: abr_cfg.initial_bps,
@@ -685,13 +721,18 @@ async fn handle_host_udp_session(
 
     let start = Instant::now();
     let mut last_rx = Instant::now();
+    let mut last_relay_rebind = Instant::now();
     let mut logged_first_send = false;
     let mut hs_state = HostSessionState {
         active_display_id: initial_display_id,
         negotiated_codec: initial_codec,
         negotiated_chroma: ChromaFormat::Yuv420,
+        negotiated_full_range: false,
         negotiated_max_fps: abr_cfg.max_fps,
         negotiated_slices: 1,
+        scaling_mode: ScalingMode::Native,
+        viewport_width: 0,
+        viewport_height: 0,
         drs_scale_pct: 100,
         last_drs_change: Instant::now() - Duration::from_secs(5),
         idr_generation: 1,
@@ -785,6 +826,9 @@ async fn handle_host_udp_session(
                         if enc_msg.ltr_refresh {
                             flags = flags.with(PacketFlags::LTR_RECOVERY);
                         }
+                        if enc_msg.full_range {
+                            flags = flags.with(PacketFlags::FULL_RANGE);
+                        }
                         let ltr_mark = enc_msg.ltr_mark_id;
                         // Only fresh captures carry host capture-to-send latency; re-encoding an
                         // older frame (refinement, idle IDR, idle LTR refresh) reports 0.
@@ -870,10 +914,21 @@ async fn handle_host_udp_session(
                 }
             }
 
-            // 3. Lightweight 5ms maintenance tick (session timers + clipboard sequence poll).
+            // 3. Lightweight 5ms maintenance tick (session timers, relay NAT rebind, clipboard poll).
             _ = tick_interval.tick() => {
                 let now_ms = start.elapsed().as_millis() as u64;
                 let _ = session.tick(now_ms);
+
+                // Relay NAT-rebind self-healing: if traffic goes silent for >=4s over relay,
+                // re-send signed RelayBindPacket (throttled every 2s) so relay updates our NAT port.
+                if is_relay
+                    && last_rx.elapsed() >= Duration::from_secs(4)
+                    && last_relay_rebind.elapsed() >= Duration::from_secs(2)
+                {
+                    last_relay_rebind = Instant::now();
+                    let _ = socket.send_to(&bind_bytes, relay_addr).await;
+                    tracing::debug!(session_id, "host re-sent RelayBindPacket after 4s silence");
+                }
 
                 if last_clipboard_poll.elapsed() >= Duration::from_millis(120) {
                     last_clipboard_poll = Instant::now();
@@ -924,11 +979,15 @@ async fn handle_host_udp_session(
             );
         }
 
-        // Push latest ABR / DRS / display / chroma parameters to the capture/encode worker.
+        // Push latest ABR / DRS / viewport / display / chroma parameters to the capture/encode worker.
         ctrl_tx.send_modify(|c| {
             c.codec = hs_state.negotiated_codec;
             c.chroma = hs_state.negotiated_chroma;
+            c.full_range = hs_state.negotiated_full_range;
             c.display_id = hs_state.active_display_id;
+            c.scaling_mode = hs_state.scaling_mode;
+            c.viewport_width = hs_state.viewport_width;
+            c.viewport_height = hs_state.viewport_height;
             c.drs_scale_pct = hs_state.drs_scale_pct;
             c.slices_per_frame = hs_state.negotiated_slices;
             c.target_bps = session.abr().current_bps();
@@ -974,8 +1033,8 @@ fn process_host_datagram(
     ctrl_tx: &watch::Sender<EncodeControl>,
     session_id: u32,
 ) {
-    *last_rx = Instant::now();
     if let Ok(events) = session.on_datagram_in_place(buf, now_ms) {
+        *last_rx = Instant::now();
         for ev in events {
             match ev {
                 SessionEvent::Input(InputEvent::Special {
@@ -1041,6 +1100,13 @@ fn process_host_datagram(
                     let neg = SessionCapabilities::negotiate(host_caps, &viewer_caps);
                     state.negotiated_codec = neg.codec;
                     state.negotiated_max_fps = neg.max_fps;
+                    state.negotiated_full_range =
+                        (neg.features & feature_flags::FULL_RANGE_COLOR) != 0;
+                    state.scaling_mode = neg.scaling_mode;
+                    if neg.viewport_width > 0 && neg.viewport_height > 0 {
+                        state.viewport_width = neg.viewport_width;
+                        state.viewport_height = neg.viewport_height;
+                    }
                     let slice_ok =
                         (host_caps.features & viewer_caps.features & feature_flags::SLICE_STREAMING)
                             != 0;
@@ -1048,6 +1114,10 @@ fn process_host_datagram(
                     session.abr_mut().set_max_fps(neg.max_fps);
                     ctrl_tx.send_modify(|c| {
                         c.codec = neg.codec;
+                        c.full_range = state.negotiated_full_range;
+                        c.scaling_mode = state.scaling_mode;
+                        c.viewport_width = state.viewport_width;
+                        c.viewport_height = state.viewport_height;
                         c.max_fps = neg.max_fps;
                         c.slices_per_frame = state.negotiated_slices;
                         c.current_fps = session.abr().current_fps();
@@ -1056,17 +1126,45 @@ fn process_host_datagram(
                         session_id,
                         codec = ?neg.codec,
                         chroma = ?neg.chroma,
+                        full_range = state.negotiated_full_range,
+                        scaling_mode = ?state.scaling_mode,
                         slices = state.negotiated_slices,
                         max_fps = neg.max_fps,
-                        viewport_w = neg.viewport_width,
-                        viewport_h = neg.viewport_height,
+                        viewport_w = state.viewport_width,
+                        viewport_h = state.viewport_height,
                         "negotiated session capabilities with viewer"
                     );
                 }
-                SessionEvent::DisplayConfig(DisplayConfigMsg::ViewportUpdate { max_fps, .. }) => {
+                SessionEvent::DisplayConfig(DisplayConfigMsg::ViewportUpdate {
+                    viewport_width,
+                    viewport_height,
+                    scaling_mode,
+                    max_fps,
+                    ..
+                }) => {
                     let cap = max_fps.clamp(15, host_caps.max_fps);
                     state.negotiated_max_fps = cap;
+                    state.scaling_mode = scaling_mode;
+                    if viewport_width > 0 && viewport_height > 0 {
+                        state.viewport_width = viewport_width;
+                        state.viewport_height = viewport_height;
+                    }
                     session.abr_mut().set_max_fps(cap);
+                    ctrl_tx.send_modify(|c| {
+                        c.scaling_mode = state.scaling_mode;
+                        c.viewport_width = state.viewport_width;
+                        c.viewport_height = state.viewport_height;
+                        c.max_fps = cap;
+                        c.current_fps = session.abr().current_fps();
+                    });
+                    info!(
+                        session_id,
+                        viewport_w = state.viewport_width,
+                        viewport_h = state.viewport_height,
+                        scaling_mode = ?state.scaling_mode,
+                        max_fps = cap,
+                        "updated host viewport / scaling mode per viewer request"
+                    );
                 }
                 SessionEvent::DisplayConfig(DisplayConfigMsg::SelectDisplay { display_id }) => {
                     let (resolved_id, list_msg) = build_display_list_msg(display_id);
@@ -1139,7 +1237,8 @@ fn preferred_capture_format(chroma: ChromaFormat) -> PixelFormat {
     {
         match chroma {
             ChromaFormat::Yuv420P10 => PixelFormat::P010,
-            ChromaFormat::Yuv444 => PixelFormat::Bgra8,
+            // Feed full-chroma BGRA8 into VideoToolbox for 4:2:2 10-bit so horizontal chroma is preserved!
+            ChromaFormat::Yuv444 | ChromaFormat::Yuv422P10 => PixelFormat::Bgra8,
             ChromaFormat::Yuv420 => PixelFormat::Nv12,
         }
     }
@@ -1147,6 +1246,46 @@ fn preferred_capture_format(chroma: ChromaFormat) -> PixelFormat {
     {
         let _ = chroma;
         PixelFormat::Nv12
+    }
+}
+
+/// Computes the final GPU encode target dimensions from native monitor pixels, viewer viewport
+/// (`FitViewport` vs `Native`), and closed-loop DRS scale. Never upscales past native resolution.
+fn compute_encode_target_size(
+    native_w: u16,
+    native_h: u16,
+    scaling_mode: ScalingMode,
+    viewport_w: u16,
+    viewport_h: u16,
+    drs_scale_pct: u8,
+) -> (u16, u16) {
+    if native_w == 0 || native_h == 0 {
+        return (native_w, native_h);
+    }
+    let nat_w = (native_w & !1).max(16);
+    let nat_h = (native_h & !1).max(16);
+    let (base_w, base_h) = if scaling_mode == ScalingMode::FitViewport
+        && viewport_w >= 320
+        && viewport_h >= 240
+        && (nat_w > viewport_w || nat_h > viewport_h)
+    {
+        let sx = (viewport_w as f64) / (nat_w as f64);
+        let sy = (viewport_h as f64) / (nat_h as f64);
+        let s = sx.min(sy).min(1.0);
+        let w = (((nat_w as f64) * s).round() as u16) & !1;
+        let h = (((nat_h as f64) * s).round() as u16) & !1;
+        (w.clamp(640.min(nat_w), nat_w), h.clamp(360.min(nat_h), nat_h))
+    } else {
+        (nat_w, nat_h)
+    };
+    if drs_scale_pct < 100 {
+        let w = ((((base_w as u32) * (drs_scale_pct as u32) / 100) as u16) & !1)
+            .clamp(640.min(base_w), base_w);
+        let h = ((((base_h as u32) * (drs_scale_pct as u32) / 100) as u16) & !1)
+            .clamp(360.min(base_h), base_h);
+        (w.max(16), h.max(16))
+    } else {
+        (base_w.max(16), base_h.max(16))
     }
 }
 
@@ -1163,7 +1302,8 @@ fn run_capture_encode_worker(
     let initial = *ctrl_rx.borrow();
     let mut active_display_id = initial.display_id;
     let mut active_cap_fmt = preferred_capture_format(initial.chroma);
-    let mut active_drs_pct: u8 = 100;
+    let mut active_full_range = initial.full_range;
+    let mut active_output_size: (u16, u16) = (0, 0);
     let mut native_w: u16 = 0;
     let mut native_h: u16 = 0;
 
@@ -1174,6 +1314,7 @@ fn run_capture_encode_worker(
         preferred_format: active_cap_fmt,
         max_width: 0,
         max_height: 0,
+        full_range: active_full_range,
     };
 
     let mut capturer: Box<dyn ScreenCapturer> = match start_native_capturer(cap_cfg) {
@@ -1220,9 +1361,13 @@ fn run_capture_encode_worker(
             break;
         }
 
-        // Reinitialize capturer cleanly on live multi-display switch or macOS P010/BGRA format switch.
+        // Reinitialize capturer cleanly on live multi-display, chroma, or full-range switch.
         let want_cap_fmt = preferred_capture_format(ctrl.chroma);
-        if ctrl.display_id != active_display_id || want_cap_fmt != active_cap_fmt {
+        let need_cap_range_reinit = cfg!(target_os = "macos") && ctrl.full_range != active_full_range;
+        if ctrl.display_id != active_display_id
+            || want_cap_fmt != active_cap_fmt
+            || need_cap_range_reinit
+        {
             let new_cfg = CaptureConfig {
                 display_id: ctrl.display_id,
                 target_fps: ctrl.max_fps,
@@ -1230,6 +1375,7 @@ fn run_capture_encode_worker(
                 preferred_format: want_cap_fmt,
                 max_width: 0,
                 max_height: 0,
+                full_range: ctrl.full_range,
             };
             match start_native_capturer(new_cfg) {
                 Ok(new_cap) => {
@@ -1237,12 +1383,14 @@ fn run_capture_encode_worker(
                         session_id,
                         display_id = ctrl.display_id,
                         format = ?want_cap_fmt,
-                        "reinitialized screen capturer for display/chroma switch"
+                        full_range = ctrl.full_range,
+                        "reinitialized screen capturer for display/chroma/range switch"
                     );
                     capturer = new_cap;
                     active_display_id = ctrl.display_id;
                     active_cap_fmt = want_cap_fmt;
-                    active_drs_pct = 100;
+                    active_full_range = ctrl.full_range;
+                    active_output_size = (0, 0);
                     native_w = 0;
                     native_h = 0;
                     encoder = None;
@@ -1253,6 +1401,7 @@ fn run_capture_encode_worker(
                     warn!(session_id, error = %e, "capturer reinit failed; keeping current capturer");
                     active_display_id = ctrl.display_id;
                     active_cap_fmt = want_cap_fmt;
+                    active_full_range = ctrl.full_range;
                 }
             }
         }
@@ -1280,9 +1429,13 @@ fn run_capture_encode_worker(
                     display_id: active_display_id,
                     target_fps: ctrl.max_fps,
                     preferred_format: active_cap_fmt,
+                    full_range: active_full_range,
                     ..CaptureConfig::default()
                 }) {
                     capturer = new_cap;
+                    active_output_size = (0, 0);
+                    native_w = 0;
+                    native_h = 0;
                     encoder = None; // Re-bind zero-copy GPU encoder to fresh D3D11/IOSurface context
                     seen_idr_gen = 0;
                 }
@@ -1321,14 +1474,22 @@ fn run_capture_encode_worker(
             last_encode_err = None;
         }
 
-        // Apply closed-loop DRS scale (on macOS via SCK GPU resize; on Windows via D3D11 VP GPU resize).
-        if native_w > 0 && native_h > 0 && ctrl.drs_scale_pct != active_drs_pct {
-            let drs_w = ((((native_w as u32) * (ctrl.drs_scale_pct as u32) / 100) as u16) & !1)
-                .clamp(640, native_w);
-            let drs_h = ((((native_h as u32) * (ctrl.drs_scale_pct as u32) / 100) as u16) & !1)
-                .clamp(360, native_h);
-            let _ = capturer.update_output(drs_w, drs_h, ctrl.max_fps);
-            active_drs_pct = ctrl.drs_scale_pct;
+        // Apply FitViewport + closed-loop DRS target size (macOS via SCK GPU resize; Windows via D3D11 VP).
+        let desired_target = if native_w > 0 && native_h > 0 {
+            compute_encode_target_size(
+                native_w,
+                native_h,
+                ctrl.scaling_mode,
+                ctrl.viewport_width,
+                ctrl.viewport_height,
+                ctrl.drs_scale_pct,
+            )
+        } else {
+            (0, 0)
+        };
+        if desired_target.0 > 0 && desired_target != active_output_size {
+            let _ = capturer.update_output(desired_target.0, desired_target.1, ctrl.max_fps);
+            active_output_size = desired_target;
         }
 
         let Some(frame) = last_captured.as_ref() else {
@@ -1367,18 +1528,13 @@ fn run_capture_encode_worker(
             continue;
         }
 
-        // macOS SCK outputs already-DRS-scaled frames; Windows DXGI captures native frames and
-        // D3D11VideoPreprocessor scales to (enc_target_w, enc_target_h) in VRAM (<0.3ms).
+        // macOS SCK outputs already-FitViewport/DRS-scaled frames; Windows DXGI captures native
+        // frames and D3D11VideoPreprocessor scales to (enc_target_w, enc_target_h) in VRAM (<0.3ms).
         #[cfg(target_os = "macos")]
         let (enc_target_w, enc_target_h) = (frame.width, frame.height);
         #[cfg(not(target_os = "macos"))]
-        let (enc_target_w, enc_target_h) = if active_drs_pct < 100 && native_w > 0 && native_h > 0 {
-            (
-                ((((native_w as u32) * (active_drs_pct as u32) / 100) as u16) & !1)
-                    .clamp(640, native_w),
-                ((((native_h as u32) * (active_drs_pct as u32) / 100) as u16) & !1)
-                    .clamp(360, native_h),
-            )
+        let (enc_target_w, enc_target_h) = if desired_target.0 > 0 && desired_target.1 > 0 {
+            desired_target
         } else {
             (frame.width, frame.height)
         };
@@ -1395,6 +1551,7 @@ fn run_capture_encode_worker(
                 || a.height != enc_target_h
                 || a.codec != ctrl.codec
                 || a.chroma != ctrl.chroma
+                || a.full_range != ctrl.full_range
                 || a.slices != want_slices
                 || a.loss_resilient != want_loss_resilient
         });
@@ -1410,6 +1567,7 @@ fn run_capture_encode_worker(
                     chroma: ctrl.chroma,
                     slices_per_frame: want_slices,
                     loss_resilient: want_loss_resilient,
+                    full_range: ctrl.full_range,
                 },
                 Some(&frame.surface),
             ) {
@@ -1423,6 +1581,7 @@ fn run_capture_encode_worker(
                         session_id,
                         codec = ?enc.codec(),
                         chroma = ?enc.chroma(),
+                        full_range = ctrl.full_range,
                         slices = want_slices,
                         src_w = frame.width,
                         src_h = frame.height,
@@ -1440,6 +1599,7 @@ fn run_capture_encode_worker(
                         height: enc_target_h,
                         codec: ctrl.codec,
                         chroma: ctrl.chroma,
+                        full_range: ctrl.full_range,
                         slices: want_slices,
                         loss_resilient: want_loss_resilient && supports_ltr,
                         enc,
@@ -1478,6 +1638,7 @@ fn run_capture_encode_worker(
             let mut req = EncodeRequest {
                 force_keyframe: request_kf,
                 ltr_refresh: false,
+                is_refinement,
             };
             if want_ltr_refresh && !request_kf {
                 match ltr_book.token(ctrl.ltr_refresh_id) {
@@ -1528,6 +1689,7 @@ fn run_capture_encode_worker(
                         height: enc_h,
                         codec: encoded.codec,
                         chroma: enc.chroma(),
+                        full_range: ctrl.full_range,
                         is_keyframe: encoded.is_keyframe,
                         is_refinement,
                         ltr_mark_id,
@@ -1561,6 +1723,7 @@ struct ActiveEncoder {
     height: u16,
     codec: VideoCodec,
     chroma: ChromaFormat,
+    full_range: bool,
     slices: u8,
     loss_resilient: bool,
     enc: Box<dyn VideoEncoder>,
@@ -1590,10 +1753,13 @@ fn capture_wait(
     }
 }
 
-/// Minimum spacing between encoded frames: full frame rate for large motion, capped at 30fps
-/// for small edits such as typing.
+/// Minimum spacing between encoded frames: on high-bandwidth direct P2P/LAN links, keep full
+/// 60/120fps responsiveness for typing, sidebars, and small window drags (only resting at 30fps
+/// for sub-0.2% cursor-blink ticks); on Relay or low-bandwidth links, cap small edits (<3%) at 30fps.
 fn frame_interval(ctrl: &EncodeControl, dirty_ratio: f32) -> Duration {
-    let fps = if dirty_ratio < 0.03 {
+    let high_bw_direct = !ctrl.is_relay && ctrl.target_bps >= 10_000_000;
+    let small_dirty_thresh = if high_bw_direct { 0.002 } else { 0.03 };
+    let fps = if dirty_ratio < small_dirty_thresh {
         ctrl.current_fps.min(30)
     } else {
         ctrl.current_fps
@@ -1641,5 +1807,72 @@ mod tests {
         // Nothing pending: poll for new captures.
         assert_eq!(capture_wait(true, false, None, Duration::ZERO, None), Duration::from_millis(4));
         assert_eq!(capture_wait(false, false, None, Duration::ZERO, None), Duration::from_millis(25));
+    }
+
+    #[test]
+    fn fit_viewport_computes_exact_aspect_preserving_dimensions_without_upscaling() {
+        // 5K host -> 1080p viewer window in FitViewport: exact 1:1 physical match
+        assert_eq!(
+            compute_encode_target_size(5120, 2880, ScalingMode::FitViewport, 1920, 1080, 100),
+            (1920, 1080)
+        );
+        // 4K 16:9 host -> 2880x1800 16:10 Retina viewer: preserves 16:9 aspect -> 2880x1620
+        assert_eq!(
+            compute_encode_target_size(3840, 2160, ScalingMode::FitViewport, 2880, 1800, 100),
+            (2880, 1620)
+        );
+        // 1080p host -> 4K viewer: never upscales above native!
+        assert_eq!(
+            compute_encode_target_size(1920, 1080, ScalingMode::FitViewport, 3840, 2160, 100),
+            (1920, 1080)
+        );
+        // Native mode ignores viewport, still honors DRS scale
+        assert_eq!(
+            compute_encode_target_size(3840, 2160, ScalingMode::Native, 1920, 1080, 100),
+            (3840, 2160)
+        );
+        assert_eq!(
+            compute_encode_target_size(3840, 2160, ScalingMode::Native, 1920, 1080, 50),
+            (1920, 1080)
+        );
+        // FitViewport + DRS stacks cleanly and aligns to 2px
+        assert_eq!(
+            compute_encode_target_size(3840, 2160, ScalingMode::FitViewport, 2560, 1440, 75),
+            (1920, 1080)
+        );
+    }
+
+    #[test]
+    fn high_bandwidth_direct_runs_small_edits_at_full_fps_while_relay_saves_bits() {
+        let mut ctrl = EncodeControl {
+            codec: VideoCodec::H265,
+            chroma: ChromaFormat::Yuv420,
+            full_range: true,
+            is_relay: false,
+            display_id: 0,
+            scaling_mode: ScalingMode::FitViewport,
+            viewport_width: 1920,
+            viewport_height: 1080,
+            drs_scale_pct: 100,
+            slices_per_frame: 1,
+            target_bps: 30_000_000,
+            max_bps: 100_000_000,
+            current_fps: 120,
+            max_fps: 120,
+            refinement_delay_ms: 180,
+            idr_generation: 1,
+            loss_resilient: false,
+            ltr_ack_id: 0,
+            ltr_refresh_generation: 0,
+            ltr_refresh_id: 0,
+            shutdown: false,
+        };
+        // 1% dirty area (typing / sidebar scroll) on 30 Mbps direct LAN -> full 120fps (~8.3ms)
+        assert_eq!(frame_interval(&ctrl, 0.01), Duration::from_micros(1_000_000 / 120));
+        // Tiny 0.1% cursor blink -> rests at 30fps
+        assert_eq!(frame_interval(&ctrl, 0.001), Duration::from_micros(1_000_000 / 30));
+        // Same 1% dirty area over Relay -> caps at 30fps to save relay bandwidth
+        ctrl.is_relay = true;
+        assert_eq!(frame_interval(&ctrl, 0.01), Duration::from_micros(1_000_000 / 30));
     }
 }

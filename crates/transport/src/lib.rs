@@ -506,6 +506,69 @@ mod tests {
     }
 
     #[test]
+    fn abr_does_not_inflate_on_static_desktop_and_distinguishes_random_loss_from_congestion() {
+        let mut abr = AbrController::new(AbrConfig {
+            min_bps: 1_500_000,
+            max_bps: 100_000_000,
+            initial_bps: 12_000_000,
+            max_fps: 120,
+            idle_refinement_delay_ms: 180,
+        });
+
+        // 1. Static desktop for 5 seconds (100 feedbacks with recv_bps ~ 0): bitrate must NOT
+        //    climb to 100 Mbps and ambush the link on the next scroll!
+        let idle_fb = FeedbackPacket {
+            rtt_ms: 4,
+            delay_gradient_ms: 0,
+            loss_permille: 0,
+            recv_bps: 100_000,
+            ..Default::default()
+        };
+        for i in 1..=100u64 {
+            abr.on_feedback(&idle_fb, i * 50);
+        }
+        assert_eq!(
+            abr.current_bps(),
+            12_000_000,
+            "application-limited static desktop must not inflate target bitrate"
+        );
+
+        // 2. Non-congestive Wi-Fi random loss (4%, delay_gradient = 0ms): adaptive FEC ramps up,
+        //    while bitrate holds steady instead of slashing 4K quality.
+        let wifi_loss_fb = FeedbackPacket {
+            rtt_ms: 18,
+            delay_gradient_ms: 0,
+            loss_permille: 40,
+            recv_bps: 11_000_000,
+            ..Default::default()
+        };
+        for i in 1..=10u64 {
+            abr.on_feedback(&wifi_loss_fb, 6000 + i * 100);
+        }
+        assert!(abr.current_fec_ratio() >= 0.15, "random loss must raise FEC");
+        assert_eq!(
+            abr.current_bps(),
+            12_000_000,
+            "non-congestive random loss must hold bitrate while FEC protects frames"
+        );
+
+        // 3. True queue congestion (delay_gradient = 18ms): cuts bitrate promptly!
+        let queue_fb = FeedbackPacket {
+            rtt_ms: 45,
+            delay_gradient_ms: 18,
+            loss_permille: 20,
+            recv_bps: 8_000_000,
+            ..Default::default()
+        };
+        abr.on_feedback(&queue_fb, 8000);
+        assert!(
+            abr.current_bps() < 10_000_000,
+            "real queueing congestion must cut bitrate promptly (got {})",
+            abr.current_bps()
+        );
+    }
+
+    #[test]
     fn frame_aware_scheduler_evicts_whole_stale_pframes_never_active_keyframe() {
         let mut sched = PriorityScheduler::new(64);
         // Queue IDR frame #1 (30 shards) and begin transmitting shard 0.

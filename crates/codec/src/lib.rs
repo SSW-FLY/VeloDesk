@@ -40,6 +40,8 @@ pub struct EncoderConfig {
     /// instead of an IDR. On VideoToolbox this needs low-latency rate control, which roughly
     /// doubles encode time, so callers enable it only on lossy paths.
     pub loss_resilient: bool,
+    /// Encode full-range (0..255 / 0..1023) YUV and stamp VUI full-range metadata when negotiated.
+    pub full_range: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +78,8 @@ pub struct EncodeRequest {
     /// Emit an LTR refresh frame referencing an acknowledged LTR (an IDR if none is acknowledged,
     /// or if the encoder has no LTR support).
     pub ltr_refresh: bool,
+    /// Static desktop refinement pass: temporarily relax rate cap / tighten maxQP for razor-sharp text.
+    pub is_refinement: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +123,8 @@ pub struct DecodedFrame {
     pub height: u16,
     pub stride: u32,
     pub format: DecodedPixelFormat,
+    /// True when the decoded YUV planes carry full-range (0..255 / 0..1023) values rather than studio range.
+    pub full_range: bool,
     /// Packed CPU pixel bytes when decoded on CPU path (empty when `surface.is_gpu_zero_copy()`).
     pub data: Bytes,
     /// Primary zero-copy GPU surface or CPU fallback pixels.
@@ -187,9 +193,10 @@ pub trait VideoDecoder: Send {
     }
 }
 
-/// True on platforms whose hardware encoder implements Long Term Reference loss-resilient mode.
+/// True on platforms whose hardware encoder implements Long Term Reference / Reference Picture
+/// Invalidation loss-resilient mode (macOS VideoToolbox LTR, Windows NVENC RFI).
 pub const fn platform_supports_loss_resilient() -> bool {
-    cfg!(target_os = "macos")
+    cfg!(any(target_os = "macos", target_os = "windows"))
 }
 
 /// Creates the platform-native zero-latency hardware encoder, optionally binding directly to
@@ -292,6 +299,7 @@ mod tests {
             chroma: ChromaFormat::Yuv420,
             slices_per_frame: 1,
             loss_resilient: false,
+            full_range: false,
         })
         .expect("Apple Silicon VideoToolbox HEVC encoder must initialize");
 
@@ -353,6 +361,7 @@ mod tests {
             chroma: ChromaFormat::Yuv444,
             slices_per_frame: 1,
             loss_resilient: false,
+            full_range: false,
         })
         .unwrap();
         assert_eq!(enc.chroma(), ChromaFormat::Yuv420);
@@ -387,6 +396,7 @@ mod tests {
             chroma: ChromaFormat::Yuv420,
             slices_per_frame: 1,
             loss_resilient: false,
+            full_range: false,
         })
         .unwrap();
         // Worst case for motion search: glyph noise fixed on screen while the line layout
@@ -463,6 +473,7 @@ mod tests {
                 chroma: ChromaFormat::Yuv420,
                 slices_per_frame: 1,
                 loss_resilient: false,
+                full_range: false,
             },
             Some(&surface),
         )
@@ -507,5 +518,151 @@ mod tests {
             total_bytes / runs
         );
         assert!(avg_enc_ms < 15.0, "4K zero-copy hardware encode should be fast (got {avg_enc_ms:.2}ms)");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_videotoolbox_full_range_and_422_10bit_roundtrip() {
+        let (w, h) = (1280u16, 720u16);
+        let stride = (w as u32) * 4;
+        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..(h as usize) {
+            for x in 0..(w as usize) {
+                let o = (y * (w as usize) + x) * 4;
+                // High-contrast red/blue thin vertical stripes (classic 4:2:0 chroma torture test)
+                let red_col = (x % 4) < 2;
+                bgra[o] = if red_col { 20 } else { 235 };
+                bgra[o + 1] = ((y * 255) / (h as usize)) as u8;
+                bgra[o + 2] = if red_col { 235 } else { 20 };
+                bgra[o + 3] = 255;
+            }
+        }
+
+        // 1. Full Range 4:2:0 encode -> zero-copy decode preserves full_range metadata.
+        let mut fr_enc = create_hardware_encoder(EncoderConfig {
+            width: w,
+            height: h,
+            bitrate_bps: 12_000_000,
+            fps: 60,
+            codec: VideoCodec::H265,
+            chroma: ChromaFormat::Yuv420,
+            slices_per_frame: 1,
+            loss_resilient: false,
+            full_range: true,
+        })
+        .expect("Full-range HEVC encoder");
+        let mut fr_dec = create_hardware_decoder(fr_enc.codec(), w, h).unwrap();
+        let fr_idr = fr_enc.encode_bgra(&bgra, stride, true).unwrap();
+        let fr_out = fr_dec.decode_zero_copy(&fr_idr.bitstream).unwrap();
+        assert_eq!((fr_out.width, fr_out.height), (w, h));
+        assert!(
+            fr_out.full_range,
+            "Full-range VideoToolbox stream must decode into a full-range CVPixelBuffer"
+        );
+
+        // 2. HEVC Main 4:2:2 10-bit encode -> zero-copy decode on Apple Silicon.
+        let mut enc_422 = create_hardware_encoder(EncoderConfig {
+            width: w,
+            height: h,
+            bitrate_bps: 16_000_000,
+            fps: 60,
+            codec: VideoCodec::H265,
+            chroma: ChromaFormat::Yuv422P10,
+            slices_per_frame: 1,
+            loss_resilient: false,
+            full_range: true,
+        })
+        .expect("HEVC 4:2:2 10-bit encoder");
+        let mut dec_422 = create_hardware_decoder(enc_422.codec(), w, h).unwrap();
+        let idr_422 = enc_422.encode_bgra(&bgra, stride, true).unwrap();
+        let out_422 = dec_422.decode_zero_copy(&idr_422.bitstream).unwrap();
+        assert_eq!((out_422.width, out_422.height), (w, h));
+        if enc_422.chroma() == ChromaFormat::Yuv422P10 {
+            assert_eq!(out_422.format, DecodedPixelFormat::P010);
+        }
+        println!(
+            "Apple VideoToolbox Full-Range & 4:2:2 10-bit verified: active_chroma={:?}, full_range={}, dec_fmt={:?}",
+            enc_422.chroma(),
+            out_422.full_range,
+            out_422.format
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_videotoolbox_quality_mode_and_refinement_frame_encode() {
+        let (w, h) = (1280u16, 720u16);
+        let stride = (w as u32) * 4;
+        // Dense code-like text pattern
+        let mut bgra = vec![245u8; (w as usize) * (h as usize) * 4];
+        for y in 0..(h as usize) {
+            let on_line = (y % 16) >= 3 && (y % 16) <= 12;
+            for x in 0..(w as usize) {
+                let ink = on_line && ((x * 17 + y * 31) % 7 < 2) && (x % 9 != 0);
+                if ink {
+                    let o = (y * (w as usize) + x) * 4;
+                    bgra[o] = 28;
+                    bgra[o + 1] = 28;
+                    bgra[o + 2] = 32;
+                }
+            }
+        }
+        let surface = FrameSurface::CpuBgra(Bytes::from(bgra));
+        let mut enc = create_hardware_encoder(EncoderConfig {
+            width: w,
+            height: h,
+            bitrate_bps: 3_000_000,
+            fps: 60,
+            codec: VideoCodec::H265,
+            chroma: ChromaFormat::Yuv420,
+            slices_per_frame: 1,
+            loss_resilient: false,
+            full_range: false,
+        })
+        .unwrap();
+        let mut dec = create_hardware_decoder(enc.codec(), w, h).unwrap();
+
+        let idr = enc
+            .encode_surface_with(
+                &surface,
+                stride,
+                EncodeRequest {
+                    force_keyframe: true,
+                    ltr_refresh: false,
+                    is_refinement: false,
+                },
+            )
+            .unwrap();
+        let _ = dec.decode(&idr.bitstream).unwrap();
+
+        let t_ref = Instant::now();
+        let refine = enc
+            .encode_surface_with(
+                &surface,
+                stride,
+                EncodeRequest {
+                    force_keyframe: false,
+                    ltr_refresh: false,
+                    is_refinement: true,
+                },
+            )
+            .unwrap();
+        let ref_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
+        let dec_ref = dec.decode(&refine.bitstream).unwrap();
+        assert_eq!((dec_ref.width, dec_ref.height), (w, h));
+
+        // Follow-up normal frame restores steady rate limits cleanly.
+        let p_after = enc
+            .encode_surface_with(&surface, stride, EncodeRequest::default())
+            .unwrap();
+        let _ = dec.decode(&p_after.bitstream).unwrap();
+        println!(
+            "Apple VideoToolbox quality-mode refinement: idr={}B, refine={}B ({:.2}ms), next_p={}B",
+            idr.bitstream.len(),
+            refine.bitstream.len(),
+            ref_ms,
+            p_after.bitstream.len()
+        );
+        assert!(ref_ms < 15.0, "refinement encode took {ref_ms:.2}ms");
     }
 }

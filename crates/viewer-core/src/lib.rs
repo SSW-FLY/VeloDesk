@@ -152,6 +152,23 @@ impl ViewerHandle {
             .send(DisplayConfigMsg::RequestChroma { chroma });
     }
 
+    pub fn update_viewport(
+        &self,
+        viewport_width: u16,
+        viewport_height: u16,
+        scale_factor_x100: u16,
+        scaling_mode: ScalingMode,
+        max_fps: u8,
+    ) {
+        let _ = self.display_cmd_tx.send(DisplayConfigMsg::ViewportUpdate {
+            viewport_width,
+            viewport_height,
+            scale_factor_x100,
+            scaling_mode,
+            max_fps,
+        });
+    }
+
     pub fn disconnect(&self) {
         let _ = self.shutdown_tx.send(true);
     }
@@ -217,20 +234,30 @@ fn local_viewer_capabilities() -> SessionCapabilities {
     if probe_local_av1_decode() {
         codecs |= codec_flags::AV1;
     }
+    #[cfg(target_os = "macos")]
+    let chromas = chroma_flags::YUV420_8
+        | chroma_flags::YUV420_10
+        | chroma_flags::YUV444_8
+        | chroma_flags::YUV422_10;
+    #[cfg(not(target_os = "macos"))]
+    let chromas = chroma_flags::YUV420_8 | chroma_flags::YUV420_10 | chroma_flags::YUV444_8;
+
     SessionCapabilities {
         codecs,
-        chromas: chroma_flags::YUV420_8 | chroma_flags::YUV420_10 | chroma_flags::YUV444_8,
+        chromas,
         features: feature_flags::STRIPED_FEC
             | feature_flags::DYNAMIC_RESOLUTION
             | feature_flags::HARDWARE_CURSOR
-            | feature_flags::SLICE_STREAMING,
+            | feature_flags::LTR_RECOVERY
+            | feature_flags::SLICE_STREAMING
+            | feature_flags::FULL_RANGE_COLOR,
         max_width: 5120,
         max_height: 2880,
         max_fps: 120,
         viewport_width: 0,
         viewport_height: 0,
         scale_factor_x100: 100,
-        scaling_mode: ScalingMode::Native,
+        scaling_mode: ScalingMode::FitViewport,
         platform_os: PlatformOs::current().to_wire_byte(),
     }
 }
@@ -242,6 +269,7 @@ type ActiveDecoder = (VideoCodec, ChromaFormat, u16, u16, Box<dyn VideoDecoder>)
 /// One compressed frame queued for the decoder thread.
 struct DecodeJob {
     is_keyframe: bool,
+    full_range: bool,
     frame: VideoFramePayload,
     /// First packet -> decodable (transport).
     receive_ms: u32,
@@ -277,12 +305,19 @@ impl DecodeFeed {
         }
     }
 
-    fn push(&mut self, is_keyframe: bool, frame: VideoFramePayload, receive_ms: u32) -> FeedResult {
+    fn push(
+        &mut self,
+        is_keyframe: bool,
+        full_range: bool,
+        frame: VideoFramePayload,
+        receive_ms: u32,
+    ) -> FeedResult {
         if self.waiting_for_keyframe && !is_keyframe {
             return FeedResult::Skipped;
         }
         match self.tx.try_send(DecodeJob {
             is_keyframe,
+            full_range,
             frame,
             receive_ms,
             queued_at: Instant::now(),
@@ -650,7 +685,7 @@ pub async fn connect_viewer_with_device(
             let mut gate = DecoderGate::new();
             let mut yuv444_failures = 0u32;
             let note_failure = |failures: &mut u32, chroma: ChromaFormat| {
-                if chroma == ChromaFormat::Yuv444 {
+                if matches!(chroma, ChromaFormat::Yuv444 | ChromaFormat::Yuv422P10) {
                     *failures += 1;
                     if *failures >= 3 {
                         *failures = 0;
@@ -667,6 +702,7 @@ pub async fn connect_viewer_with_device(
             };
             while let Ok(DecodeJob {
                 is_keyframe,
+                full_range,
                 frame,
                 receive_ms,
                 queued_at,
@@ -726,8 +762,9 @@ pub async fn connect_viewer_with_device(
                         dec.decode(&frame.bitstream)
                     };
                     match dec_res {
-                        Ok(decoded) => {
+                        Ok(mut decoded) => {
                             yuv444_failures = 0;
+                            decoded.full_range = decoded.full_range || full_range;
                             if frame.host_latency_us != 0 {
                                 let rtt_ms = rtt_for_latency.load(Ordering::Relaxed) as f32;
                                 latency_worker
@@ -770,6 +807,8 @@ pub async fn connect_viewer_with_device(
         let mut session = VeloSession::new(crypto, AbrConfig::default());
         let mut clipboard = ClipboardSync::native();
         let start = Instant::now();
+        let mut last_rx = Instant::now();
+        let mut last_relay_rebind = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_millis(8));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_clipboard_poll = Instant::now();
@@ -863,6 +902,7 @@ pub async fn connect_viewer_with_device(
                                 datagram,
                                 ts,
                                 &mut session,
+                                &mut last_rx,
                                 &mut feed,
                                 &cursor_tx,
                                 &displays_tx,
@@ -880,11 +920,25 @@ pub async fn connect_viewer_with_device(
                 }
                 _ = tick.tick() => {
                     let now_ms = start.elapsed().as_millis() as u64;
+                    let silent_for = last_rx.elapsed();
+                    if silent_for >= Duration::from_secs(30) {
+                        warn!(session_id, "host timed out (30s silence); closing viewer session");
+                        telemetry_tx.send_modify(|t| t.connected = false);
+                        break;
+                    }
+                    if is_relay
+                        && silent_for >= Duration::from_secs(4)
+                        && last_relay_rebind.elapsed() >= Duration::from_secs(2)
+                    {
+                        last_relay_rebind = Instant::now();
+                        let _ = socket.send_to(&bind_bytes, relay_addr).await;
+                        tracing::debug!(session_id, "viewer re-sent RelayBindPacket after 4s silence");
+                    }
                     if need_keyframe.swap(false, Ordering::AcqRel) {
                         let _ = session.request_keyframe(now_ms);
                     }
                     if need_chroma_fallback.swap(false, Ordering::AcqRel) {
-                        warn!(session_id, "4:4:4 stream not decodable here; requesting 4:2:0");
+                        warn!(session_id, "high-chroma stream not decodable here; requesting 4:2:0");
                         let _ = session.send_display_config(
                             &DisplayConfigMsg::RequestChroma { chroma: ChromaFormat::Yuv420 },
                             now_ms,
@@ -931,13 +985,15 @@ pub async fn connect_viewer_with_device(
                         };
                         let chroma_str = match ChromaFormat::try_from(dec_metrics.chroma_wire.load(Ordering::Relaxed)) {
                             Ok(ChromaFormat::Yuv444) => "4:4:4",
+                            Ok(ChromaFormat::Yuv422P10) => "4:2:2 10b",
                             Ok(ChromaFormat::Yuv420P10) => "10-bit",
                             _ => "4:2:0",
                         };
                         rtt_for_latency_net.store(session.current_rtt_ms() as u32, Ordering::Relaxed);
                         let lat = latency.lock().unwrap_or_else(|e| e.into_inner()).summary();
+                        let is_connected = last_rx.elapsed() < Duration::from_secs(10);
                         let _ = telemetry_tx.send(LiveTelemetry {
-                            connected: true,
+                            connected: is_connected,
                             route: route_label.clone(),
                             codec: codec_str.into(),
                             chroma: chroma_str.into(),
@@ -996,6 +1052,7 @@ fn handle_viewer_datagram(
     buf: &mut [u8],
     now_ms: u64,
     session: &mut VeloSession,
+    last_rx: &mut Instant,
     feed: &mut DecodeFeed,
     cursor_tx: &mpsc::Sender<CursorUpdate>,
     displays_tx: &watch::Sender<RemoteDisplayState>,
@@ -1004,6 +1061,7 @@ fn handle_viewer_datagram(
     session_id: u32,
 ) {
     if let Ok(events) = session.on_datagram_in_place(buf, now_ms) {
+        *last_rx = Instant::now();
         dispatch_viewer_events(
             events,
             now_ms,
@@ -1038,7 +1096,7 @@ fn dispatch_viewer_events(
                 receive_ms,
                 ..
             } => {
-                let result = feed.push(flags.is_keyframe(), frame, receive_ms);
+                let result = feed.push(flags.is_keyframe(), flags.is_full_range(), frame, receive_ms);
                 if result == FeedResult::Overflow {
                     warn!(session_id, "decoder queue full; dropping until next keyframe");
                     let _ = session.request_keyframe(now_ms);
@@ -1104,16 +1162,17 @@ mod tests {
     fn decode_feed_never_leaves_a_silent_reference_gap() {
         let (tx, rx) = std::sync::mpsc::sync_channel::<DecodeJob>(1);
         let mut feed = DecodeFeed::new(tx);
-        assert_eq!(feed.push(true, job_frame(1), 0), FeedResult::Sent);
+        assert_eq!(feed.push(true, false, job_frame(1), 0), FeedResult::Sent);
         // Queue full: the frame is dropped, which must be reported so a keyframe gets requested.
-        assert_eq!(feed.push(false, job_frame(2), 0), FeedResult::Overflow);
+        assert_eq!(feed.push(false, false, job_frame(2), 0), FeedResult::Overflow);
         assert_eq!(rx.recv().unwrap().frame.bitstream[0], 1);
         // Frames after the dropped one reference it: hold them back until a keyframe.
-        assert_eq!(feed.push(false, job_frame(3), 0), FeedResult::Skipped);
+        assert_eq!(feed.push(false, false, job_frame(3), 0), FeedResult::Skipped);
         assert!(rx.try_recv().is_err());
-        assert_eq!(feed.push(true, job_frame(4), 0), FeedResult::Sent);
-        assert!(rx.recv().unwrap().is_keyframe);
-        assert_eq!(feed.push(false, job_frame(5), 0), FeedResult::Sent);
+        assert_eq!(feed.push(true, true, job_frame(4), 0), FeedResult::Sent);
+        let j4 = rx.recv().unwrap();
+        assert!(j4.is_keyframe && j4.full_range);
+        assert_eq!(feed.push(false, false, job_frame(5), 0), FeedResult::Sent);
         assert_eq!(rx.recv().unwrap().frame.bitstream[0], 5);
     }
 
@@ -1157,6 +1216,7 @@ mod tests {
             chroma: ChromaFormat::Yuv420,
             slices_per_frame: 1,
             loss_resilient: true,
+            full_range: false,
         })
         .unwrap();
         assert!(enc.supports_ltr(), "VideoToolbox low-latency mode must provide LTR frames");
@@ -1200,6 +1260,7 @@ mod tests {
             let mut req = EncodeRequest {
                 force_keyframe: i == 0,
                 ltr_refresh: false,
+                is_refinement: false,
             };
             if let Some(id) = refresh_req.take() {
                 enc.acknowledge_ltr(book[&id]);
@@ -1368,6 +1429,7 @@ mod tests {
             chroma: ChromaFormat::Yuv420,
             slices_per_frame: 1,
             loss_resilient: false,
+            full_range: false,
         })
         .unwrap();
         let mut dec = create_hardware_decoder(enc.codec(), w, h).unwrap();
@@ -1561,6 +1623,7 @@ mod tests {
             chroma: ChromaFormat::Yuv420,
             slices_per_frame: 1,
             loss_resilient: false,
+            full_range: false,
         })
         .expect("Apple Silicon 4K@120 HEVC hardware encoder must initialize");
         let mut dec = create_hardware_decoder(enc.codec(), w, h)

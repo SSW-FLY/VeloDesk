@@ -19,6 +19,7 @@ extern "C" {
     fn vd_metal_renderer_create(ns_view: *mut c_void) -> *mut c_void;
     fn vd_metal_renderer_set_active(raw: *mut c_void, active: bool);
     fn vd_metal_renderer_set_cas(raw: *mut c_void, sharpness: f32);
+    fn vd_metal_renderer_set_vsync(raw: *mut c_void, smooth: bool);
     fn vd_metal_renderer_set_hud_rect(
         raw: *mut c_void,
         x: f32,
@@ -37,6 +38,7 @@ extern "C" {
         raw_pb: *mut c_void,
         w: u16,
         h: u16,
+        full_range: bool,
     ) -> bool;
     fn vd_metal_renderer_present_cpu(
         raw: *mut c_void,
@@ -45,6 +47,7 @@ extern "C" {
         w: u16,
         h: u16,
         is_nv12: bool,
+        full_range: bool,
     ) -> bool;
     fn vd_metal_renderer_apply_cursor(
         raw: *mut c_void,
@@ -63,6 +66,18 @@ extern "C" {
         raw_pb: *mut c_void,
         iterations: u32,
         out_avg_ms: *mut f64,
+    ) -> bool;
+    pub fn vd_metal_benchmark_offscreen_scaled(
+        raw_pb: *mut c_void,
+        dst_w: u16,
+        dst_h: u16,
+        iterations: u32,
+        out_avg_ms: *mut f64,
+    ) -> bool;
+    pub fn vd_metal_test_render_sample_rgba(
+        raw_pb: *mut c_void,
+        full_range: bool,
+        out_rgba: *mut u8,
     ) -> bool;
 }
 
@@ -159,6 +174,10 @@ impl MacMetalRenderer {
         unsafe { vd_metal_renderer_set_cas(self.handle, sharpness.clamp(0.0, 1.0)) };
     }
 
+    pub fn set_vsync_smooth(&self, smooth: bool) {
+        unsafe { vd_metal_renderer_set_vsync(self.handle, smooth) };
+    }
+
     pub fn set_hud_rect(&self, rect: HudHitRect) {
         unsafe {
             vd_metal_renderer_set_hud_rect(
@@ -189,6 +208,7 @@ impl MacMetalRenderer {
                     pb.as_ptr(),
                     frame.width,
                     frame.height,
+                    frame.full_range,
                 )
             },
             DecodedSurface::Cpu(bytes) => unsafe {
@@ -199,6 +219,7 @@ impl MacMetalRenderer {
                     frame.width,
                     frame.height,
                     frame.format == DecodedPixelFormat::Nv12,
+                    frame.full_range,
                 )
             },
         };

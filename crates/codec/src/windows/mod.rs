@@ -19,7 +19,7 @@ use velodesk_capture::windows::{WinD3d11Surface, VENDOR_ID_AMD, VENDOR_ID_NVIDIA
 use velodesk_capture::FrameSurface;
 use velodesk_protocol::{ChromaFormat, VideoCodec};
 
-use crate::{CodecError, EncodedPacket, EncoderConfig, Result, VideoEncoder};
+use crate::{CodecError, EncodeRequest, EncodedPacket, EncoderConfig, Result, VideoEncoder};
 
 use self::amf::AmfEncoder;
 use self::d3d11_vp::D3D11VideoPreprocessor;
@@ -111,6 +111,7 @@ impl WindowsGpuEncoder {
                 cfg.height as u32,
                 cfg.fps as u32,
                 fmt,
+                cfg.full_range,
             ) {
                 Ok(vp) => Some(vp),
                 Err(e) => {
@@ -133,6 +134,8 @@ impl WindowsGpuEncoder {
                         cfg.height,
                         cfg.bitrate_bps,
                         cfg.fps,
+                        cfg.full_range,
+                        cfg.loss_resilient,
                     ) {
                         Ok(enc) => {
                             if let Some(vp) = build_vp(enc.chroma()) {
@@ -163,6 +166,7 @@ impl WindowsGpuEncoder {
                         cfg.height,
                         cfg.bitrate_bps,
                         cfg.fps,
+                        cfg.full_range,
                     ) {
                         Ok(enc) => {
                             if let Some(vp) = build_vp(enc.chroma()) {
@@ -251,12 +255,43 @@ impl VideoEncoder for WindowsGpuEncoder {
         }
     }
 
+    fn supports_ltr(&self) -> bool {
+        match &self.backend {
+            Backend::Nvenc { enc, .. } => enc.supports_ltr(),
+            _ => false,
+        }
+    }
+
+    fn acknowledge_ltr(&mut self, token: u64) {
+        if let Backend::Nvenc { enc, .. } = &mut self.backend {
+            enc.acknowledge_ltr(token);
+        }
+    }
+
     fn encode_surface(
         &mut self,
         surface: &FrameSurface,
         stride: u32,
         force_keyframe: bool,
     ) -> Result<EncodedPacket> {
+        self.encode_surface_with(
+            surface,
+            stride,
+            EncodeRequest {
+                force_keyframe,
+                ltr_refresh: false,
+                is_refinement: false,
+            },
+        )
+    }
+
+    fn encode_surface_with(
+        &mut self,
+        surface: &FrameSurface,
+        stride: u32,
+        req: EncodeRequest,
+    ) -> Result<EncodedPacket> {
+        let fallback_kf = req.force_keyframe || req.ltr_refresh;
         match surface {
             FrameSurface::WinD3d11(s) => {
                 // If the capturer recreated its D3D11 device (e.g. lock screen / TDR / adapter reset),
@@ -269,6 +304,7 @@ impl VideoEncoder for WindowsGpuEncoder {
                         self.cfg.width as u32,
                         self.cfg.height as u32,
                         D3D11VideoPreprocessor::format_for_chroma(enc.chroma()),
+                        self.cfg.full_range,
                     ),
                     Backend::Amf { enc, vp } => !vp.matches(
                         &s.device,
@@ -277,6 +313,7 @@ impl VideoEncoder for WindowsGpuEncoder {
                         self.cfg.width as u32,
                         self.cfg.height as u32,
                         D3D11VideoPreprocessor::format_for_chroma(enc.chroma()),
+                        self.cfg.full_range,
                     ),
                     Backend::MfD3d11 { vp, .. } => !vp.matches(
                         &s.device,
@@ -285,6 +322,7 @@ impl VideoEncoder for WindowsGpuEncoder {
                         self.cfg.width as u32,
                         self.cfg.height as u32,
                         D3D11VideoPreprocessor::format_for_chroma(ChromaFormat::Yuv420),
+                        self.cfg.full_range,
                     ),
                     Backend::MfCpu(_) => false,
                 };
@@ -311,19 +349,19 @@ impl VideoEncoder for WindowsGpuEncoder {
                             && s.width == self.cfg.width
                             && s.height == self.cfg.height
                         {
-                            Some(enc.encode_nv12_texture(&s.texture, force_keyframe))
+                            Some(enc.encode_nv12_texture_with(&s.texture, req))
                         } else {
                             let converted = vp.convert_bgra_to_nv12(&s.texture)?;
-                            Some(enc.encode_nv12_texture(&converted, force_keyframe))
+                            Some(enc.encode_nv12_texture_with(&converted, req))
                         }
                     }
                     Backend::Amf { enc, vp } => {
                         let converted = vp.convert_bgra_to_nv12(&s.texture)?;
-                        Some(enc.encode_nv12_texture(&converted, force_keyframe))
+                        Some(enc.encode_nv12_texture(&converted, fallback_kf))
                     }
                     Backend::MfD3d11 { enc, vp } => {
                         let nv12 = vp.convert_bgra_to_nv12(&s.texture)?;
-                        Some(enc.encode_nv12_texture(&nv12, force_keyframe))
+                        Some(enc.encode_nv12_texture(&nv12, fallback_kf))
                     }
                     Backend::MfCpu(_) => None,
                 };
@@ -353,9 +391,9 @@ impl VideoEncoder for WindowsGpuEncoder {
                 let bgra = s
                     .readback_to_bgra()
                     .map_err(|e| CodecError::Encode(format!("CPU fallback readback: {e}")))?;
-                self.encode_bgra(&bgra, (s.width as u32) * 4, force_keyframe)
+                self.encode_bgra(&bgra, (s.width as u32) * 4, fallback_kf)
             }
-            FrameSurface::CpuBgra(bgra) => self.encode_bgra(bgra, stride, force_keyframe),
+            FrameSurface::CpuBgra(bgra) => self.encode_bgra(bgra, stride, fallback_kf),
         }
     }
 

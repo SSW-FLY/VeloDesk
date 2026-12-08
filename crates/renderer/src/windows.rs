@@ -46,9 +46,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2, DXGI_PRESENT,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, ScreenToClient, BITMAPINFO,
@@ -77,7 +78,9 @@ cbuffer VdUniforms : register(b0) {
     float4 contentRect;
     float2 invVideoSize;
     float  casSharpness;
-    uint   pixelFormat; // 0 = NV12 BT.709 Video Range, 1 = BGRA8
+    uint   pixelFormat; // 0=NV12_Studio, 1=BGRA8, 2=P010_Studio, 3=NV12_Full, 4=P010_Full
+    float2 videoSize;
+    float2 contentPxSize;
 };
 
 Texture2D<float>  texY  : register(t0);
@@ -98,17 +101,69 @@ VSOut vs_main(uint vid : SV_VertexID) {
     return o;
 }
 
+float3 yuv_bt709_to_rgb(float y, float2 uv) {
+    float r = y + 1.5748 * uv.y;
+    float g = y - 0.18732427 * uv.x - 0.46812427 * uv.y;
+    float b = y + 1.8556 * uv.x;
+    return saturate(float3(r, g, b));
+}
+
 float3 sample_video(float2 vuv) {
-    if (pixelFormat == 0u) {
-        float y = (texY.Sample(linSampler, vuv).r - 0.0627451) * 1.16438356;
-        float2 uv = texUV.Sample(linSampler, vuv).rg - float2(0.5019608, 0.5019608);
-        float r = y + 1.79274107 * uv.y;
-        float g = y - 0.21324861 * uv.x - 0.53290933 * uv.y;
-        float b = y + 2.11240179 * uv.x;
-        return saturate(float3(r, g, b));
-    } else {
+    if (pixelFormat == 1u) {
         return texRgba.Sample(linSampler, vuv).rgb;
     }
+    float rawY = texY.Sample(linSampler, vuv).r;
+    float2 rawUV = texUV.Sample(linSampler, vuv).rg;
+    float y;
+    float2 uv;
+    if (pixelFormat == 2u) {
+        // 10-bit P010 Studio (64..940 Y, 64..960 UV shifted left 6 bits in R16/R16G16 UNORM)
+        y = (rawY - 0.062500954) * 1.16893194;
+        uv = (rawUV - float2(0.50000763, 0.50000763)) * 1.14283970;
+    } else if (pixelFormat == 3u) {
+        // 8-bit NV12 Full Range (0..255)
+        y = rawY;
+        uv = rawUV - float2(0.50196078, 0.50196078);
+    } else if (pixelFormat == 4u) {
+        // 10-bit P010 Full Range (0..1023 shifted left 6 bits -> max 65472/65535)
+        y = rawY * 1.00096224;
+        uv = (rawUV - float2(0.50000763, 0.50000763)) * 1.00096224;
+    } else {
+        // 8-bit NV12 Studio (16..235 Y, 16..240 UV)
+        y = (rawY - 0.06274510) * 1.16438356;
+        uv = (rawUV - float2(0.50196078, 0.50196078)) * 1.13839286;
+    }
+    return yuv_bt709_to_rgb(y, uv);
+}
+
+float3 sample_catmull_rom(float2 vuv) {
+    float2 samplePos = vuv * videoSize;
+    float2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    float2 f = samplePos - texPos1;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-5, 1e-5));
+
+    float2 tc0 = (texPos1 - 1.0) * invVideoSize;
+    float2 tc3 = (texPos1 + 2.0) * invVideoSize;
+    float2 tc12 = (texPos1 + offset12) * invVideoSize;
+
+    float3 sum =
+        sample_video(float2(tc12.x, tc0.y))  * (w12.x * w0.y) +
+        sample_video(float2(tc0.x,  tc12.y)) * (w0.x  * w12.y) +
+        sample_video(float2(tc12.x, tc12.y)) * (w12.x * w12.y) +
+        sample_video(float2(tc3.x,  tc12.y)) * (w3.x  * w12.y) +
+        sample_video(float2(tc12.x, tc3.y))  * (w12.x * w3.y);
+    float wSum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return saturate(sum / max(wSum, 1e-5));
+}
+
+float3 apply_ign_dither(float3 rgb, float2 fragXY) {
+    float ign = frac(52.9829189 * frac(dot(fragXY, float2(0.06711056, 0.00583715))));
+    return saturate(rgb + float3((ign - 0.5) / 255.0, (ign - 0.5) / 255.0, (ign - 0.5) / 255.0));
 }
 
 float4 ps_main(VSOut i) : SV_Target {
@@ -117,27 +172,33 @@ float4 ps_main(VSOut i) : SV_Target {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
 
-    float3 e = sample_video(vuv);
-    if (casSharpness <= 0.01) {
-        return float4(e, 1.0);
+    bool isScaled = (abs(contentPxSize.x - videoSize.x) > 1.5)
+                 || (abs(contentPxSize.y - videoSize.y) > 1.5);
+    float3 e = isScaled ? sample_catmull_rom(vuv) : sample_video(vuv);
+    float3 outRgb = e;
+    if (casSharpness > 0.01) {
+        // AMD FidelityFX CAS (Contrast Adaptive Sharpening) 5-tap single-pass filter.
+        float2 dx = float2(invVideoSize.x, 0.0);
+        float2 dy = float2(0.0, invVideoSize.y);
+        float3 b = sample_video(vuv - dy);
+        float3 d = sample_video(vuv - dx);
+        float3 f = sample_video(vuv + dx);
+        float3 h = sample_video(vuv + dy);
+
+        float3 mn = min(min(min(b, d), min(f, h)), e);
+        float3 mx = max(max(max(b, d), max(f, h)), e);
+        float3 amp = saturate(min(mn, 1.0 - mx) / max(mx, float3(1e-5, 1e-5, 1e-5)));
+        float effSharp = isScaled ? (casSharpness * 0.65) : casSharpness;
+        float peak = -1.0 / lerp(8.0, 5.0, saturate(effSharp));
+        float3 w = sqrt(amp) * peak;
+
+        outRgb = saturate((e + (b + d + f + h) * w) / (1.0 + 4.0 * w));
     }
 
-    // AMD FidelityFX CAS (Contrast Adaptive Sharpening) 5-tap single-pass filter.
-    float2 dx = float2(invVideoSize.x, 0.0);
-    float2 dy = float2(0.0, invVideoSize.y);
-    float3 b = sample_video(vuv - dy);
-    float3 d = sample_video(vuv - dx);
-    float3 f = sample_video(vuv + dx);
-    float3 h = sample_video(vuv + dy);
-
-    float3 mn = min(min(min(b, d), min(f, h)), e);
-    float3 mx = max(max(max(b, d), max(f, h)), e);
-    float3 amp = saturate(min(mn, 1.0 - mx) / max(mx, float3(1e-5, 1e-5, 1e-5)));
-    float peak = -1.0 / lerp(8.0, 5.0, saturate(casSharpness));
-    float3 w = sqrt(amp) * peak;
-
-    float3 sharp = (e + (b + d + f + h) * w) / (1.0 + 4.0 * w);
-    return float4(saturate(sharp), 1.0);
+    if (pixelFormat != 1u || isScaled || casSharpness > 0.01) {
+        outRgb = apply_ign_dither(outRgb, i.pos.xy);
+    }
+    return float4(outRgb, 1.0);
 }
 "#;
 
@@ -148,6 +209,8 @@ struct VdUniforms {
     inv_video_size: [f32; 2],
     cas_sharpness: f32,
     pixel_format: u32,
+    video_size: [f32; 2],
+    content_px_size: [f32; 2],
 }
 
 fn compute_content_rect(vw: f32, vh: f32, ww: f32, wh: f32) -> [f32; 4] {
@@ -273,6 +336,7 @@ unsafe fn current_win_mods() -> u8 {
 
 struct SharedState {
     active: AtomicBool,
+    vsync_smooth: AtomicBool,
     cas_bits: AtomicU32,
     video_w: AtomicU32,
     video_h: AtomicU32,
@@ -457,6 +521,8 @@ pub struct WindowsDCompRenderer {
     cbuf: ID3D11Buffer,
     /// Cached zero-copy NV12/P010 SRVs keyed by `(texture_ptr, DecodedPixelFormat)`.
     srv_cache: HashMap<(usize, u8), (ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
+    /// Cached zero-copy BGRA8 SRVs keyed by `texture_ptr`.
+    bgra_srv_cache: HashMap<usize, (ID3D11Texture2D, ID3D11ShaderResourceView)>,
     /// Reusable CPU-fallback NV12/BGRA upload textures (only allocated if CPU decode fallback fires).
     cpu_tex_y: Option<(u16, u16, ID3D11Texture2D, ID3D11ShaderResourceView)>,
     cpu_tex_uv: Option<(u16, u16, ID3D11Texture2D, ID3D11ShaderResourceView)>,
@@ -469,135 +535,200 @@ pub struct WindowsDCompRenderer {
 unsafe impl Send for WindowsDCompRenderer {}
 unsafe impl Sync for WindowsDCompRenderer {}
 
+struct D3D11GpuPipeline {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    dcomp_device: IDCompositionDevice,
+    dcomp_target: IDCompositionTarget,
+    dcomp_visual: IDCompositionVisual,
+    swapchain: IDXGISwapChain1,
+    rtv: ID3D11RenderTargetView,
+    swap_w: u32,
+    swap_h: u32,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    cbuf: ID3D11Buffer,
+}
+
 impl WindowsDCompRenderer {
+    unsafe fn init_gpu_pipeline(hwnd: HWND) -> Result<D3D11GpuPipeline> {
+        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut device = None;
+        let mut context = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            None,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+        .map_err(|e| RendererError::Init(format!("D3D11CreateDevice failed: {e}")))?;
+
+        let device = device.ok_or_else(|| RendererError::Init("null ID3D11Device".into()))?;
+        let context =
+            context.ok_or_else(|| RendererError::Init("null ID3D11DeviceContext".into()))?;
+
+        if let Ok(mt) = device.cast::<ID3D10Multithread>() {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+
+        let dxgi_dev: IDXGIDevice = device
+            .cast()
+            .map_err(|e| RendererError::Init(format!("cast IDXGIDevice: {e}")))?;
+        let adapter = dxgi_dev
+            .GetAdapter()
+            .map_err(|e| RendererError::Init(format!("GetAdapter: {e}")))?;
+        let factory: IDXGIFactory2 = adapter
+            .GetParent()
+            .map_err(|e| RendererError::Init(format!("GetParent IDXGIFactory2: {e}")))?;
+
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let init_w = (rc.right - rc.left).max(16) as u32;
+        let init_h = (rc.bottom - rc.top).max(16) as u32;
+
+        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: init_w,
+            Height: init_h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 3,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+        };
+
+        let swapchain = factory
+            .CreateSwapChainForComposition(&device, &sc_desc, None)
+            .map_err(|e| {
+                RendererError::Init(format!("CreateSwapChainForComposition failed: {e}"))
+            })?;
+
+        if let Ok(sc2) = swapchain.cast::<IDXGISwapChain2>() {
+            let _ = sc2.SetMaximumFrameLatency(1);
+        }
+
+        // Attach DirectComposition visual UNDERNEATH WebView2 (topmost = false)!
+        let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev)
+            .map_err(|e| RendererError::Init(format!("DCompositionCreateDevice: {e}")))?;
+        let dcomp_target = dcomp_device
+            .CreateTargetForHwnd(hwnd, false)
+            .map_err(|e| RendererError::Init(format!("CreateTargetForHwnd: {e}")))?;
+        let dcomp_visual = dcomp_device
+            .CreateVisual()
+            .map_err(|e| RendererError::Init(format!("CreateVisual: {e}")))?;
+        dcomp_target
+            .SetRoot(&dcomp_visual)
+            .map_err(|e| RendererError::Init(format!("SetRoot: {e}")))?;
+        dcomp_device
+            .Commit()
+            .map_err(|e| RendererError::Init(format!("Commit: {e}")))?;
+
+        let (vs, ps) = Self::compile_shaders(&device)?;
+
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+        };
+        let mut sampler = None;
+        device
+            .CreateSamplerState(&samp_desc, Some(&mut sampler))
+            .map_err(|e| RendererError::Init(format!("CreateSamplerState: {e}")))?;
+        let sampler =
+            sampler.ok_or_else(|| RendererError::Init("null ID3D11SamplerState".into()))?;
+
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: ((size_of::<VdUniforms>() + 15) & !15) as u32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let mut cbuf = None;
+        device
+            .CreateBuffer(&cb_desc, None, Some(&mut cbuf))
+            .map_err(|e| RendererError::Init(format!("CreateBuffer cbuf: {e}")))?;
+        let cbuf = cbuf.ok_or_else(|| RendererError::Init("null cbuf".into()))?;
+
+        let rtv = Self::create_backbuffer_rtv(&device, &swapchain)?;
+        Ok(D3D11GpuPipeline {
+            device,
+            context,
+            dcomp_device,
+            dcomp_target,
+            dcomp_visual,
+            swapchain,
+            rtv,
+            swap_w: init_w,
+            swap_h: init_h,
+            vs,
+            ps,
+            sampler,
+            cbuf,
+        })
+    }
+
+    unsafe fn rebuild_gpu_pipeline(&mut self) -> Result<()> {
+        tracing::warn!("D3D11 device lost/reset detected; rebuilding GPU + DirectComposition pipeline");
+        self.srv_cache.clear();
+        self.bgra_srv_cache.clear();
+        self.cpu_tex_y = None;
+        self.cpu_tex_uv = None;
+        self.cpu_tex_bgra = None;
+        self.rtv = None;
+
+        let gpu = Self::init_gpu_pipeline(self.hwnd)?;
+        self.device = gpu.device;
+        self.context = gpu.context;
+        self.dcomp_device = gpu.dcomp_device;
+        self._dcomp_target = gpu.dcomp_target;
+        self.dcomp_visual = gpu.dcomp_visual;
+        self.swapchain = gpu.swapchain;
+        self.rtv = Some(gpu.rtv);
+        self.swap_w = gpu.swap_w;
+        self.swap_h = gpu.swap_h;
+        self.vs = gpu.vs;
+        self.ps = gpu.ps;
+        self.sampler = gpu.sampler;
+        self.cbuf = gpu.cbuf;
+
+        if self.shared.active.load(Ordering::Relaxed) {
+            let _ = self.dcomp_visual.SetContent(&self.swapchain);
+            let _ = self.dcomp_device.Commit();
+        }
+        Ok(())
+    }
+
     pub fn attach(raw_hwnd: isize) -> Result<Self> {
         unsafe {
             let hwnd = HWND(raw_hwnd as *mut c_void);
             if hwnd.0.is_null() {
                 return Err(RendererError::Init("null HWND passed to WindowsDCompRenderer".into()));
             }
-
-            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-            let mut device = None;
-            let mut context = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .map_err(|e| RendererError::Init(format!("D3D11CreateDevice failed: {e}")))?;
-
-            let device = device.ok_or_else(|| RendererError::Init("null ID3D11Device".into()))?;
-            let context =
-                context.ok_or_else(|| RendererError::Init("null ID3D11DeviceContext".into()))?;
-
-            if let Ok(mt) = device.cast::<ID3D10Multithread>() {
-                let _ = mt.SetMultithreadProtected(true);
-            }
-
-            let dxgi_dev: IDXGIDevice = device
-                .cast()
-                .map_err(|e| RendererError::Init(format!("cast IDXGIDevice: {e}")))?;
-            let adapter = dxgi_dev
-                .GetAdapter()
-                .map_err(|e| RendererError::Init(format!("GetAdapter: {e}")))?;
-            let factory: IDXGIFactory2 = adapter
-                .GetParent()
-                .map_err(|e| RendererError::Init(format!("GetParent IDXGIFactory2: {e}")))?;
-
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            let init_w = (rc.right - rc.left).max(16) as u32;
-            let init_h = (rc.bottom - rc.top).max(16) as u32;
-
-            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: init_w,
-                Height: init_h,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 3,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
-            };
-
-            let swapchain = factory
-                .CreateSwapChainForComposition(&device, &sc_desc, None)
-                .map_err(|e| {
-                    RendererError::Init(format!("CreateSwapChainForComposition failed: {e}"))
-                })?;
-
-            if let Ok(sc2) = swapchain.cast::<IDXGISwapChain2>() {
-                let _ = sc2.SetMaximumFrameLatency(1);
-            }
-
-            // Attach DirectComposition visual UNDERNEATH WebView2 (topmost = false)!
-            let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev)
-                .map_err(|e| RendererError::Init(format!("DCompositionCreateDevice: {e}")))?;
-            let dcomp_target = dcomp_device
-                .CreateTargetForHwnd(hwnd, false)
-                .map_err(|e| RendererError::Init(format!("CreateTargetForHwnd: {e}")))?;
-            let dcomp_visual = dcomp_device
-                .CreateVisual()
-                .map_err(|e| RendererError::Init(format!("CreateVisual: {e}")))?;
-            dcomp_target
-                .SetRoot(&dcomp_visual)
-                .map_err(|e| RendererError::Init(format!("SetRoot: {e}")))?;
-            dcomp_device
-                .Commit()
-                .map_err(|e| RendererError::Init(format!("Commit: {e}")))?;
-
-            let (vs, ps) = Self::compile_shaders(&device)?;
-
-            let samp_desc = D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-                MipLODBias: 0.0,
-                MaxAnisotropy: 1,
-                ComparisonFunc: D3D11_COMPARISON_NEVER,
-                BorderColor: [0.0; 4],
-                MinLOD: 0.0,
-                MaxLOD: f32::MAX,
-            };
-            let mut sampler = None;
-            device
-                .CreateSamplerState(&samp_desc, Some(&mut sampler))
-                .map_err(|e| RendererError::Init(format!("CreateSamplerState: {e}")))?;
-            let sampler =
-                sampler.ok_or_else(|| RendererError::Init("null ID3D11SamplerState".into()))?;
-
-            let cb_desc = D3D11_BUFFER_DESC {
-                ByteWidth: ((size_of::<VdUniforms>() + 15) & !15) as u32,
-                Usage: D3D11_USAGE_DYNAMIC,
-                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                MiscFlags: 0,
-                StructureByteStride: 0,
-            };
-            let mut cbuf = None;
-            device
-                .CreateBuffer(&cb_desc, None, Some(&mut cbuf))
-                .map_err(|e| RendererError::Init(format!("CreateBuffer cbuf: {e}")))?;
-            let cbuf = cbuf.ok_or_else(|| RendererError::Init("null cbuf".into()))?;
-
-            let rtv = Self::create_backbuffer_rtv(&device, &swapchain)?;
-
+            let gpu = Self::init_gpu_pipeline(hwnd)?;
             let shared = Arc::new(SharedState {
                 active: AtomicBool::new(false),
+                vsync_smooth: AtomicBool::new(false),
                 cas_bits: AtomicU32::new(0.45f32.to_bits()),
                 video_w: AtomicU32::new(0),
                 video_h: AtomicU32::new(0),
@@ -633,8 +764,8 @@ impl WindowsDCompRenderer {
                 RegisterRawInputDevices(&raw_devices, size_of::<RAWINPUTDEVICE>() as u32).is_ok();
 
             tracing::info!(
-                init_w,
-                init_h,
+                init_w = gpu.swap_w,
+                init_h = gpu.swap_h,
                 subclass_installed,
                 raw_input_registered,
                 "Windows D3D11 DirectComposition Flip-Discard MPO + CAS renderer ready"
@@ -642,20 +773,21 @@ impl WindowsDCompRenderer {
 
             Ok(Self {
                 hwnd,
-                device,
-                context,
-                dcomp_device,
-                _dcomp_target: dcomp_target,
-                dcomp_visual,
-                swapchain,
-                rtv: Some(rtv),
-                swap_w: init_w,
-                swap_h: init_h,
-                vs,
-                ps,
-                sampler,
-                cbuf,
+                device: gpu.device,
+                context: gpu.context,
+                dcomp_device: gpu.dcomp_device,
+                _dcomp_target: gpu.dcomp_target,
+                dcomp_visual: gpu.dcomp_visual,
+                swapchain: gpu.swapchain,
+                rtv: Some(gpu.rtv),
+                swap_w: gpu.swap_w,
+                swap_h: gpu.swap_h,
+                vs: gpu.vs,
+                ps: gpu.ps,
+                sampler: gpu.sampler,
+                cbuf: gpu.cbuf,
                 srv_cache: HashMap::with_capacity(6),
+                bgra_srv_cache: HashMap::with_capacity(6),
                 cpu_tex_y: None,
                 cpu_tex_uv: None,
                 cpu_tex_bgra: None,
@@ -797,6 +929,10 @@ impl WindowsDCompRenderer {
             .store(sharpness.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
+    pub fn set_vsync_smooth(&self, smooth: bool) {
+        self.shared.vsync_smooth.store(smooth, Ordering::Relaxed);
+    }
+
     pub fn set_hud_rect(&self, rect: HudHitRect) {
         if let Ok(mut g) = self.shared.hud_rect.lock() {
             *g = rect;
@@ -825,22 +961,43 @@ impl WindowsDCompRenderer {
 
             let (pixel_format, srv_y, srv_uv, srv_rgba) = match &frame.surface {
                 DecodedSurface::WinD3d11(tex_wrap) => {
+                    if tex_wrap.device.as_raw() != self.device.as_raw() {
+                        return Err(RendererError::Render(
+                            "decoded texture belongs to stale D3D11 device".into(),
+                        ));
+                    }
                     if frame.format == DecodedPixelFormat::Bgra {
-                        let bgra_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
-                            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Texture2D: D3D11_TEX2D_SRV {
-                                    MostDetailedMip: 0,
-                                    MipLevels: 1,
+                        let key = tex_wrap.texture.as_raw() as usize;
+                        if self.bgra_srv_cache.len() >= 12 && !self.bgra_srv_cache.contains_key(&key) {
+                            self.bgra_srv_cache.clear();
+                        }
+                        let srgba = if let Some((_, cached)) = self.bgra_srv_cache.get(&key) {
+                            cached.clone()
+                        } else {
+                            let bgra_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture2D: D3D11_TEX2D_SRV {
+                                        MostDetailedMip: 0,
+                                        MipLevels: 1,
+                                    },
                                 },
-                            },
+                            };
+                            let mut srgba = None;
+                            self.device
+                                .CreateShaderResourceView(
+                                    &tex_wrap.texture,
+                                    Some(&bgra_desc),
+                                    Some(&mut srgba),
+                                )
+                                .map_err(|e| RendererError::Render(format!("BGRA SRV: {e}")))?;
+                            let srgba =
+                                srgba.ok_or_else(|| RendererError::Render("null BGRA SRV".into()))?;
+                            self.bgra_srv_cache
+                                .insert(key, (tex_wrap.texture.clone(), srgba.clone()));
+                            srgba
                         };
-                        let mut srgba = None;
-                        self.device
-                            .CreateShaderResourceView(&tex_wrap.texture, Some(&bgra_desc), Some(&mut srgba))
-                            .map_err(|e| RendererError::Render(format!("BGRA SRV: {e}")))?;
-                        let srgba = srgba.ok_or_else(|| RendererError::Render("null BGRA SRV".into()))?;
                         (1u32, None, None, Some(srgba))
                     } else {
                         let key = (tex_wrap.texture.as_raw() as usize, frame.format as u8);
@@ -889,13 +1046,20 @@ impl WindowsDCompRenderer {
                                 .insert(key, (tex_wrap.texture.clone(), sy.clone(), suv.clone()));
                             (sy, suv)
                         };
-                        (0u32, Some(sy), Some(suv), None)
+                        let fmt_code = match (frame.format, frame.full_range) {
+                            (DecodedPixelFormat::P010, true) => 4u32,
+                            (DecodedPixelFormat::P010, false) => 2u32,
+                            (_, true) => 3u32,
+                            (_, false) => 0u32,
+                        };
+                        (fmt_code, Some(sy), Some(suv), None)
                     }
                 }
                 DecodedSurface::Cpu(bytes) => {
                     if frame.format == DecodedPixelFormat::Nv12 {
                         let (sy, suv) = self.upload_cpu_nv12(bytes, frame.width, frame.height)?;
-                        (0u32, Some(sy), Some(suv), None)
+                        let fmt_code = if frame.full_range { 3u32 } else { 0u32 };
+                        (fmt_code, Some(sy), Some(suv), None)
                     } else {
                         let srgba = self.upload_cpu_bgra(bytes, frame.width, frame.height)?;
                         (1u32, None, None, Some(srgba))
@@ -904,19 +1068,25 @@ impl WindowsDCompRenderer {
             };
 
             let sharpness = f32::from_bits(self.shared.cas_bits.load(Ordering::Relaxed));
+            let content_rect = compute_content_rect(
+                frame.width as f32,
+                frame.height as f32,
+                self.swap_w as f32,
+                self.swap_h as f32,
+            );
             let uniforms = VdUniforms {
-                content_rect: compute_content_rect(
-                    frame.width as f32,
-                    frame.height as f32,
-                    self.swap_w as f32,
-                    self.swap_h as f32,
-                ),
+                content_rect,
                 inv_video_size: [
                     1.0 / (frame.width as f32).max(1.0),
                     1.0 / (frame.height as f32).max(1.0),
                 ],
                 cas_sharpness: sharpness,
                 pixel_format,
+                video_size: [(frame.width as f32).max(1.0), (frame.height as f32).max(1.0)],
+                content_px_size: [
+                    content_rect[2] * (self.swap_w as f32),
+                    content_rect[3] * (self.swap_h as f32),
+                ],
             };
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -956,9 +1126,16 @@ impl WindowsDCompRenderer {
             // Unbind SRVs immediately so D3D11VA textures remain uncontended.
             self.context.PSSetShaderResources(0, Some(&[None, None, None]));
 
-            // Present with SyncInterval = 0 (immediate Flip-Discard MPO handoff for lowest latency).
-            self.swapchain
-                .Present(0, DXGI_PRESENT(0))
+            // Present with SyncInterval = 0 (ultra-low-latency) or 1 (smooth VSync cadence).
+            let sync_interval = u32::from(self.shared.vsync_smooth.load(Ordering::Relaxed));
+            let present_hr = self.swapchain.Present(sync_interval, DXGI_PRESENT(0));
+            if present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET {
+                self.rebuild_gpu_pipeline()?;
+                return Err(RendererError::Render(
+                    "D3D11 device removed/reset; rebuilt pipeline".into(),
+                ));
+            }
+            present_hr
                 .ok()
                 .map_err(|e| RendererError::Render(format!("SwapChain Present: {e}")))?;
             Ok(())

@@ -732,6 +732,7 @@ impl AmfEncoder {
         height: u16,
         bitrate_bps: u32,
         fps: u8,
+        full_range: bool,
     ) -> Result<Self> {
         unsafe {
             let dll_w = wide("amfrt64.dll");
@@ -748,6 +749,7 @@ impl AmfEncoder {
                 height,
                 bitrate_bps,
                 fps,
+                full_range,
             );
             if res.is_err() {
                 let _ = FreeLibrary(dll);
@@ -767,6 +769,7 @@ impl AmfEncoder {
         height: u16,
         bitrate_bps: u32,
         fps: u8,
+        full_range: bool,
     ) -> Result<Self> {
         let query_ver_sym = GetProcAddress(dll, PCSTR(b"AMFQueryVersion\0".as_ptr()))
             .ok_or_else(|| CodecError::Init("AMFQueryVersion symbol missing".into()))?;
@@ -833,20 +836,28 @@ impl AmfEncoder {
         let peak_bps = bps * 135 / 100;
         let vbv_bits = ((bps / (fps as i64)) * 2).max(256_000);
         let eff_slices = slices_per_frame.clamp(1, 8);
-        let want_p010 =
-            requested_chroma == ChromaFormat::Yuv420P10 && matches!(codec, VideoCodec::H265 | VideoCodec::Av1);
+        let want_p010 = matches!(
+            requested_chroma,
+            ChromaFormat::Yuv420P10 | ChromaFormat::Yuv422P10
+        ) && matches!(codec, VideoCodec::H265 | VideoCodec::Av1);
         let mut actual_chroma = if want_p010 {
             ChromaFormat::Yuv420P10
         } else {
             ChromaFormat::Yuv420
         };
+        let use_balanced = (width as u64) * (height as u64) * (fps as u64) <= 2560 * 1440 * 60;
 
         match codec {
             VideoCodec::H264 => {
-                // VideoEncoderVCE.h enums: USAGE_ULTRA_LOW_LATENCY=1, QUALITY_PRESET_SPEED=1,
+                // VideoEncoderVCE.h enums: USAGE_ULTRA_LOW_LATENCY=1,
+                // QUALITY_PRESET_BALANCED=0, QUALITY_PRESET_SPEED=1,
                 // RATE_CONTROL_PEAK_CONSTRAINED_VBR=2, PROFILE_HIGH=100
                 let _ = set_comp_prop(component, "Usage", AMFVariantStruct::from_i64(1));
-                let _ = set_comp_prop(component, "QualityPreset", AMFVariantStruct::from_i64(1));
+                let _ = set_comp_prop(
+                    component,
+                    "QualityPreset",
+                    AMFVariantStruct::from_i64(if use_balanced { 0 } else { 1 }),
+                );
                 let _ = set_comp_prop(component, "Profile", AMFVariantStruct::from_i64(100));
                 let _ = set_comp_prop(component, "EngineType", AMFVariantStruct::from_i64(AMF_MEMORY_DX11 as i64));
                 let _ = set_comp_prop(component, "LowLatencyInternal", AMFVariantStruct::from_bool(true));
@@ -866,16 +877,22 @@ impl AmfEncoder {
                 let _ = set_comp_prop(component, "RateControlSkipFrameEnable", AMFVariantStruct::from_bool(false));
                 let _ = set_comp_prop(component, "IDRPeriod", AMFVariantStruct::from_i64(0));
                 let _ = set_comp_prop(component, "CABACEnable", AMFVariantStruct::from_i64(1));
-                let _ = set_comp_prop(component, "InputFullRangeColor", AMFVariantStruct::from_bool(false));
-                let _ = set_comp_prop(component, "FullRangeColor", AMFVariantStruct::from_bool(false));
+                let _ = set_comp_prop(component, "InputFullRangeColor", AMFVariantStruct::from_bool(full_range));
+                let _ = set_comp_prop(component, "FullRangeColor", AMFVariantStruct::from_bool(full_range));
                 let _ = set_comp_prop(component, "QueryTimeout", AMFVariantStruct::from_i64(50));
             }
             VideoCodec::H265 => {
-                // VideoEncoderHEVC.h enums: USAGE_ULTRA_LOW_LATENCY=1, QUALITY_PRESET_SPEED=10,
+                // VideoEncoderHEVC.h enums: USAGE_ULTRA_LOW_LATENCY=1,
+                // QUALITY_PRESET_BALANCED=5, QUALITY_PRESET_SPEED=10,
                 // RATE_CONTROL_PEAK_CONSTRAINED_VBR=2, PROFILE_MAIN=1, PROFILE_MAIN_10=2,
-                // AMF_COLOR_BIT_DEPTH_8=8, AMF_COLOR_BIT_DEPTH_10=10, HEADER_INSERTION_IDR_ALIGNED=2
+                // AMF_COLOR_BIT_DEPTH_8=8, AMF_COLOR_BIT_DEPTH_10=10, HEADER_INSERTION_IDR_ALIGNED=2,
+                // NOMINAL_RANGE_STUDIO=0, NOMINAL_RANGE_FULL=1
                 let _ = set_comp_prop(component, "HevcUsage", AMFVariantStruct::from_i64(1));
-                let _ = set_comp_prop(component, "HevcQualityPreset", AMFVariantStruct::from_i64(10));
+                let _ = set_comp_prop(
+                    component,
+                    "HevcQualityPreset",
+                    AMFVariantStruct::from_i64(if use_balanced { 5 } else { 10 }),
+                );
                 let _ = set_comp_prop(
                     component,
                     "HevcProfile",
@@ -903,17 +920,21 @@ impl AmfEncoder {
                 let _ = set_comp_prop(component, "HevcGOPSize", AMFVariantStruct::from_i64(0));
                 let _ = set_comp_prop(component, "HevcGOPSPerIDR", AMFVariantStruct::from_i64(0));
                 let _ = set_comp_prop(component, "HevcHeaderInsertionMode", AMFVariantStruct::from_i64(2));
-                let _ = set_comp_prop(component, "HevcInputFullRangeColor", AMFVariantStruct::from_bool(false));
-                let _ = set_comp_prop(component, "HevcNominalRange", AMFVariantStruct::from_i64(0));
+                let _ = set_comp_prop(component, "HevcInputFullRangeColor", AMFVariantStruct::from_bool(full_range));
+                let _ = set_comp_prop(component, "HevcNominalRange", AMFVariantStruct::from_i64(i64::from(full_range)));
                 let _ = set_comp_prop(component, "HevcQueryTimeout", AMFVariantStruct::from_i64(50));
             }
             VideoCodec::Av1 => {
                 // VideoEncoderAV1.h enums: USAGE_ULTRA_LOW_LATENCY=2 (note flipped vs AVC/HEVC!),
-                // LATENCY_MODE_LOWEST_LATENCY=3, QUALITY_PRESET_SPEED=100,
+                // LATENCY_MODE_LOWEST_LATENCY=3, QUALITY_PRESET_BALANCED=70, QUALITY_PRESET_SPEED=100,
                 // RATE_CONTROL_PEAK_CONSTRAINED_VBR=2, HEADER_INSERTION_KEY_FRAME_ALIGNED=2
                 let _ = set_comp_prop(component, "Av1Usage", AMFVariantStruct::from_i64(2));
                 let _ = set_comp_prop(component, "Av1EncodingLatencyMode", AMFVariantStruct::from_i64(3));
-                let _ = set_comp_prop(component, "Av1QualityPreset", AMFVariantStruct::from_i64(100));
+                let _ = set_comp_prop(
+                    component,
+                    "Av1QualityPreset",
+                    AMFVariantStruct::from_i64(if use_balanced { 70 } else { 100 }),
+                );
                 let _ = set_comp_prop(component, "Av1Profile", AMFVariantStruct::from_i64(1));
                 let _ = set_comp_prop(
                     component,
@@ -933,8 +954,8 @@ impl AmfEncoder {
                 let _ = set_comp_prop(component, "Av1GOPSize", AMFVariantStruct::from_i64(0));
                 let _ = set_comp_prop(component, "Av1HeaderInsertionMode", AMFVariantStruct::from_i64(2));
                 let _ = set_comp_prop(component, "Av1ScreenContentTools", AMFVariantStruct::from_bool(true));
-                let _ = set_comp_prop(component, "Av1InputFullRangeColor", AMFVariantStruct::from_bool(false));
-                let _ = set_comp_prop(component, "Av1NominalRange", AMFVariantStruct::from_bool(false));
+                let _ = set_comp_prop(component, "Av1InputFullRangeColor", AMFVariantStruct::from_bool(full_range));
+                let _ = set_comp_prop(component, "Av1NominalRange", AMFVariantStruct::from_bool(full_range));
                 let _ = set_comp_prop(component, "Av1QueryTimeout", AMFVariantStruct::from_i64(50));
             }
         }

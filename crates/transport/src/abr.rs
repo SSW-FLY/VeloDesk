@@ -181,9 +181,12 @@ impl AbrController {
         self.current_fec_ratio = self.fec_policy.ratio_for_loss_permille(fb.loss_permille);
 
         // 2. AIMD bitrate control with 300ms decrease cooldown.
-        //    High-bitrate 4K frames naturally span a few ms on the wire, so allow a slightly higher
-        //    delay gradient tolerance before cutting, and ramp faster (+10%) on clean LAN/P2P links.
-        let severe_congestion = fb.delay_gradient_ms >= 15 || fb.loss_permille >= 30;
+        //    Distinguish true queueing congestion (delay gradient rising or severe loss) from
+        //    non-congestive Wi-Fi/WAN random loss (zero queueing gradient -> let adaptive FEC
+        //    repair loss while holding bitrate steady instead of crushing 4K clarity).
+        let severe_congestion = fb.delay_gradient_ms >= 15
+            || fb.loss_permille >= 80
+            || (fb.loss_permille >= 30 && fb.delay_gradient_ms >= 6);
         let mild_signal = fb.delay_gradient_ms >= 6 || fb.loss_permille >= 10;
 
         if severe_congestion {
@@ -193,10 +196,23 @@ impl AbrController {
                 self.current_bps = reduced.max(self.cfg.min_bps);
             }
         } else if !mild_signal {
-            let rate = if self.current_bps >= 8_000_000 { 0.10 } else { 0.06 };
-            let bump = ((self.current_bps as f64) * rate) as u32;
-            let next = self.current_bps.saturating_add(bump.max(350_000));
-            self.current_bps = next.min(self.cfg.max_bps);
+            // Application-limited climb guard: never inflate target_bps to 100+ Mbps on a static
+            // or lightly-loaded desktop (recv_bps << current_bps), otherwise the first sudden scroll
+            // would emit a massive burst that overflows the link queue.
+            let recv_bps = fb.recv_bps as u64;
+            let cur_bps = self.current_bps as u64;
+            let app_limited = recv_bps.saturating_mul(100) < cur_bps.saturating_mul(55);
+            if !app_limited {
+                let rate = if self.current_bps >= 8_000_000 { 0.10 } else { 0.06 };
+                let bump = ((self.current_bps as f64) * rate) as u32;
+                let throughput_cap = recv_bps
+                    .saturating_mul(3)
+                    .saturating_div(2)
+                    .max(self.cfg.initial_bps as u64)
+                    .min(self.cfg.max_bps as u64) as u32;
+                let next = self.current_bps.saturating_add(bump.max(350_000));
+                self.current_bps = next.min(throughput_cap).min(self.cfg.max_bps);
+            }
         }
 
         self.recompute_fps_and_drs();

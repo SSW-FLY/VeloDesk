@@ -50,6 +50,9 @@ typedef struct {
     uint16_t width;
     uint16_t height;
     bool is_hevc;
+    bool full_range;
+    uint32_t base_bitrate_bps;
+    bool refinement_boost_active;
     double start_time_sec;
     double last_pts_sec;
     bool has_pts;
@@ -69,7 +72,7 @@ typedef struct {
     CFMutableArrayRef pending_ltr_acks;
 } VdVtEncoder;
 
-static void vt_apply_rate_limits(VTCompressionSessionRef session, uint32_t bitrate_bps) {
+static void vt_apply_rate_limits_ex(VTCompressionSessionRef session, uint32_t bitrate_bps, uint32_t cap_num, uint32_t cap_den) {
     int32_t br = (int32_t)bitrate_bps;
     CFNumberRef br_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &br);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, br_num);
@@ -78,7 +81,7 @@ static void vt_apply_rate_limits(VTCompressionSessionRef session, uint32_t bitra
     // AverageBitRate alone is a long-term target: on dense screen content (scrolling text) the
     // hardware encoder overshot it ~4x (measured on M4: 50 Mbps at a 12 Mbps target), flooding the
     // link. A hard cap of 1.5x the target per 1s window holds it near target (~16 Mbps).
-    int64_t bytes_per_window = ((int64_t)bitrate_bps / 8) * 3 / 2;
+    int64_t bytes_per_window = ((int64_t)bitrate_bps / 8) * (int64_t)cap_num / (int64_t)cap_den;
     double window_sec = 1.0;
     CFNumberRef bytes_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &bytes_per_window);
     CFNumberRef sec_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &window_sec);
@@ -88,6 +91,10 @@ static void vt_apply_rate_limits(VTCompressionSessionRef session, uint32_t bitra
     CFRelease(limits);
     CFRelease(bytes_num);
     CFRelease(sec_num);
+}
+
+static void vt_apply_rate_limits(VTCompressionSessionRef session, uint32_t bitrate_bps) {
+    vt_apply_rate_limits_ex(session, bitrate_bps, 3, 2);
 }
 
 static void vt_encode_output_cb(
@@ -199,13 +206,16 @@ void *vd_vt_encoder_create(
     uint8_t fps,
     bool use_hevc,
     uint8_t chroma_mode,
-    bool loss_resilient
+    bool loss_resilient,
+    bool full_range
 ) {
     VdVtEncoder *enc = (VdVtEncoder *)calloc(1, sizeof(VdVtEncoder));
     if (!enc) return NULL;
     enc->width = width;
     enc->height = height;
     enc->is_hevc = use_hevc;
+    enc->full_range = full_range;
+    enc->base_bitrate_bps = bitrate_bps;
     pthread_mutex_init(&enc->mu, NULL);
     pthread_cond_init(&enc->cv, NULL);
 
@@ -224,13 +234,37 @@ void *vd_vt_encoder_create(
         }
     }
 
+    // Request matching internal pixel format when full-range or 4:2:2 10-bit is enabled so BGRA
+    // inputs convert cleanly to the target range/subsampling and stamp matching VUI flags.
+    CFMutableDictionaryRef src_attrs = NULL;
+    if (full_range || chroma_mode == 4) {
+        int32_t src_pf = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        if (chroma_mode == 4 && use_hevc) {
+            src_pf = full_range
+                ? kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+                : kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange;
+        } else if (chroma_mode == 3 && use_hevc) {
+            src_pf = full_range
+                ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+                : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+        } else if (full_range) {
+            src_pf = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+        }
+        src_attrs = CFDictionaryCreateMutable(
+            kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+        );
+        CFNumberRef pf_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &src_pf);
+        CFDictionarySetValue(src_attrs, kCVPixelBufferPixelFormatTypeKey, pf_num);
+        CFRelease(pf_num);
+    }
+
     OSStatus st = VTCompressionSessionCreate(
         kCFAllocatorDefault,
         (int32_t)width,
         (int32_t)height,
         codec,
         spec,
-        NULL,
+        src_attrs,
         NULL,
         vt_encode_output_cb,
         enc,
@@ -248,7 +282,7 @@ void *vd_vt_encoder_create(
             (int32_t)height,
             codec,
             spec,
-            NULL,
+            src_attrs,
             NULL,
             vt_encode_output_cb,
             enc,
@@ -256,6 +290,7 @@ void *vd_vt_encoder_create(
         );
     }
     CFRelease(spec);
+    if (src_attrs) CFRelease(src_attrs);
 
     if (st != noErr || !enc->session) {
         pthread_cond_destroy(&enc->cv);
@@ -268,17 +303,68 @@ void *vd_vt_encoder_create(
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     if (@available(macOS 11.0, *)) {
-        VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
+        // Only prioritize speed over quality when low-latency rate control is active or when
+        // exceeding 4K@60fps pixel rate; normal 1080p/2K/4K@60fps gets sharper text encoding.
+        uint64_t pixel_rate = (uint64_t)width * (uint64_t)height * (uint64_t)(fps > 0 ? fps : 60);
+        bool prioritize_speed = loss_resilient || (pixel_rate > (uint64_t)3840 * 2160 * 60);
+        VTSessionSetProperty(
+            enc->session,
+            kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+            prioritize_speed ? kCFBooleanTrue : kCFBooleanFalse
+        );
     }
 
-    // Optional HEVC high-chroma (chroma_mode == 2) or Main10 (chroma_mode == 3) profile selection.
-    // VideoToolbox has no hardware HEVC 4:4:4 encoder (only 4:2:2 10-bit, which the protocol and
-    // most Windows decoders do not handle), so 4:4:4 requests are encoded as 4:2:0 and reported so.
+    // Explicit BT.709 color VUI so macOS -> Windows cross-platform colors match accurately.
+    VTSessionSetProperty(
+        enc->session,
+        kVTCompressionPropertyKey_ColorPrimaries,
+        kCVImageBufferColorPrimaries_ITU_R_709_2
+    );
+    VTSessionSetProperty(
+        enc->session,
+        kVTCompressionPropertyKey_TransferFunction,
+        kCVImageBufferTransferFunction_ITU_R_709_2
+    );
+    VTSessionSetProperty(
+        enc->session,
+        kVTCompressionPropertyKey_YCbCrMatrix,
+        kCVImageBufferYCbCrMatrix_ITU_R_709_2
+    );
+
+    // Optional HEVC Main10 (chroma_mode == 3) or Main 4:2:2 10-bit (chroma_mode == 4, Apple Silicon).
+    // VideoToolbox has no hardware HEVC 4:4:4 encoder, so 4:4:4 requests map to 4:2:0 in Rust.
     if (use_hevc) {
-        if (chroma_mode == 3) {
-            VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main10_AutoLevel);
+        OSStatus prof_st = noErr;
+        if (chroma_mode == 4) {
+            if (@available(macOS 12.3, *)) {
+                prof_st = VTSessionSetProperty(
+                    enc->session,
+                    kVTCompressionPropertyKey_ProfileLevel,
+                    kVTProfileLevel_HEVC_Main42210_AutoLevel
+                );
+            } else {
+                prof_st = -1;
+            }
+        } else if (chroma_mode == 3) {
+            prof_st = VTSessionSetProperty(
+                enc->session,
+                kVTCompressionPropertyKey_ProfileLevel,
+                kVTProfileLevel_HEVC_Main10_AutoLevel
+            );
         } else {
-            VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
+            prof_st = VTSessionSetProperty(
+                enc->session,
+                kVTCompressionPropertyKey_ProfileLevel,
+                kVTProfileLevel_HEVC_Main_AutoLevel
+            );
+        }
+        if (prof_st != noErr && (chroma_mode == 3 || chroma_mode == 4)) {
+            VTCompressionSessionInvalidate(enc->session);
+            CFRelease(enc->session);
+            pthread_cond_destroy(&enc->cv);
+            pthread_mutex_destroy(&enc->mu);
+            free(enc);
+            return NULL;
         }
     }
 
@@ -313,6 +399,8 @@ void *vd_vt_encoder_create(
 void vd_vt_encoder_set_bitrate(void *raw_enc, uint32_t bitrate_bps) {
     if (!raw_enc) return;
     VdVtEncoder *enc = (VdVtEncoder *)raw_enc;
+    enc->base_bitrate_bps = bitrate_bps;
+    enc->refinement_boost_active = false;
     vt_apply_rate_limits(enc->session, bitrate_bps);
 }
 
@@ -339,6 +427,7 @@ bool vd_vt_encoder_encode_pixelbuffer(
     void *raw_pb,
     bool force_keyframe,
     bool force_ltr_refresh,
+    bool is_refinement,
     const uint8_t **out_ptr,
     size_t *out_len,
     bool *out_is_keyframe,
@@ -347,6 +436,19 @@ bool vd_vt_encoder_encode_pixelbuffer(
     if (!raw_enc || !raw_pb || !out_ptr || !out_len || !out_is_keyframe || !out_ltr_token) return false;
     VdVtEncoder *enc = (VdVtEncoder *)raw_enc;
     CVPixelBufferRef pb = (CVPixelBufferRef)raw_pb;
+
+    // Static refinement frame: temporarily lift DataRateLimits and raise target bitrate headroom
+    // so residual text edges sharpen cleanly; restore steady limits on the next motion frame.
+    if (is_refinement && !force_keyframe && !force_ltr_refresh) {
+        uint64_t boosted = (uint64_t)enc->base_bitrate_bps * 3;
+        if (boosted < 32000000ULL) boosted = 32000000ULL;
+        if (boosted > 150000000ULL) boosted = 150000000ULL;
+        vt_apply_rate_limits_ex(enc->session, (uint32_t)boosted, 5, 2);
+        enc->refinement_boost_active = true;
+    } else if (enc->refinement_boost_active) {
+        vt_apply_rate_limits(enc->session, enc->base_bitrate_bps);
+        enc->refinement_boost_active = false;
+    }
 
     CFMutableDictionaryRef props = CFDictionaryCreateMutable(
         kCFAllocatorDefault, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
@@ -424,6 +526,7 @@ bool vd_vt_encoder_encode_bgra(
     uint32_t stride,
     bool force_keyframe,
     bool force_ltr_refresh,
+    bool is_refinement,
     const uint8_t **out_ptr,
     size_t *out_len,
     bool *out_is_keyframe,
@@ -452,6 +555,7 @@ bool vd_vt_encoder_encode_bgra(
         (void *)pb,
         force_keyframe,
         force_ltr_refresh,
+        is_refinement,
         out_ptr,
         out_len,
         out_is_keyframe,
@@ -549,6 +653,60 @@ void *vd_vt_create_test_p010_iosurface(uint16_t width, uint16_t height) {
     return (void *)pb;
 }
 
+/// Helper for P010 color-accuracy tests: creates a solid 10-bit P010 IOSurface with exact (y10, u10, v10).
+void *vd_vt_create_test_p010_solid_iosurface(
+    uint16_t width,
+    uint16_t height,
+    uint16_t y10,
+    uint16_t u10,
+    uint16_t v10,
+    bool full_range
+) {
+    CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+    );
+    CFMutableDictionaryRef io_props = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+    );
+    CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, io_props);
+    CFRelease(io_props);
+    CFDictionarySetValue(attrs, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
+
+    OSType pf = full_range
+        ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    CVPixelBufferRef pb = NULL;
+    CVReturn cr = CVPixelBufferCreate(kCFAllocatorDefault, width, height, pf, attrs, &pb);
+    CFRelease(attrs);
+    if (cr != kCVReturnSuccess || !pb) return NULL;
+
+    CVPixelBufferLockBaseAddress(pb, 0);
+    uint16_t *y_plane = (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    size_t y_stride_u16 = CVPixelBufferGetBytesPerRowOfPlane(pb, 0) / 2;
+    uint16_t *uv_plane = (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t uv_stride_u16 = CVPixelBufferGetBytesPerRowOfPlane(pb, 1) / 2;
+    size_t uv_h = CVPixelBufferGetHeightOfPlane(pb, 1);
+    uint16_t y_word = (uint16_t)((y10 & 0x3FFu) << 6);
+    uint16_t u_word = (uint16_t)((u10 & 0x3FFu) << 6);
+    uint16_t v_word = (uint16_t)((v10 & 0x3FFu) << 6);
+    if (y_plane && uv_plane) {
+        for (size_t y = 0; y < height; y++) {
+            for (size_t x = 0; x < width; x++) {
+                y_plane[y * y_stride_u16 + x] = y_word;
+            }
+        }
+        size_t uv_pairs = (width + 1) / 2;
+        for (size_t y = 0; y < uv_h; y++) {
+            for (size_t x = 0; x < uv_pairs; x++) {
+                uv_plane[y * uv_stride_u16 + x * 2 + 0] = u_word;
+                uv_plane[y * uv_stride_u16 + x * 2 + 1] = v_word;
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return (void *)pb;
+}
+
 void vd_vt_encoder_destroy(void *raw_enc) {
     if (!raw_enc) return;
     VdVtEncoder *enc = (VdVtEncoder *)raw_enc;
@@ -574,6 +732,7 @@ typedef struct {
     uint16_t out_width;
     uint16_t out_height;
     uint8_t out_pix_fmt; // 0 = BGRA, 1 = NV12, 2 = P010
+    bool out_full_range;
     VdByteBuf vps;
     VdByteBuf sps;
     VdByteBuf pps;
@@ -620,6 +779,11 @@ static void vt_decode_output_cb(
         dec->out_width = (uint16_t)w;
         dec->out_height = (uint16_t)h;
         OSType pf = CVPixelBufferGetPixelFormatType(imageBuffer);
+        dec->out_full_range = (
+            pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+            pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
+            pf == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+        );
         if (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
             pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
             pf == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange ||
@@ -634,6 +798,12 @@ static void vt_decode_output_cb(
         return;
     }
 
+    OSType cpu_pf = CVPixelBufferGetPixelFormatType(imageBuffer);
+    dec->out_full_range = (
+        cpu_pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+        cpu_pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
+        cpu_pf == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+    );
     CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
 
     buf_reset(&dec->bgra_out);
@@ -689,9 +859,18 @@ static bool vt_decoder_ensure_session(VdVtDecoder *dec) {
     }
     if (st != noErr || !fmt) return false;
 
-    // Choose Metal-native uncompressed IOSurface pixel format matching the bitstream's bit depth & chroma:
-    // Inspect ISO 14496-15 hvcC atom (byte 16 = chromaFormat, byte 17 = bitDepthLumaMinus8) for HEVC.
-    int32_t pix_fmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    // Choose Metal-native uncompressed IOSurface pixel format matching the bitstream's bit depth,
+    // chroma subsampling, AND full-vs-studio range so 0..255 streams are never crushed to 16..235.
+    bool full_range = false;
+    CFTypeRef fr_ext = CMFormatDescriptionGetExtension(
+        fmt, kCMFormatDescriptionExtension_FullRangeVideo
+    );
+    if (fr_ext && CFGetTypeID(fr_ext) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)fr_ext)) {
+        full_range = true;
+    }
+    int32_t pix_fmt = full_range
+        ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     if (dec->zero_copy_mode && dec->is_hevc) {
         CFDictionaryRef atoms = (CFDictionaryRef)CMFormatDescriptionGetExtension(
             fmt, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms
@@ -705,9 +884,15 @@ static bool vt_decoder_ensure_session(VdVtDecoder *dec) {
             if (chroma_fmt == 3) {
                 pix_fmt = kCVPixelFormatType_32BGRA;  // Preserve full 4:4:4 chroma for Metal!
             } else if (bit_depth_m8 >= 2 || profile_idc == 2) {
-                pix_fmt = (chroma_fmt == 2)
-                    ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
-                    : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+                if (chroma_fmt == 2) {
+                    pix_fmt = full_range
+                        ? kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+                        : kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange;
+                } else {
+                    pix_fmt = full_range
+                        ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+                        : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+                }
             }
         }
     }
@@ -917,15 +1102,17 @@ bool vd_vt_decoder_decode_annexb(
     const uint8_t **out_bgra,
     size_t *out_len,
     uint16_t *out_w,
-    uint16_t *out_h
+    uint16_t *out_h,
+    bool *out_full_range
 ) {
-    if (!raw_dec || !out_bgra || !out_len || !out_w || !out_h) return false;
+    if (!raw_dec || !out_bgra || !out_len || !out_w || !out_h || !out_full_range) return false;
     VdVtDecoder *dec = (VdVtDecoder *)raw_dec;
     if (!vt_decoder_decode_core(dec, bitstream, len, false)) return false;
     *out_bgra = dec->bgra_out.data;
     *out_len = dec->bgra_out.len;
     *out_w = dec->out_width;
     *out_h = dec->out_height;
+    *out_full_range = dec->out_full_range;
     return true;
 }
 
@@ -936,9 +1123,10 @@ bool vd_vt_decoder_decode_zero_copy(
     void **out_pb,
     uint16_t *out_w,
     uint16_t *out_h,
-    uint8_t *out_pix_fmt
+    uint8_t *out_pix_fmt,
+    bool *out_full_range
 ) {
-    if (!raw_dec || !out_pb || !out_w || !out_h || !out_pix_fmt) return false;
+    if (!raw_dec || !out_pb || !out_w || !out_h || !out_pix_fmt || !out_full_range) return false;
     VdVtDecoder *dec = (VdVtDecoder *)raw_dec;
     if (!vt_decoder_decode_core(dec, bitstream, len, true) || !dec->out_pb) return false;
     *out_pb = (void *)dec->out_pb;
@@ -946,6 +1134,7 @@ bool vd_vt_decoder_decode_zero_copy(
     *out_w = dec->out_width;
     *out_h = dec->out_height;
     *out_pix_fmt = dec->out_pix_fmt;
+    *out_full_range = dec->out_full_range;
     return true;
 }
 

@@ -1454,6 +1454,7 @@ impl WindowsMfDecoder {
             } else {
                 DecodedPixelFormat::Nv12
             },
+            full_range: false,
             data: Bytes::new(),
             surface: DecodedSurface::WinD3d11(WinDecodedD3d11Texture {
                 device: dev,
@@ -1578,6 +1579,7 @@ impl WindowsMfDecoder {
                             height: self.height,
                             stride: self.width as u32,
                             format: DecodedPixelFormat::Nv12,
+                            full_range: false,
                             surface: DecodedSurface::Cpu(packed.clone()),
                             data: packed,
                         });

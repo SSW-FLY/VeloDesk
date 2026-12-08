@@ -25,10 +25,10 @@ typedef struct {
 } VdDirtyRect;
 
 // Zero-copy callback: transfers a `CFRetain`ed `CVPixelBufferRef` directly to Rust/VideoToolbox!
-// `is_nv12`: true for kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, false for 32BGRA.
+// `fmt_code`: 0 = BGRA8, 1 = NV12 (8-bit), 2 = P010 (10-bit).
 typedef void (*VdPixelBufferCallback)(
     void *retained_pixel_buffer,
-    bool is_nv12,
+    uint8_t fmt_code,
     uint32_t stride,
     uint16_t width,
     uint16_t height,
@@ -37,6 +37,8 @@ typedef void (*VdPixelBufferCallback)(
     uint32_t dirty_count,
     void *user_ctx
 );
+
+typedef void (*VdCaptureStopCallback)(void *user_ctx);
 
 void vd_mac_pixelbuffer_retain(void *pb) {
     if (pb) {
@@ -95,8 +97,120 @@ uint32_t vd_mac_enumerate_displays(VdDisplayInfo *out_list, uint32_t max_count) 
     return written;
 }
 
+/// Reads the current system cursor RGBA bitmap + hotspot when AppKit is active.
+/// Returns false cleanly in headless/CLI contexts where `NSApp` is unavailable.
+bool vd_mac_capture_cursor(
+    uint8_t *out_rgba,
+    size_t rgba_cap,
+    uint16_t *out_w,
+    uint16_t *out_h,
+    uint16_t *out_hx,
+    uint16_t *out_hy,
+    bool *out_visible
+) {
+    if (!out_rgba || !out_w || !out_h || !out_hx || !out_hy || !out_visible) {
+        return false;
+    }
+    if (!NSApp) {
+        return false;
+    }
+    @autoreleasepool {
+        @try {
+            *out_visible = CGCursorIsVisible() ? true : false;
+            if (!*out_visible) {
+                *out_w = 0;
+                *out_h = 0;
+                *out_hx = 0;
+                *out_hy = 0;
+                return true;
+            }
+            NSCursor *cursor = [NSCursor currentSystemCursor];
+            if (!cursor) {
+                return false;
+            }
+            NSImage *img = [cursor image];
+            if (!img) {
+                return false;
+            }
+            NSSize ptSize = [img size];
+            if (ptSize.width <= 0.0 || ptSize.height <= 0.0) {
+                return false;
+            }
+            NSRect rect = NSMakeRect(0, 0, ptSize.width, ptSize.height);
+            CGImageRef cgImg = [img CGImageForProposedRect:&rect context:nil hints:nil];
+            if (!cgImg) {
+                return false;
+            }
+            size_t pw = CGImageGetWidth(cgImg);
+            size_t ph = CGImageGetHeight(cgImg);
+            if (pw == 0 || ph == 0 || pw > 128 || ph > 128) {
+                return false;
+            }
+            size_t needed = pw * ph * 4;
+            if (needed > rgba_cap) {
+                return false;
+            }
+            memset(out_rgba, 0, needed);
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            if (!cs) {
+                return false;
+            }
+            // Render into premultiplied RGBA8, then un-premultiply into non-premultiplied RGBA8
+            // expected by `CursorUpdate` across both macOS and Windows viewers.
+            CGContextRef ctx = CGBitmapContextCreate(
+                out_rgba,
+                pw,
+                ph,
+                8,
+                pw * 4,
+                cs,
+                kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+            );
+            CGColorSpaceRelease(cs);
+            if (!ctx) {
+                return false;
+            }
+            CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)pw, (CGFloat)ph), cgImg);
+            CGContextRelease(ctx);
+
+            for (size_t i = 0; i < pw * ph; i++) {
+                uint8_t a = out_rgba[i * 4 + 3];
+                if (a > 0 && a < 255) {
+                    out_rgba[i * 4 + 0] = (uint8_t)(((uint32_t)out_rgba[i * 4 + 0] * 255 + a / 2) / a);
+                    out_rgba[i * 4 + 1] = (uint8_t)(((uint32_t)out_rgba[i * 4 + 1] * 255 + a / 2) / a);
+                    out_rgba[i * 4 + 2] = (uint8_t)(((uint32_t)out_rgba[i * 4 + 2] * 255 + a / 2) / a);
+                }
+            }
+
+            NSPoint hot = [cursor hotSpot];
+            double sx = (double)pw / ptSize.width;
+            double sy = (double)ph / ptSize.height;
+            double hx = hot.x * sx;
+            double hy = hot.y * sy;
+            if (hx < 0.0) hx = 0.0;
+            if (hy < 0.0) hy = 0.0;
+            if (hx >= (double)pw) hx = (double)(pw - 1);
+            if (hy >= (double)ph) hy = (double)(ph - 1);
+
+            *out_w = (uint16_t)pw;
+            *out_h = (uint16_t)ph;
+            *out_hx = (uint16_t)hx;
+            *out_hy = (uint16_t)hy;
+            return true;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return false;
+        }
+    }
+}
+
+bool vd_mac_cursor_capture_available(void) {
+    return NSApp != nil;
+}
+
 @interface VdStreamDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (nonatomic, assign) VdPixelBufferCallback callback;
+@property (nonatomic, assign) VdCaptureStopCallback onStop;
 @property (nonatomic, assign) void *userCtx;
 @end
 
@@ -223,6 +337,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)stream;
     (void)error;
+    if (self.onStop) {
+        self.onStop(self.userCtx);
+    }
 }
 
 @end
@@ -239,9 +356,11 @@ void *vd_mac_capture_start(
     uint8_t target_fps,
     bool show_cursor,
     uint8_t pixel_format_mode,
+    bool full_range,
     uint16_t max_width,
     uint16_t max_height,
     VdPixelBufferCallback callback,
+    VdCaptureStopCallback on_stop,
     void *user_ctx
 ) {
     if (!callback) {
@@ -306,20 +425,26 @@ void *vd_mac_capture_start(
     cfg.height = height;
     // Native hardware NV12 / 10-bit P010 / BGRA8 IOSurface skips GPU->CPU readback!
     if (pixel_format_mode == 2) {
-        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+        cfg.pixelFormat = full_range
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
     } else if (pixel_format_mode == 1) {
-        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        cfg.pixelFormat = full_range
+            ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     } else {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     }
     cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
-    cfg.showsCursor = show_cursor ? YES : NO;
+    // Only hide the OS cursor in captured pixels when AppKit hardware cursor extraction is live.
+    cfg.showsCursor = (show_cursor || !vd_mac_cursor_capture_available()) ? YES : NO;
     cfg.queueDepth = 3; // Headroom for 120Hz ProMotion without stalling display pipeline
     uint8_t fps = target_fps > 0 ? target_fps : 60;
     cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
 
     VdStreamDelegate *delegate = [[VdStreamDelegate alloc] init];
     delegate.callback = callback;
+    delegate.onStop = on_stop;
     delegate.userCtx = user_ctx;
 
     SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:delegate];
@@ -387,6 +512,10 @@ void vd_mac_capture_stop(void *raw_handle) {
             dispatch_semaphore_signal(sem);
         }];
         dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    }
+    if (handle->delegate) {
+        handle->delegate.callback = NULL;
+        handle->delegate.onStop = NULL;
     }
     handle->stream = nil;
     handle->config = nil;

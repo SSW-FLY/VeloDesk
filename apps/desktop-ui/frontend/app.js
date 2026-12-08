@@ -10,6 +10,9 @@ let glState = null;
 let nativeRendererActive = false;
 let nativeInputActive = false;
 let casEnabled = true;
+let scalingMode = "fit";
+let vsyncSmooth = false;
+let viewportResizeTimer = null;
 let chromaMode = "yuv420";
 let chromaPendingUntil = 0;
 let lastDisplaysSig = "";
@@ -35,20 +38,33 @@ function initWebGL(canvas) {
       gl_Position = vec4(a_pos, 0.0, 1.0);
     }`;
 
-  // Hardware BT.709 video-range NV12 (R8 luma + RG8 interleaved chroma) -> crisp RGB on GPU
+  // Hardware BT.709 NV12 (Studio or Full Range) -> crisp RGB on GPU
   const fsNv12Src = `#version 300 es
     precision highp float;
     uniform sampler2D u_texY;
     uniform sampler2D u_texUV;
+    uniform float u_fullRange;
     in vec2 v_uv;
     out vec4 outColor;
     void main() {
-      float y = (texture(u_texY, v_uv).r - 0.0627451) * 1.16438356;
+      float yRaw = texture(u_texY, v_uv).r;
       vec2 uv = texture(u_texUV, v_uv).rg - vec2(0.5019608);
-      float r = y + 1.79274107 * uv.y;
-      float g = y - 0.21324861 * uv.x - 0.53290933 * uv.y;
-      float b = y + 2.11240179 * uv.x;
-      outColor = vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
+      vec3 rgb;
+      if (u_fullRange > 0.5) {
+        rgb = vec3(
+          yRaw + 1.5748 * uv.y,
+          yRaw - 0.187324 * uv.x - 0.468124 * uv.y,
+          yRaw + 1.8556 * uv.x
+        );
+      } else {
+        float y = (yRaw - 0.0627451) * 1.16438356;
+        rgb = vec3(
+          y + 1.79274107 * uv.y,
+          y - 0.21324861 * uv.x - 0.53290933 * uv.y,
+          y + 2.11240179 * uv.x
+        );
+      }
+      outColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
     }`;
 
   // Fallback BGRA -> RGBA swizzle
@@ -104,12 +120,15 @@ function initWebGL(canvas) {
   bindQuad(progNv12);
   gl.uniform1i(gl.getUniformLocation(progNv12, "u_texY"), 0);
   gl.uniform1i(gl.getUniformLocation(progNv12, "u_texUV"), 1);
+  const fullRangeLoc = gl.getUniformLocation(progNv12, "u_fullRange");
+  gl.uniform1f(fullRangeLoc, 0.0);
 
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
   glState = {
     progNv12,
     progBgra,
+    fullRangeLoc,
     texY: makeTex(),
     texUV: makeTex(),
     texBgra: makeTex(),
@@ -126,7 +145,9 @@ function renderBgraFrame(rawBytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const w = view.getUint16(0, false);
   const h = view.getUint16(2, false);
-  const fmt = bytes[4]; // 0 = BGRA, 1 = NV12
+  const fmtRaw = bytes[4];
+  const fullRange = (fmtRaw & 0x80) !== 0;
+  const fmt = fmtRaw & 0x7f; // 0 = BGRA, 1 = NV12
   const pixels = bytes.subarray(5);
 
   const canvas = $("remote-canvas");
@@ -152,6 +173,7 @@ function renderBgraFrame(rawBytes) {
     const uvPlane = pixels.subarray(yLen, yLen + uvLen);
 
     gl.useProgram(st.progNv12);
+    gl.uniform1f(st.fullRangeLoc, fullRange ? 1.0 : 0.0);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, st.texY);
     if (resized) {
@@ -511,16 +533,22 @@ $("connect-form").addEventListener("submit", async (ev) => {
       $("remote-canvas").focus();
     }
     casEnabled = true;
+    scalingMode = "fit";
+    vsyncSmooth = false;
     chromaMode = "yuv420";
     lastDisplaysSig = "";
     $("hud-display-select").classList.add("hidden");
     $("hud-display-select").innerHTML = "";
     chromaPendingUntil = 0;
     updateCasButton();
+    updateScaleButton();
+    updateVsyncButton();
     updateChromaButton();
     if (nativeRendererActive) {
       invoke("set_cas_sharpness", { sharpness: 0.45 });
+      invoke("set_vsync_smooth", { smooth: false });
     }
+    sendViewportUpdate();
     wakeHud();
 
     telemetryTimer = setInterval(async () => {
@@ -550,9 +578,11 @@ $("connect-form").addEventListener("submit", async (ev) => {
           const actualKey =
             reportedChroma === "4:4:4"
               ? "yuv444"
-              : reportedChroma === "10-bit"
-                ? "p010"
-                : "yuv420";
+              : reportedChroma === "4:2:2 10b"
+                ? "yuv422_10"
+                : reportedChroma === "10-bit"
+                  ? "p010"
+                  : "yuv420";
           if (actualKey !== chromaMode) {
             chromaMode = actualKey;
             updateChromaButton();
@@ -581,6 +611,8 @@ $("btn-disconnect").onclick = async () => {
   telemetryTimer = null;
   if (hudIdleTimer) clearTimeout(hudIdleTimer);
   hudIdleTimer = null;
+  if (viewportResizeTimer) clearTimeout(viewportResizeTimer);
+  viewportResizeTimer = null;
   await invoke("disconnect_remote");
   nativeRendererActive = false;
   nativeInputActive = false;
@@ -599,9 +631,49 @@ function updateCasButton() {
   btn.classList.toggle("active", casEnabled);
 }
 
+function updateScaleButton() {
+  const btn = $("btn-scale");
+  if (!btn) return;
+  const isFit = scalingMode === "fit";
+  btn.textContent = isFit ? "画面: 适配" : "画面: 原生";
+  btn.classList.toggle("active", isFit);
+}
+
+function updateVsyncButton() {
+  const btn = $("btn-vsync");
+  if (!btn) return;
+  btn.textContent = vsyncSmooth ? "平滑: 丝滑" : "平滑: 极速";
+  btn.classList.toggle("active", vsyncSmooth);
+}
+
+function sendViewportUpdate() {
+  if (!isViewportActive()) return;
+  const dpr = window.devicePixelRatio || 1;
+  const width = Math.max(320, Math.min(7680, Math.round(window.innerWidth * dpr)));
+  const height = Math.max(240, Math.min(4320, Math.round(window.innerHeight * dpr)));
+  const scaleFactorX100 = Math.max(100, Math.min(400, Math.round(dpr * 100)));
+  invoke("update_viewport", {
+    width,
+    height,
+    scaleFactorX100,
+    scalingMode,
+    maxFps: 120,
+  }).catch((e) => console.error(e));
+}
+
+function scheduleViewportUpdate() {
+  if (!isViewportActive()) return;
+  if (viewportResizeTimer) clearTimeout(viewportResizeTimer);
+  viewportResizeTimer = setTimeout(() => {
+    viewportResizeTimer = null;
+    sendViewportUpdate();
+  }, 300);
+}
+
 const CHROMA_CYCLE = [
   { key: "yuv420", label: "4:2:0", desc: "标准 4:2:0" },
   { key: "p010", label: "10-bit", desc: "10-bit P010 HDR/广色深" },
+  { key: "yuv422_10", label: "4:2:2 10b", desc: "4:2:2 10-bit 硬件高色度 (Apple Silicon)" },
   { key: "yuv444", label: "4:4:4", desc: "4:4:4 无损色度 (极清文本)" },
 ];
 
@@ -667,12 +739,28 @@ $("btn-chroma").onclick = async () => {
   }
 };
 
+$("btn-scale").onclick = () => {
+  scalingMode = scalingMode === "fit" ? "native" : "fit";
+  updateScaleButton();
+  sendViewportUpdate();
+  toast(scalingMode === "fit" ? "画面已切换：适配窗口 1:1 像素" : "画面已切换：原生分辨率");
+};
+
 $("btn-cas").onclick = () => {
   casEnabled = !casEnabled;
   updateCasButton();
   if (nativeRendererActive) {
     invoke("set_cas_sharpness", { sharpness: casEnabled ? 0.45 : 0.0 });
   }
+};
+
+$("btn-vsync").onclick = () => {
+  vsyncSmooth = !vsyncSmooth;
+  updateVsyncButton();
+  if (nativeRendererActive) {
+    invoke("set_vsync_smooth", { smooth: vsyncSmooth });
+  }
+  toast(vsyncSmooth ? "呈现模式：丝滑 VSync 帧步调" : "呈现模式：极速低延迟");
 };
 
 function syncHudBounds(visible) {
@@ -692,10 +780,30 @@ function syncHudBounds(visible) {
 }
 
 window.addEventListener("resize", () => {
-  if (isViewportActive() && nativeRendererActive) {
+  if (!isViewportActive()) return;
+  if (nativeRendererActive) {
     syncHudBounds(!$("hud-bar").classList.contains("idle"));
   }
+  scheduleViewportUpdate();
 });
+
+function watchDprChange() {
+  if (!window.matchMedia) return;
+  const mq = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+  const onChange = () => {
+    if (isViewportActive()) {
+      if (nativeRendererActive) {
+        syncHudBounds(!$("hud-bar").classList.contains("idle"));
+      }
+      scheduleViewportUpdate();
+    }
+    watchDprChange();
+  };
+  if (mq.addEventListener) {
+    mq.addEventListener("change", onChange, { once: true });
+  }
+}
+watchDprChange();
 
 $("btn-cad").onclick = () => {
   invoke("send_special_action", { action: "ctrl_alt_del" });
@@ -713,6 +821,12 @@ $("btn-fullscreen").onclick = () => {
 
 document.addEventListener("fullscreenchange", () => {
   $("btn-fullscreen").textContent = document.fullscreenElement ? "退出全屏" : "全屏";
+  if (isViewportActive()) {
+    if (nativeRendererActive) {
+      syncHudBounds(!$("hud-bar").classList.contains("idle"));
+    }
+    scheduleViewportUpdate();
+  }
 });
 
 // --- HUD Auto-Hide: 静止 3.5 秒后淡出，移动鼠标即恢复 ---

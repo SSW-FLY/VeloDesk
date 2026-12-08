@@ -18,6 +18,7 @@ extern "C" {
         use_hevc: bool,
         chroma_mode: u8,
         loss_resilient: bool,
+        full_range: bool,
     ) -> *mut c_void;
     fn vd_vt_encoder_set_bitrate(enc: *mut c_void, bitrate_bps: u32);
     fn vd_vt_encoder_ltr_enabled(enc: *mut c_void) -> bool;
@@ -27,6 +28,7 @@ extern "C" {
         raw_pb: *mut c_void,
         force_keyframe: bool,
         force_ltr_refresh: bool,
+        is_refinement: bool,
         out_ptr: *mut *const u8,
         out_len: *mut usize,
         out_is_keyframe: *mut bool,
@@ -38,6 +40,7 @@ extern "C" {
         stride: u32,
         force_keyframe: bool,
         force_ltr_refresh: bool,
+        is_refinement: bool,
         out_ptr: *mut *const u8,
         out_len: *mut usize,
         out_is_keyframe: *mut bool,
@@ -47,6 +50,14 @@ extern "C" {
 
     pub fn vd_vt_create_test_nv12_iosurface(width: u16, height: u16) -> *mut c_void;
     pub fn vd_vt_create_test_p010_iosurface(width: u16, height: u16) -> *mut c_void;
+    pub fn vd_vt_create_test_p010_solid_iosurface(
+        width: u16,
+        height: u16,
+        y10: u16,
+        u10: u16,
+        v10: u16,
+        full_range: bool,
+    ) -> *mut c_void;
 
     fn vd_vt_decoder_create(is_hevc: bool) -> *mut c_void;
     fn vd_vt_decoder_decode_annexb(
@@ -57,6 +68,7 @@ extern "C" {
         out_len: *mut usize,
         out_w: *mut u16,
         out_h: *mut u16,
+        out_full_range: *mut bool,
     ) -> bool;
     fn vd_vt_decoder_decode_zero_copy(
         dec: *mut c_void,
@@ -66,6 +78,7 @@ extern "C" {
         out_w: *mut u16,
         out_h: *mut u16,
         out_pix_fmt: *mut u8,
+        out_full_range: *mut bool,
     ) -> bool;
     fn vd_vt_decoder_destroy(dec: *mut c_void);
 }
@@ -101,6 +114,7 @@ impl MacVideoToolboxEncoder {
                 want_hevc,
                 chroma_mode,
                 cfg.loss_resilient,
+                cfg.full_range,
             )
         };
         if !handle.is_null() {
@@ -121,7 +135,7 @@ impl MacVideoToolboxEncoder {
                 ltr: unsafe { vd_vt_encoder_ltr_enabled(handle) },
             });
         }
-        // Fallback to standard 4:2:0 HEVC if 10-bit failed, then H.264.
+        // Fallback to standard 4:2:0 HEVC if 10-bit / 4:2:2 failed, then H.264.
         if want_hevc && effective_chroma != ChromaFormat::Yuv420 {
             let h = unsafe {
                 vd_vt_encoder_create(
@@ -132,6 +146,7 @@ impl MacVideoToolboxEncoder {
                     true,
                     1,
                     cfg.loss_resilient,
+                    cfg.full_range,
                 )
             };
             if !h.is_null() {
@@ -155,6 +170,7 @@ impl MacVideoToolboxEncoder {
                     false,
                     1,
                     cfg.loss_resilient,
+                    cfg.full_range,
                 )
             };
             if !h264_handle.is_null() {
@@ -184,6 +200,7 @@ impl MacVideoToolboxEncoder {
             EncodeRequest {
                 force_keyframe,
                 ltr_refresh: false,
+                is_refinement: false,
             },
         )
     }
@@ -200,6 +217,7 @@ impl MacVideoToolboxEncoder {
                 pb,
                 req.force_keyframe,
                 req.ltr_refresh,
+                req.is_refinement,
                 &mut out_ptr,
                 &mut out_len,
                 &mut is_keyframe,
@@ -228,6 +246,7 @@ impl MacVideoToolboxEncoder {
                 stride,
                 req.force_keyframe,
                 req.ltr_refresh,
+                req.is_refinement,
                 &mut out_ptr,
                 &mut out_len,
                 &mut is_keyframe,
@@ -282,6 +301,7 @@ impl VideoEncoder for MacVideoToolboxEncoder {
             EncodeRequest {
                 force_keyframe,
                 ltr_refresh: false,
+                is_refinement: false,
             },
         )
     }
@@ -298,6 +318,7 @@ impl VideoEncoder for MacVideoToolboxEncoder {
             EncodeRequest {
                 force_keyframe,
                 ltr_refresh: false,
+                is_refinement: false,
             },
         )
     }
@@ -365,6 +386,7 @@ impl VideoDecoder for MacVideoToolboxDecoder {
         let mut out_len: usize = 0;
         let mut out_w: u16 = 0;
         let mut out_h: u16 = 0;
+        let mut out_full_range = false;
 
         let ok = unsafe {
             vd_vt_decoder_decode_annexb(
@@ -375,6 +397,7 @@ impl VideoDecoder for MacVideoToolboxDecoder {
                 &mut out_len,
                 &mut out_w,
                 &mut out_h,
+                &mut out_full_range,
             )
         };
         if !ok || out_ptr.is_null() || out_len == 0 {
@@ -389,6 +412,7 @@ impl VideoDecoder for MacVideoToolboxDecoder {
             height: out_h,
             stride: out_w as u32,
             format: DecodedPixelFormat::Nv12,
+            full_range: out_full_range,
             surface: DecodedSurface::Cpu(data.clone()),
             data,
         })
@@ -399,6 +423,7 @@ impl VideoDecoder for MacVideoToolboxDecoder {
         let mut out_w: u16 = 0;
         let mut out_h: u16 = 0;
         let mut out_pix_fmt: u8 = 1;
+        let mut out_full_range = false;
 
         let ok = unsafe {
             vd_vt_decoder_decode_zero_copy(
@@ -409,6 +434,7 @@ impl VideoDecoder for MacVideoToolboxDecoder {
                 &mut out_w,
                 &mut out_h,
                 &mut out_pix_fmt,
+                &mut out_full_range,
             )
         };
         if !ok || out_pb.is_null() {
@@ -428,6 +454,7 @@ impl VideoDecoder for MacVideoToolboxDecoder {
             height: out_h,
             stride: out_w as u32,
             format,
+            full_range: out_full_range,
             data: Bytes::new(),
             surface: DecodedSurface::MacPixelBuffer(mac_pb),
         })
