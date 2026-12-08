@@ -24,9 +24,9 @@ mod tests {
     use bytes::Bytes;
     use tokio::net::UdpSocket;
     use velodesk_protocol::{
-        host_accept_handshake, CandidateKind, ChromaFormat, DeviceIdentity, DirtyRect,
-        FeedbackPacket, IceCandidate, InputEvent, PacketFlags, VideoCodec, VideoFramePayload,
-        ViewerHandshake,
+        host_accept_handshake, CandidateKind, ChromaFormat, ClipboardPayload, DeviceIdentity,
+        DirtyRect, FeedbackPacket, IceCandidate, InputEvent, PacketFlags, VideoCodec,
+        VideoFramePayload, ViewerHandshake,
     };
 
     use super::*;
@@ -323,5 +323,103 @@ mod tests {
             }
         }
         println!("Discovered VPN-safe LAN candidates: {:?}", cands);
+    }
+
+    #[test]
+    fn large_chunked_clipboard_recovers_dropped_chunks_via_ack_nack() {
+        let (mut sender, mut receiver) = make_paired_sessions();
+
+        // Generate ~30 KB of varied UTF-8 text (including Chinese) that compresses to > 10 UDP chunks.
+        let mut big_text = String::new();
+        for i in 0..800 {
+            big_text.push_str(&format!(
+                "Line {i:04}: 远程控制剪贴板同步测试 hash={:08x} payload={}\n",
+                (i as u32).wrapping_mul(2654435761u32),
+                (i * 97) % 10007
+            ));
+        }
+        let clip = ClipboardPayload::from_utf8_text(&big_text).unwrap();
+        assert!(clip.encode().len() > 5_000, "test payload should span multiple UDP chunks");
+
+        sender.enqueue_clipboard(&clip, 100).unwrap();
+        let initial = sender.drain_outbound(256, 100).unwrap();
+        assert!(initial.len() > 5);
+
+        // Drop chunks 1, 3, and the last chunk, and deliver the rest out of order!
+        let last_idx = initial.len() - 1;
+        let mut delivered = Vec::new();
+        for (i, (_, wire)) in initial.into_iter().enumerate() {
+            if i == 1 || i == 3 || i == last_idx {
+                continue;
+            }
+            delivered.push(wire);
+        }
+        delivered.reverse();
+
+        for wire in delivered {
+            let evs = receiver.on_datagram(&wire, 110).unwrap();
+            assert!(evs.is_empty(), "incomplete clipboard must not emit early");
+        }
+
+        // After 100ms tick, receiver requests missing chunks via ClipboardAck.
+        receiver.tick(220).unwrap();
+        let nacks = receiver.drain_outbound(16, 220).unwrap();
+        assert!(!nacks.is_empty());
+        for (_, wire) in nacks {
+            let _ = sender.on_datagram(&wire, 230).unwrap();
+        }
+
+        // Sender retransmits exact missing chunks -> receiver completes & decodes exact text!
+        let retransmits = sender.drain_outbound(32, 230).unwrap();
+        assert!(retransmits.len() >= 3);
+        let mut got_text = None;
+        for (_, wire) in retransmits {
+            for ev in receiver.on_datagram(&wire, 240).unwrap() {
+                if let SessionEvent::Clipboard(c) = ev {
+                    got_text = c.decode_utf8_text().unwrap();
+                }
+            }
+        }
+        assert_eq!(got_text.as_deref(), Some(big_text.as_str()));
+
+        // Deliver receiver's completion ACK -> sender clears pending retransmit state.
+        let complete_acks = receiver.drain_outbound(16, 240).unwrap();
+        for (_, wire) in complete_acks {
+            let _ = sender.on_datagram(&wire, 250).unwrap();
+        }
+        // Advancing time should not trigger any more clipboard retransmits.
+        sender.tick(1000).unwrap();
+        let extra = sender.drain_outbound(16, 1000).unwrap();
+        assert!(
+            extra.iter().all(|(p, _)| *p != Priority::P2Bulk),
+            "no clipboard retries should remain after completion ACK"
+        );
+    }
+
+    #[test]
+    fn small_single_packet_clipboard_recovers_when_first_packet_drops() {
+        let (mut sender, mut receiver) = make_paired_sessions();
+        let clip = ClipboardPayload::from_utf8_text("你好 VeloDesk Mac <-> Windows!").unwrap();
+
+        sender.enqueue_clipboard(&clip, 100).unwrap();
+        let first_try = sender.drain_outbound(16, 100).unwrap();
+        assert_eq!(first_try.len(), 1);
+        assert_eq!(first_try[0].0, Priority::P0Control);
+        // Simulate dropping the very first packet completely!
+
+        // After retry timeout (200ms), sender retries automatically.
+        sender.tick(350).unwrap();
+        let retry = sender.drain_outbound(16, 350).unwrap();
+        assert!(!retry.is_empty());
+
+        let mut got_text = None;
+        for (_, wire) in retry {
+            for ev in receiver.on_datagram(&wire, 360).unwrap() {
+                if let SessionEvent::Clipboard(c) = ev {
+                    got_text = c.decode_utf8_text().unwrap();
+                }
+            }
+        }
+        assert_eq!(got_text.as_deref(), Some("你好 VeloDesk Mac <-> Windows!"));
     }
 }

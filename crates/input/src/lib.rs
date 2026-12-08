@@ -1,6 +1,7 @@
 use thiserror::Error;
 use velodesk_protocol::InputEvent;
 
+pub mod clipboard;
 pub mod keymap;
 
 #[cfg(target_os = "macos")]
@@ -9,6 +10,10 @@ pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+pub use clipboard::{
+    hash_clipboard_text, normalize_line_endings, to_windows_crlf, ClipboardBackend, ClipboardSync,
+    NativeClipboard, MAX_SYNC_TEXT_BYTES,
+};
 pub use keymap::{CrossOsMapper, KeymapMode, PlatformOs};
 
 #[derive(Debug, Error)]

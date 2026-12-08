@@ -11,6 +11,35 @@ extern "C" {
     fn vd_mac_mouse_button(button: u8, pressed: bool);
     fn vd_mac_mouse_wheel(dx: i16, dy: i16, smooth: bool);
     fn vd_mac_key_event(mac_keycode: u16, pressed: bool, modifiers: u8);
+    fn vd_mac_release_modifiers();
+    fn vd_mac_clipboard_change_count() -> i64;
+    fn vd_mac_clipboard_get_text(out_len: *mut usize) -> *mut u8;
+    fn vd_mac_clipboard_free(ptr: *mut u8);
+    fn vd_mac_clipboard_set_text(utf8: *const u8, len: usize) -> bool;
+}
+
+pub fn clipboard_sequence_number() -> u64 {
+    unsafe { vd_mac_clipboard_change_count() as u64 }
+}
+
+pub fn clipboard_get_text() -> Option<String> {
+    let mut len: usize = 0;
+    let ptr = unsafe { vd_mac_clipboard_get_text(&mut len) };
+    if ptr.is_null() || len == 0 {
+        if !ptr.is_null() {
+            unsafe { vd_mac_clipboard_free(ptr) };
+        }
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let text = String::from_utf8_lossy(slice).into_owned();
+    unsafe { vd_mac_clipboard_free(ptr) };
+    Some(text)
+}
+
+pub fn clipboard_set_text(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    unsafe { vd_mac_clipboard_set_text(bytes.as_ptr(), bytes.len()) }
 }
 
 pub fn has_accessibility_permission() -> bool {
@@ -31,6 +60,14 @@ impl MacInputInjector {
             ));
         }
         Ok(Self)
+    }
+}
+
+impl Drop for MacInputInjector {
+    fn drop(&mut self) {
+        unsafe {
+            vd_mac_release_modifiers();
+        }
     }
 }
 

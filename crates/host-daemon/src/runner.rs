@@ -13,11 +13,12 @@ use velodesk_capture::{
     start_native_capturer, CaptureConfig, CaptureError, ScreenCapturer, SyntheticCapturer,
 };
 use velodesk_codec::{create_hardware_encoder, EncoderConfig};
-use velodesk_input::{create_native_injector, NoopInjector};
+use velodesk_input::{create_native_injector, ClipboardSync, NoopInjector, PlatformOs};
 use velodesk_protocol::{
-    host_accept_handshake, AuthChallenge, AuthProof, CandidateKind, ChromaFormat, DeviceId,
-    DeviceIdentity, HandshakeInit, IceCandidate, MsgType, PacketFlags, PacketHeader, PunchPacket,
-    RelayBindPacket, RelayToken, SignalingMessage, VideoCodec, VideoFramePayload, WirePacket,
+    host_accept_handshake, AuthChallenge, AuthProof, CandidateKind, ChromaFormat,
+    ClipboardPayload, DeviceId, DeviceIdentity, HandshakeInit, IceCandidate, MsgType, PacketFlags,
+    PacketHeader, PunchPacket, RelayBindPacket, RelayToken, SignalingMessage, VideoCodec,
+    VideoFramePayload, WirePacket,
 };
 use velodesk_transport::{
     discover_local_lan_candidates, race_udp_hole_punch, stun_discover_reflexive, AbrConfig,
@@ -377,7 +378,7 @@ async fn handle_host_udp_session(
 
     let result_pkt = WirePacket::new(
         PacketHeader::new(MsgType::AuthResult, PacketFlags::NONE, session_id, 3, 0, 1, 0),
-        vec![u8::from(authed)],
+        vec![u8::from(authed), PlatformOs::current().to_wire_byte()],
     );
     socket.send_to(&crypto.seal(&result_pkt)?, peer_addr).await?;
     if !authed {
@@ -417,7 +418,13 @@ async fn handle_host_udp_session(
             return Err(Box::new(e));
         }
     };
-    let mut injector = create_native_injector().unwrap_or_else(|_| Box::new(NoopInjector));
+    let mut injector = create_native_injector().unwrap_or_else(|e| {
+        warn!(session_id, error = %e, "native input injector unavailable; keyboard/mouse injection disabled");
+        Box::new(NoopInjector)
+    });
+    let mut clipboard = ClipboardSync::native();
+    clipboard.snapshot_current();
+    let mut last_clipboard_poll = Instant::now();
     let mut encoder: Option<(u16, u16, Box<dyn velodesk_codec::VideoEncoder>)> = None;
     let mut last_captured: Option<velodesk_capture::CapturedFrame> = None;
     let mut logged_first_capture = false;
@@ -447,6 +454,21 @@ async fn handle_host_udp_session(
                         SessionEvent::Input(inp) => {
                             let _ = injector.inject(inp);
                         }
+                        SessionEvent::Clipboard(clip) => match clip.decode_utf8_text() {
+                            Ok(Some(text)) => {
+                                if clipboard.apply_remote_text(&text) {
+                                    info!(
+                                        session_id,
+                                        bytes = text.len(),
+                                        "applied remote clipboard text on host"
+                                    );
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                warn!(session_id, error = %e, "failed to decode remote clipboard");
+                            }
+                        },
                         SessionEvent::KeyframeRequested(_) => {
                             force_next_idr = true;
                         }
@@ -459,6 +481,29 @@ async fn handle_host_udp_session(
         tick_interval.tick().await;
         let now_ms = start.elapsed().as_millis() as u64;
         let _ = session.tick(now_ms);
+
+        // Poll host OS clipboard cheaply via lock-free sequence counter (~8Hz) for Host -> Viewer sync.
+        if last_clipboard_poll.elapsed() >= Duration::from_millis(120) {
+            last_clipboard_poll = Instant::now();
+            if let Some(text) = clipboard.poll_local_change() {
+                match ClipboardPayload::from_utf8_text(&text) {
+                    Ok(payload) => {
+                        if let Err(e) = session.enqueue_clipboard(&payload, now_ms) {
+                            warn!(session_id, error = %e, "failed to enqueue host clipboard");
+                        } else {
+                            info!(
+                                session_id,
+                                bytes = text.len(),
+                                "queued host clipboard text for viewer"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        warn!(session_id, error = %e, "failed to compress host clipboard");
+                    }
+                }
+            }
+        }
 
         // Capture next desktop frame (non-blocking 4ms poll; handles Winlogon desktop switch cleanly!).
         let poll_ms = if last_captured.is_none() { 25 } else { 4 };

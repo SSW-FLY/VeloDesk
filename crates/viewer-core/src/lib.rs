@@ -10,10 +10,12 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 use velodesk_codec::{create_hardware_decoder, DecodedFrame, VideoDecoder};
+use velodesk_input::keymap::mods;
+use velodesk_input::{ClipboardSync, CrossOsMapper, PlatformOs};
 use velodesk_protocol::{
-    AuthChallenge, CandidateKind, DeviceId, HandshakeResp, IceCandidate, InputEvent, MsgType,
-    PacketFlags, PacketHeader, PasswordVerifier, RelayBindPacket, RelayToken, SignalingMessage,
-    VideoCodec, ViewerHandshake, WirePacket,
+    AuthChallenge, CandidateKind, ClipboardPayload, DeviceId, HandshakeResp, IceCandidate,
+    InputEvent, MsgType, PacketFlags, PacketHeader, PasswordVerifier, RelayBindPacket, RelayToken,
+    SignalingMessage, VideoCodec, ViewerHandshake, WirePacket,
 };
 use velodesk_transport::{
     discover_local_lan_candidates, race_udp_hole_punch, stun_discover_reflexive, AbrConfig,
@@ -79,6 +81,7 @@ impl Default for LiveTelemetry {
 
 pub struct ViewerHandle {
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
+    pub clipboard_nudge_tx: mpsc::UnboundedSender<()>,
     frame_rx: Option<mpsc::Receiver<DecodedFrame>>,
     pub telemetry_rx: watch::Receiver<LiveTelemetry>,
     shutdown_tx: watch::Sender<bool>,
@@ -87,6 +90,10 @@ pub struct ViewerHandle {
 impl ViewerHandle {
     pub fn take_frame_rx(&mut self) -> Option<mpsc::Receiver<DecodedFrame>> {
         self.frame_rx.take()
+    }
+
+    pub fn sync_clipboard_now(&self) {
+        let _ = self.clipboard_nudge_tx.send(());
     }
 
     pub fn disconnect(&self) {
@@ -319,14 +326,21 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
         .await
         .map_err(|e| ViewerError::Transport(e.to_string()))?;
 
-    let authed = loop {
+    let (authed, host_os) = loop {
         let (n, _) = tokio::time::timeout(Duration::from_secs(4), socket.recv_from(&mut recv_buf))
             .await
             .map_err(|_| ViewerError::Transport("auth result timed out".into()))?
             .map_err(|e| ViewerError::Transport(e.to_string()))?;
         if let Ok(pkt) = crypto.open(&recv_buf[..n]) {
             if pkt.header.msg_type == MsgType::AuthResult {
-                break pkt.payload.first().copied().unwrap_or(0) != 0;
+                let ok = pkt.payload.first().copied().unwrap_or(0) != 0;
+                let os = pkt
+                    .payload
+                    .get(1)
+                    .copied()
+                    .and_then(PlatformOs::from_wire_byte)
+                    .unwrap_or_else(PlatformOs::current);
+                break (ok, os);
             }
         }
     };
@@ -334,9 +348,19 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
         return Err(ViewerError::WrongPassword);
     }
 
-    info!(session_id, route = %route_label, %peer_addr, "Viewer authenticated! streaming live");
+    let viewer_os = PlatformOs::current();
+    let mapper = CrossOsMapper::new(viewer_os, host_os);
+    info!(
+        session_id,
+        route = %route_label,
+        %peer_addr,
+        ?viewer_os,
+        ?host_os,
+        "Viewer authenticated! streaming live"
+    );
 
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
+    let (clipboard_nudge_tx, mut clipboard_nudge_rx) = mpsc::unbounded_channel::<()>();
     let (frame_tx, frame_rx) = mpsc::channel::<DecodedFrame>(3);
     let (telemetry_tx, telemetry_rx) = watch::channel(LiveTelemetry {
         connected: true,
@@ -349,14 +373,30 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
     tokio::spawn(async move {
         let mut session = VeloSession::new(crypto, AbrConfig::default());
         let mut decoder: Option<(VideoCodec, Box<dyn VideoDecoder>)> = None;
+        let mut clipboard = ClipboardSync::native();
         let start = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_millis(10));
+        let mut last_clipboard_poll = Instant::now();
         let mut fps_frames = 0u32;
         let mut fps_bytes = 0u64;
         let mut last_hud = Instant::now();
         let mut buf = [0u8; 2048];
         let mut last_w = 0u16;
         let mut last_h = 0u16;
+
+        // Sync Viewer's existing clipboard on connect so pre-copied text can be pasted right away.
+        if let Some(initial_text) = clipboard.read_initial_for_sync() {
+            if let Ok(payload) = ClipboardPayload::from_utf8_text(&initial_text) {
+                let now_ms = start.elapsed().as_millis() as u64;
+                if session.enqueue_clipboard(&payload, now_ms).is_ok() {
+                    if let Ok(batch) = session.drain_outbound(32, now_ms) {
+                        for (_, wire) in batch {
+                            let _ = socket.send_to(&wire, peer_addr).await;
+                        }
+                    }
+                }
+            }
+        }
 
         loop {
             tokio::select! {
@@ -365,10 +405,61 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
                         break;
                     }
                 }
-                Some(inp) = input_rx.recv() => {
-                    session.enqueue_input(inp);
+                Some(()) = clipboard_nudge_rx.recv() => {
                     let now_ms = start.elapsed().as_millis() as u64;
-                    if let Ok(batch) = session.drain_outbound(16, now_ms) {
+                    last_clipboard_poll = Instant::now();
+                    if let Some(text) = clipboard.poll_local_change() {
+                        if let Ok(payload) = ClipboardPayload::from_utf8_text(&text) {
+                            if session.enqueue_clipboard(&payload, now_ms).is_ok() {
+                                if let Ok(batch) = session.drain_outbound(32, now_ms) {
+                                    for (_, wire) in batch {
+                                        let _ = socket.send_to(&wire, peer_addr).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(inp) = input_rx.recv() => {
+                    let now_ms = start.elapsed().as_millis() as u64;
+                    let translated = mapper.translate(inp);
+
+                    // Flush any freshly copied local clipboard text RIGHT BEFORE a paste shortcut
+                    // (Cmd+V / Ctrl+V / Shift+Insert) so the remote host receives the clipboard first!
+                    let is_paste_chord = matches!(
+                        translated,
+                        InputEvent::Key {
+                            scancode: 0x19, // HID 'V'
+                            pressed: true,
+                            modifiers,
+                        } if (modifiers & (mods::CTRL | mods::META)) != 0
+                    ) || matches!(
+                        translated,
+                        InputEvent::Key {
+                            scancode: 0x49, // HID Insert
+                            pressed: true,
+                            modifiers,
+                        } if (modifiers & mods::SHIFT) != 0
+                    );
+                    if is_paste_chord {
+                        last_clipboard_poll = Instant::now();
+                        if let Some(text) = clipboard.poll_local_change() {
+                            if let Ok(payload) = ClipboardPayload::from_utf8_text(&text) {
+                                if session.enqueue_clipboard(&payload, now_ms).is_ok() {
+                                    if let Ok(batch) = session.drain_outbound(64, now_ms) {
+                                        for (_, wire) in batch {
+                                            let _ = socket.send_to(&wire, peer_addr).await;
+                                        }
+                                    }
+                                    // Brief head-start so the remote OS writes the clipboard before Ctrl/Cmd+V lands.
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                }
+                            }
+                        }
+                    }
+
+                    session.enqueue_input(translated);
+                    if let Ok(batch) = session.drain_outbound(32, now_ms) {
                         for (_, wire) in batch {
                             let _ = socket.send_to(&wire, peer_addr).await;
                         }
@@ -380,28 +471,48 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
                         let now_ms = start.elapsed().as_millis() as u64;
                         if let Ok(events) = session.on_datagram(&buf[..n], now_ms) {
                             for ev in events {
-                                if let SessionEvent::VideoFrame { frame, .. } = ev {
-                                    let need_dec = decoder
-                                        .as_ref()
-                                        .is_none_or(|(c, _)| *c != frame.codec);
-                                    if need_dec {
-                                        if let Ok(d) = create_hardware_decoder(frame.codec, frame.width, frame.height) {
-                                            decoder = Some((frame.codec, d));
+                                match ev {
+                                    SessionEvent::VideoFrame { frame, .. } => {
+                                        let need_dec = decoder
+                                            .as_ref()
+                                            .is_none_or(|(c, _)| *c != frame.codec);
+                                        if need_dec {
+                                            if let Ok(d) = create_hardware_decoder(frame.codec, frame.width, frame.height) {
+                                                decoder = Some((frame.codec, d));
+                                            }
+                                        }
+                                        if let Some((_, dec)) = &mut decoder {
+                                            match dec.decode(&frame.bitstream) {
+                                                Ok(decoded) => {
+                                                    last_w = decoded.width;
+                                                    last_h = decoded.height;
+                                                    fps_frames += 1;
+                                                    let _ = frame_tx.try_send(decoded);
+                                                }
+                                                Err(e) => {
+                                                    warn!(error = %e, "decoder waiting for next IDR");
+                                                }
+                                            }
                                         }
                                     }
-                                    if let Some((_, dec)) = &mut decoder {
-                                        match dec.decode(&frame.bitstream) {
-                                            Ok(decoded) => {
-                                                last_w = decoded.width;
-                                                last_h = decoded.height;
-                                                fps_frames += 1;
-                                                let _ = frame_tx.try_send(decoded);
+                                    SessionEvent::Clipboard(clip) => {
+                                        match clip.decode_utf8_text() {
+                                            Ok(Some(text)) => {
+                                                if clipboard.apply_remote_text(&text) {
+                                                    info!(
+                                                        session_id,
+                                                        bytes = text.len(),
+                                                        "applied remote clipboard text on viewer"
+                                                    );
+                                                }
                                             }
+                                            Ok(None) => {}
                                             Err(e) => {
-                                                warn!(error = %e, "decoder waiting for next IDR");
+                                                warn!(session_id, error = %e, "failed to decode remote clipboard");
                                             }
                                         }
                                     }
+                                    _ => {}
                                 }
                             }
                         }
@@ -410,6 +521,25 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
                 _ = tick.tick() => {
                     let now_ms = start.elapsed().as_millis() as u64;
                     let _ = session.tick(now_ms);
+
+                    // Poll viewer OS clipboard cheaply (~8Hz) for Viewer -> Host sync.
+                    if last_clipboard_poll.elapsed() >= Duration::from_millis(120) {
+                        last_clipboard_poll = Instant::now();
+                        if let Some(text) = clipboard.poll_local_change() {
+                            if let Ok(payload) = ClipboardPayload::from_utf8_text(&text) {
+                                if let Err(e) = session.enqueue_clipboard(&payload, now_ms) {
+                                    warn!(session_id, error = %e, "failed to enqueue viewer clipboard");
+                                } else {
+                                    info!(
+                                        session_id,
+                                        bytes = text.len(),
+                                        "queued viewer clipboard text for host"
+                                    );
+                                }
+                            }
+                        }
+                    }
+
                     if let Ok(batch) = session.drain_outbound(32, now_ms) {
                         for (_, wire) in batch {
                             let _ = socket.send_to(&wire, peer_addr).await;
@@ -446,6 +576,7 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
 
     Ok(ViewerHandle {
         input_tx,
+        clipboard_nudge_tx,
         frame_rx: Some(frame_rx),
         telemetry_rx,
         shutdown_tx,

@@ -46,6 +46,7 @@ pub enum MsgType {
     // Bulk background channels (P2)
     Clipboard = 0x40,
     FileChunk = 0x41,
+    ClipboardAck = 0x42,
 
     // NAT traversal / P2P hole punching
     PunchPing = 0x50,
@@ -74,6 +75,7 @@ impl TryFrom<u8> for MsgType {
             0x33 => Ok(Self::Keepalive),
             0x40 => Ok(Self::Clipboard),
             0x41 => Ok(Self::FileChunk),
+            0x42 => Ok(Self::ClipboardAck),
             0x50 => Ok(Self::PunchPing),
             0x51 => Ok(Self::PunchPong),
             other => Err(ProtocolError::UnknownMsgType(other)),
@@ -98,6 +100,7 @@ impl MsgType {
                 | Self::Feedback
                 | Self::KeyframeReq
                 | Self::Keepalive
+                | Self::ClipboardAck
                 | Self::PunchPing
                 | Self::PunchPong
         )

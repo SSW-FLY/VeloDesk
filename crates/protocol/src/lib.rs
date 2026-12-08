@@ -18,10 +18,10 @@ pub use header::{
     MAX_PLAINTEXT_PAYLOAD_LEN, MAX_UDP_PACKET_LEN, PROTOCOL_VERSION,
 };
 pub use messages::{
-    CandidateKind, ChromaFormat, ClipboardKind, ClipboardPayload, CursorImage, CursorUpdate,
-    DeviceId, DirtyRect, FeedbackPacket, IceCandidate, InputEvent, KeepalivePacket, KeyframeReq,
-    NackPacket, PunchPacket, RelayBindPacket, RelayToken, SignalingMessage, SpecialAction,
-    VideoCodec, VideoFramePayload,
+    CandidateKind, ChromaFormat, ClipboardAckPacket, ClipboardKind, ClipboardPayload, CursorImage,
+    CursorUpdate, DeviceId, DirtyRect, FeedbackPacket, IceCandidate, InputEvent, KeepalivePacket,
+    KeyframeReq, NackPacket, PunchPacket, RelayBindPacket, RelayToken, SignalingMessage,
+    SpecialAction, VideoCodec, VideoFramePayload, MAX_CLIPBOARD_UNCOMPRESSED_LEN,
 };
 
 #[cfg(test)]

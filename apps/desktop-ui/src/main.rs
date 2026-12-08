@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::State;
+use tauri::{AppHandle, State};
 use tokio::sync::{watch, Mutex};
 use velodesk_capture::{has_screen_permission, request_screen_permission};
 use velodesk_host::{
@@ -126,8 +126,43 @@ async fn request_os_permissions() -> Result<(bool, bool), String> {
     Ok((scr, acc))
 }
 
+#[cfg(target_os = "macos")]
+fn build_macos_menu(app: &AppHandle, remote_active: bool) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, PredefinedMenuItem, Submenu};
+    if remote_active {
+        // Remove Edit/File/Window accelerators (Cmd+C/V/X/A/Z/W/M/H) while controlling a remote
+        // desktop so WKWebView receives raw keydown events instead of AppKit intercepting them.
+        let about = PredefinedMenuItem::about(app, None, None)?;
+        let sep = PredefinedMenuItem::separator(app)?;
+        let quit = PredefinedMenuItem::quit(app, None)?;
+        let app_menu = Submenu::with_items(app, "VeloDesk", true, &[&about, &sep, &quit])?;
+        Menu::with_items(app, &[&app_menu])
+    } else {
+        // Restore standard macOS Edit menu on the dashboard so Cmd+C/V works inside <input> fields.
+        Menu::default(app)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_remote_menu(app: &AppHandle, remote_active: bool) {
+    match build_macos_menu(app, remote_active) {
+        Ok(menu) => {
+            if let Err(e) = app.set_menu(menu) {
+                tracing::warn!(error = %e, remote_active, "failed to switch macOS menu");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, remote_active, "failed to build macOS menu");
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_macos_remote_menu(_app: &AppHandle, _remote_active: bool) {}
+
 #[tauri::command]
 async fn connect_remote(
+    app: AppHandle,
     state: State<'_, AppState>,
     target_device_id: String,
     password: String,
@@ -159,6 +194,7 @@ async fn connect_remote(
         .ok_or_else(|| "frame receiver already taken".to_string())?;
     let shared = Arc::new(handle);
     *state.active_viewer.lock().await = Some(shared);
+    set_macos_remote_menu(&app, true);
 
     // Pump raw binary BGRA frames straight into WebGL2 frontend via zero-base64 Tauri v2 raw IPC!
     tokio::spawn(async move {
@@ -178,9 +214,18 @@ async fn connect_remote(
 }
 
 #[tauri::command]
-async fn disconnect_remote(state: State<'_, AppState>) -> Result<(), String> {
+async fn disconnect_remote(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if let Some(v) = state.active_viewer.lock().await.take() {
         v.disconnect();
+    }
+    set_macos_remote_menu(&app, false);
+    Ok(())
+}
+
+#[tauri::command]
+async fn sync_clipboard_now(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(v) = state.active_viewer.lock().await.as_ref() {
+        v.sync_clipboard_now();
     }
     Ok(())
 }
@@ -390,6 +435,7 @@ fn main() {
             send_mouse_wheel,
             send_key_event,
             send_special_action,
+            sync_clipboard_now,
         ])
         .run(tauri::generate_context!())
         .expect("error running VeloDesk desktop application");

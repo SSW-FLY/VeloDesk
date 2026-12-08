@@ -581,6 +581,9 @@ impl TryFrom<u8> for ClipboardKind {
     }
 }
 
+/// Maximum uncompressed clipboard payload accepted by default (2 MiB).
+pub const MAX_CLIPBOARD_UNCOMPRESSED_LEN: usize = 2 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardPayload {
     pub kind: ClipboardKind,
@@ -590,6 +593,12 @@ pub struct ClipboardPayload {
 
 impl ClipboardPayload {
     pub fn compress(kind: ClipboardKind, raw: &[u8]) -> Result<Self> {
+        if raw.len() > MAX_CLIPBOARD_UNCOMPRESSED_LEN {
+            return Err(ProtocolError::PayloadTooLarge {
+                actual: raw.len(),
+                max: MAX_CLIPBOARD_UNCOMPRESSED_LEN,
+            });
+        }
         let compressed = lz4_flex::compress_prepend_size(raw);
         Ok(Self {
             kind,
@@ -598,9 +607,36 @@ impl ClipboardPayload {
         })
     }
 
+    pub fn from_utf8_text(text: &str) -> Result<Self> {
+        Self::compress(ClipboardKind::Utf8Text, text.as_bytes())
+    }
+
     pub fn decompress(&self) -> Result<Vec<u8>> {
-        lz4_flex::decompress_size_prepended(&self.zstd_data)
-            .map_err(|e| ProtocolError::Compression(e.to_string()))
+        if self.uncompressed_len as usize > MAX_CLIPBOARD_UNCOMPRESSED_LEN {
+            return Err(ProtocolError::PayloadTooLarge {
+                actual: self.uncompressed_len as usize,
+                max: MAX_CLIPBOARD_UNCOMPRESSED_LEN,
+            });
+        }
+        let raw = lz4_flex::decompress_size_prepended(&self.zstd_data)
+            .map_err(|e| ProtocolError::Compression(e.to_string()))?;
+        if raw.len() > MAX_CLIPBOARD_UNCOMPRESSED_LEN {
+            return Err(ProtocolError::PayloadTooLarge {
+                actual: raw.len(),
+                max: MAX_CLIPBOARD_UNCOMPRESSED_LEN,
+            });
+        }
+        Ok(raw)
+    }
+
+    pub fn decode_utf8_text(&self) -> Result<Option<String>> {
+        if self.kind != ClipboardKind::Utf8Text {
+            return Ok(None);
+        }
+        let raw = self.decompress()?;
+        String::from_utf8(raw)
+            .map(Some)
+            .map_err(|_| ProtocolError::InvalidField("clipboard_utf8"))
     }
 
     pub fn encode(&self) -> Bytes {
@@ -624,6 +660,42 @@ impl ClipboardPayload {
             kind,
             uncompressed_len,
             zstd_data: data,
+        })
+    }
+}
+
+/// Reliable ACK / selective NACK for chunked `MsgType::Clipboard` transfers.
+/// When `missing_indices` is empty, the entire `transfer_id` has been received cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardAckPacket {
+    pub transfer_id: u32,
+    pub missing_indices: Vec<u16>,
+}
+
+impl ClipboardAckPacket {
+    pub fn encode(&self) -> Bytes {
+        let count = self.missing_indices.len().min(512);
+        let mut buf = BytesMut::with_capacity(6 + count * 2);
+        buf.put_u32(self.transfer_id);
+        buf.put_u16(count as u16);
+        for &idx in self.missing_indices.iter().take(count) {
+            buf.put_u16(idx);
+        }
+        buf.freeze()
+    }
+
+    pub fn decode(mut data: &[u8]) -> Result<Self> {
+        ensure_len(data, 6)?;
+        let transfer_id = data.get_u32();
+        let count = data.get_u16() as usize;
+        ensure_len(data, count * 2)?;
+        let mut missing_indices = Vec::with_capacity(count);
+        for _ in 0..count {
+            missing_indices.push(data.get_u16());
+        }
+        Ok(Self {
+            transfer_id,
+            missing_indices,
         })
     }
 }

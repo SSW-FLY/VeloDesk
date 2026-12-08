@@ -469,15 +469,14 @@ impl<const WORDS: usize> ReplayWindow<WORDS> {
     }
 }
 
-/// Frame-indexed anti-replay window for variable-shard video streams (supports 1..4096 shards/frame
-/// and guarantees a full 32-frame (~533ms @ 60fps) NACK acceptance window).
+/// Frame-indexed anti-replay window for variable-shard streams (video frames & chunked clipboard).
 #[derive(Debug, Default)]
-struct VideoReplayTracker {
+struct FragmentReplayTracker {
     highest_frame_id: u32,
     seen: HashSet<(u32, u16)>,
 }
 
-impl VideoReplayTracker {
+impl FragmentReplayTracker {
     const FRAME_WINDOW: u32 = 32;
 
     fn check_and_record(&mut self, frame_id: u32, frag_idx: u16) -> bool {
@@ -503,8 +502,9 @@ pub struct SessionCrypto {
     tx_nonce_salt: [u8; 4],
     rx_nonce_salt: [u8; 4],
     auth_key: [u8; 32],
-    // Separate replay windows per stream domain so video, audio, and control never collide.
-    video_replay: VideoReplayTracker,
+    // Separate replay windows per stream domain so video, audio, clipboard, and control never collide.
+    video_replay: FragmentReplayTracker,
+    clipboard_replay: FragmentReplayTracker,
     audio_replay: ReplayWindow<4>,    // 256 slots (~5s of 20ms Opus packets)
     control_replay: ReplayWindow<16>, // 1024 slots
 }
@@ -539,7 +539,8 @@ impl SessionCrypto {
             tx_nonce_salt,
             rx_nonce_salt,
             auth_key,
-            video_replay: VideoReplayTracker::default(),
+            video_replay: FragmentReplayTracker::default(),
+            clipboard_replay: FragmentReplayTracker::default(),
             audio_replay: ReplayWindow::default(),
             control_replay: ReplayWindow::default(),
         }
@@ -625,6 +626,9 @@ impl SessionCrypto {
         let accepted = match header.msg_type {
             MsgType::VideoData | MsgType::VideoFec => self
                 .video_replay
+                .check_and_record(header.frame_id, header.frag_idx),
+            MsgType::Clipboard => self
+                .clipboard_replay
                 .check_and_record(header.frame_id, header.frag_idx),
             MsgType::AudioOpus => self.audio_replay.check_and_record(seq),
             _ => self.control_replay.check_and_record(seq),

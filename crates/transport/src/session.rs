@@ -1,14 +1,39 @@
-use bytes::Bytes;
+use std::collections::HashMap;
+
+use bytes::{Bytes, BytesMut};
 use velodesk_protocol::{
-    fragment_frame, ClipboardPayload, CursorUpdate, FeedbackPacket, FrameReassembler, InputEvent,
-    KeepalivePacket, KeyframeReq, MsgType, NackPacket, PacketFlags, PacketHeader,
-    ReassembledFrame, SessionCrypto, VideoFramePayload, WirePacket,
+    fragment_frame, ClipboardAckPacket, ClipboardPayload, CursorUpdate, FeedbackPacket,
+    FrameReassembler, InputEvent, KeepalivePacket, KeyframeReq, MsgType, NackPacket, PacketFlags,
+    PacketHeader, ProtocolError, ReassembledFrame, SessionCrypto, VideoFramePayload, WirePacket,
 };
 
 use crate::abr::{AbrConfig, AbrController};
 use crate::error::Result;
 use crate::nack::{LossTracker, RetransmitCache};
 use crate::scheduler::{OutboundItem, Priority, PriorityScheduler};
+
+const MAX_CLIPBOARD_CHUNK_LEN: usize = 1024;
+const MAX_CLIPBOARD_CHUNKS: usize = 2048;
+const SMALL_CLIPBOARD_P0_CHUNKS: usize = 4;
+const CLIPBOARD_RECV_TIMEOUT_MS: u64 = 5_000;
+const CLIPBOARD_NACK_INTERVAL_MS: u64 = 80;
+const CLIPBOARD_MAX_RETRIES: u8 = 8;
+
+struct OutboundClipboard {
+    transfer_id: u32,
+    chunks: Vec<Bytes>,
+    last_tx_ms: u64,
+    retries: u8,
+    use_p0: bool,
+}
+
+struct InboundClipboard {
+    transfer_id: u32,
+    total_chunks: usize,
+    chunks: HashMap<usize, Bytes>,
+    first_seen_ms: u64,
+    last_nack_ms: u64,
+}
 
 /// High-level events produced by `VeloSession` when datagrams arrive or timers tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +81,10 @@ pub struct VeloSession {
     abr: AbrController,
     next_video_frame_id: u32,
     next_control_seq: u32,
+    next_clipboard_id: u32,
+    outbound_clipboard: Option<OutboundClipboard>,
+    inbound_clipboard: Option<InboundClipboard>,
+    last_completed_clipboard_id: u32,
     last_feedback_sent_ms: u64,
     last_keepalive_sent_ms: u64,
     pub stats: SessionStats,
@@ -72,6 +101,10 @@ impl VeloSession {
             abr: AbrController::new(abr_cfg),
             next_video_frame_id: 1,
             next_control_seq: 1,
+            next_clipboard_id: 1,
+            outbound_clipboard: None,
+            inbound_clipboard: None,
+            last_completed_clipboard_id: 0,
             last_feedback_sent_ms: 0,
             last_keepalive_sent_ms: 0,
             stats: SessionStats::default(),
@@ -145,15 +178,54 @@ impl VeloSession {
         Ok(())
     }
 
-    /// Enqueues a P2 background clipboard payload (Zstd-compressed).
+    /// Enqueues a compressed clipboard payload with automatic MTU chunking & ACK/NACK reliability.
+    /// Small clipboards (<= 4 KB compressed) ride P0 so immediate copy->paste has minimal latency;
+    /// larger payloads use P2 bulk priority so they never stall interactive input or video.
     pub fn enqueue_clipboard(&mut self, clip: &ClipboardPayload, now_ms: u64) -> Result<()> {
-        let sealed = self.seal_control(
-            MsgType::Clipboard,
-            PacketFlags::NONE.with(PacketFlags::COMPRESSED),
-            clip.encode(),
-            now_ms,
-        )?;
-        self.scheduler.push_p2_bulk(sealed);
+        let encoded = clip.encode();
+        let total_chunks = encoded.len().div_ceil(MAX_CLIPBOARD_CHUNK_LEN).max(1);
+        if total_chunks > MAX_CLIPBOARD_CHUNKS {
+            return Err(ProtocolError::PayloadTooLarge {
+                actual: encoded.len(),
+                max: MAX_CLIPBOARD_CHUNK_LEN * MAX_CLIPBOARD_CHUNKS,
+            }
+            .into());
+        }
+
+        let transfer_id = self.next_clipboard_id;
+        self.next_clipboard_id = self.next_clipboard_id.wrapping_add(1).max(1);
+        let use_p0 = total_chunks <= SMALL_CLIPBOARD_P0_CHUNKS;
+
+        let mut sealed_chunks = Vec::with_capacity(total_chunks);
+        for (idx, chunk) in encoded.chunks(MAX_CLIPBOARD_CHUNK_LEN).enumerate() {
+            let pkt = WirePacket::new(
+                PacketHeader::new(
+                    MsgType::Clipboard,
+                    PacketFlags::NONE.with(PacketFlags::COMPRESSED),
+                    self.crypto.session_id(),
+                    transfer_id,
+                    idx as u16,
+                    total_chunks as u16,
+                    (now_ms & 0xFFFF) as u16,
+                ),
+                Bytes::copy_from_slice(chunk),
+            );
+            let sealed = self.crypto.seal(&pkt)?;
+            if use_p0 {
+                self.scheduler.push_p0_sealed(sealed.clone());
+            } else {
+                self.scheduler.push_p2_bulk(sealed.clone());
+            }
+            sealed_chunks.push(sealed);
+        }
+
+        self.outbound_clipboard = Some(OutboundClipboard {
+            transfer_id,
+            chunks: sealed_chunks,
+            last_tx_ms: now_ms,
+            retries: 0,
+            use_p0,
+        });
         Ok(())
     }
 
@@ -223,8 +295,117 @@ impl VeloSession {
                 events.push(SessionEvent::Cursor(cur));
             }
             MsgType::Clipboard => {
-                let clip = ClipboardPayload::decode(pkt.payload)?;
-                events.push(SessionEvent::Clipboard(clip));
+                let transfer_id = h.frame_id;
+                let idx = h.frag_idx as usize;
+                let total = h.frag_cnt as usize;
+                if total == 0 || total > MAX_CLIPBOARD_CHUNKS || idx >= total {
+                    return Err(ProtocolError::InvalidField("clipboard_chunk_bounds").into());
+                }
+                if transfer_id <= self.last_completed_clipboard_id {
+                    let ack = ClipboardAckPacket {
+                        transfer_id,
+                        missing_indices: Vec::new(),
+                    };
+                    let sealed = self.seal_control(
+                        MsgType::ClipboardAck,
+                        PacketFlags::NONE,
+                        ack.encode(),
+                        now_ms,
+                    )?;
+                    self.scheduler.push_p0_sealed(sealed);
+                } else if total == 1 {
+                    let clip = ClipboardPayload::decode(pkt.payload)?;
+                    self.last_completed_clipboard_id = transfer_id;
+                    if self
+                        .inbound_clipboard
+                        .as_ref()
+                        .is_some_and(|cur| cur.transfer_id <= transfer_id)
+                    {
+                        self.inbound_clipboard = None;
+                    }
+                    events.push(SessionEvent::Clipboard(clip));
+                    let ack = ClipboardAckPacket {
+                        transfer_id,
+                        missing_indices: Vec::new(),
+                    };
+                    let sealed = self.seal_control(
+                        MsgType::ClipboardAck,
+                        PacketFlags::NONE,
+                        ack.encode(),
+                        now_ms,
+                    )?;
+                    self.scheduler.push_p0_sealed(sealed);
+                } else {
+                    let should_replace = self
+                        .inbound_clipboard
+                        .as_ref()
+                        .is_none_or(|cur| transfer_id > cur.transfer_id);
+                    if should_replace {
+                        self.inbound_clipboard = Some(InboundClipboard {
+                            transfer_id,
+                            total_chunks: total,
+                            chunks: HashMap::with_capacity(total.min(64)),
+                            first_seen_ms: now_ms,
+                            last_nack_ms: now_ms,
+                        });
+                    }
+                    let mut completed_bytes: Option<Bytes> = None;
+                    if let Some(inb) = self.inbound_clipboard.as_mut() {
+                        if inb.transfer_id == transfer_id && inb.total_chunks == total {
+                            inb.chunks.entry(idx).or_insert(pkt.payload);
+                            if inb.chunks.len() == inb.total_chunks {
+                                let total_bytes: usize =
+                                    inb.chunks.values().map(Bytes::len).sum();
+                                let mut joined = BytesMut::with_capacity(total_bytes);
+                                for i in 0..inb.total_chunks {
+                                    if let Some(chunk) = inb.chunks.get(&i) {
+                                        joined.extend_from_slice(chunk);
+                                    }
+                                }
+                                completed_bytes = Some(joined.freeze());
+                            }
+                        }
+                    }
+                    if let Some(raw_clip) = completed_bytes {
+                        self.inbound_clipboard = None;
+                        self.last_completed_clipboard_id = transfer_id;
+                        let clip = ClipboardPayload::decode(raw_clip)?;
+                        events.push(SessionEvent::Clipboard(clip));
+                        let ack = ClipboardAckPacket {
+                            transfer_id,
+                            missing_indices: Vec::new(),
+                        };
+                        let sealed = self.seal_control(
+                            MsgType::ClipboardAck,
+                            PacketFlags::NONE,
+                            ack.encode(),
+                            now_ms,
+                        )?;
+                        self.scheduler.push_p0_sealed(sealed);
+                    }
+                }
+            }
+            MsgType::ClipboardAck => {
+                let ack = ClipboardAckPacket::decode(&pkt.payload)?;
+                if let Some(out) = self.outbound_clipboard.as_mut() {
+                    if out.transfer_id == ack.transfer_id {
+                        if ack.missing_indices.is_empty() {
+                            self.outbound_clipboard = None;
+                        } else {
+                            let use_p0 = out.use_p0 || ack.missing_indices.len() <= 8;
+                            for idx in ack.missing_indices {
+                                if let Some(datagram) = out.chunks.get(idx as usize) {
+                                    if use_p0 {
+                                        self.scheduler.push_p0_sealed(datagram.clone());
+                                    } else {
+                                        self.scheduler.push_p2_bulk(datagram.clone());
+                                    }
+                                }
+                            }
+                            out.last_tx_ms = now_ms;
+                        }
+                    }
+                }
             }
             MsgType::Nack => {
                 let nack = NackPacket::decode(&pkt.payload)?;
@@ -331,6 +512,62 @@ impl VeloSession {
             let sealed =
                 self.seal_control(MsgType::Keepalive, PacketFlags::NONE, ping.encode(), now_ms)?;
             self.scheduler.push_p0_sealed(sealed);
+        }
+
+        // 5. Reliable clipboard reassembly NACK & sender timeout retransmission.
+        if let Some(inb) = self.inbound_clipboard.as_mut() {
+            if now_ms.saturating_sub(inb.first_seen_ms) >= CLIPBOARD_RECV_TIMEOUT_MS {
+                self.inbound_clipboard = None;
+            } else if now_ms.saturating_sub(inb.last_nack_ms) >= CLIPBOARD_NACK_INTERVAL_MS {
+                let mut missing = Vec::new();
+                for i in 0..inb.total_chunks {
+                    if !inb.chunks.contains_key(&i) {
+                        missing.push(i as u16);
+                        if missing.len() >= 64 {
+                            break;
+                        }
+                    }
+                }
+                if !missing.is_empty() {
+                    let transfer_id = inb.transfer_id;
+                    inb.last_nack_ms = now_ms;
+                    let ack = ClipboardAckPacket {
+                        transfer_id,
+                        missing_indices: missing,
+                    };
+                    let sealed = self.seal_control(
+                        MsgType::ClipboardAck,
+                        PacketFlags::NONE,
+                        ack.encode(),
+                        now_ms,
+                    )?;
+                    self.scheduler.push_p0_sealed(sealed);
+                }
+            }
+        }
+
+        if let Some(out) = self.outbound_clipboard.as_mut() {
+            let retry_ms = ((self.loss_tracker.rtt_ms as u64) * 2).clamp(150, 600);
+            if now_ms.saturating_sub(out.last_tx_ms) >= retry_ms {
+                if out.retries >= CLIPBOARD_MAX_RETRIES {
+                    self.outbound_clipboard = None;
+                } else {
+                    out.retries += 1;
+                    out.last_tx_ms = now_ms;
+                    if out.chunks.len() <= 8 {
+                        for chunk in &out.chunks {
+                            if out.use_p0 {
+                                self.scheduler.push_p0_sealed(chunk.clone());
+                            } else {
+                                self.scheduler.push_p2_bulk(chunk.clone());
+                            }
+                        }
+                    } else if let Some(first) = out.chunks.first() {
+                        // Probe receiver with chunk 0 to prompt a selective missing-chunk NACK.
+                        self.scheduler.push_p0_sealed(first.clone());
+                    }
+                }
+            }
         }
 
         Ok(())

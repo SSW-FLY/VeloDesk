@@ -4422,6 +4422,7 @@ dependencies = [
 name = "velodesk-input"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "cc",
  "thiserror 2.0.21",
  "tracing",

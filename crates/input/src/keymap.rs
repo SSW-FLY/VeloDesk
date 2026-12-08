@@ -26,6 +26,21 @@ impl PlatformOs {
             Self::Windows
         }
     }
+
+    pub fn to_wire_byte(self) -> u8 {
+        match self {
+            Self::MacOs => 1,
+            Self::Windows => 2,
+        }
+    }
+
+    pub fn from_wire_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::MacOs),
+            2 => Some(Self::Windows),
+            _ => None,
+        }
+    }
 }
 
 /// User-selectable shortcut mapping policy when controlling across macOS <-> Windows.
@@ -149,6 +164,36 @@ pub fn hid_to_macos_keycode(hid: u32) -> Option<u16> {
         0x2A => 0x33, // Backspace
         0x2B => 0x30, // Tab
         0x2C => 0x31, // Space
+        0x2D => 0x1B, // Minus (-)
+        0x2E => 0x18, // Equal (=)
+        0x2F => 0x21, // BracketLeft ([)
+        0x30 => 0x1E, // BracketRight (])
+        0x31 => 0x2A, // Backslash (\)
+        0x33 => 0x29, // Semicolon (;)
+        0x34 => 0x27, // Quote (')
+        0x35 => 0x32, // Backquote (`)
+        0x36 => 0x2B, // Comma (,)
+        0x37 => 0x2F, // Period (.)
+        0x38 => 0x2C, // Slash (/)
+        0x39 => 0x39, // CapsLock
+        0x3A => 0x7A, // F1
+        0x3B => 0x78, // F2
+        0x3C => 0x63, // F3
+        0x3D => 0x76, // F4
+        0x3E => 0x60, // F5
+        0x3F => 0x61, // F6
+        0x40 => 0x62, // F7
+        0x41 => 0x64, // F8
+        0x42 => 0x65, // F9
+        0x43 => 0x6D, // F10
+        0x44 => 0x67, // F11
+        0x45 => 0x6F, // F12
+        0x49 => 0x72, // Insert / Help
+        0x4A => 0x73, // Home
+        0x4B => 0x74, // PageUp
+        0x4C => 0x75, // Delete (Forward)
+        0x4D => 0x77, // End
+        0x4E => 0x79, // PageDown
         0x4F => 0x7C, // Right Arrow
         0x50 => 0x7B, // Left Arrow
         0x51 => 0x7D, // Down Arrow
@@ -211,6 +256,36 @@ pub fn hid_to_windows_scancode(hid: u32) -> Option<(u16, bool)> {
         0x2A => (0x0E, false), // Backspace
         0x2B => (0x0F, false), // Tab
         0x2C => (0x39, false), // Space
+        0x2D => (0x0C, false), // Minus (-)
+        0x2E => (0x0D, false), // Equal (=)
+        0x2F => (0x1A, false), // BracketLeft ([)
+        0x30 => (0x1B, false), // BracketRight (])
+        0x31 => (0x2B, false), // Backslash (\)
+        0x33 => (0x27, false), // Semicolon (;)
+        0x34 => (0x28, false), // Quote (')
+        0x35 => (0x29, false), // Backquote (`)
+        0x36 => (0x33, false), // Comma (,)
+        0x37 => (0x34, false), // Period (.)
+        0x38 => (0x35, false), // Slash (/)
+        0x39 => (0x3A, false), // CapsLock
+        0x3A => (0x3B, false), // F1
+        0x3B => (0x3C, false), // F2
+        0x3C => (0x3D, false), // F3
+        0x3D => (0x3E, false), // F4
+        0x3E => (0x3F, false), // F5
+        0x3F => (0x40, false), // F6
+        0x40 => (0x41, false), // F7
+        0x41 => (0x42, false), // F8
+        0x42 => (0x43, false), // F9
+        0x43 => (0x44, false), // F10
+        0x44 => (0x57, false), // F11
+        0x45 => (0x58, false), // F12
+        0x49 => (0x52, true),  // Insert
+        0x4A => (0x47, true),  // Home
+        0x4B => (0x49, true),  // PageUp
+        0x4C => (0x53, true),  // Delete
+        0x4D => (0x4F, true),  // End
+        0x4E => (0x51, true),  // PageDown
         0x4F => (0x4D, true),  // Right
         0x50 => (0x4B, true),  // Left
         0x51 => (0x50, true),  // Down

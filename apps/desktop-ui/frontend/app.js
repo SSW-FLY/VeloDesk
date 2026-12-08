@@ -423,6 +423,7 @@ $("connect-form").addEventListener("submit", async (ev) => {
 });
 
 $("btn-disconnect").onclick = async () => {
+  releaseAllPressedKeys();
   if (telemetryTimer) clearInterval(telemetryTimer);
   telemetryTimer = null;
   if (hudIdleTimer) clearTimeout(hudIdleTimer);
@@ -433,8 +434,10 @@ $("btn-disconnect").onclick = async () => {
   $("hud-bar").classList.remove("idle");
 };
 
-$("btn-cad").onclick = () =>
+$("btn-cad").onclick = () => {
   invoke("send_special_action", { action: "ctrl_alt_del" });
+  $("remote-canvas").focus();
+};
 
 $("btn-fullscreen").onclick = () => {
   if (!document.fullscreenElement) {
@@ -442,6 +445,7 @@ $("btn-fullscreen").onclick = () => {
   } else {
     document.exitFullscreen();
   }
+  $("remote-canvas").focus();
 };
 
 document.addEventListener("fullscreenchange", () => {
@@ -466,10 +470,54 @@ const CODE_TO_HID = {
   Digit1: 0x1e, Digit2: 0x1f, Digit3: 0x20, Digit4: 0x21, Digit5: 0x22,
   Digit6: 0x23, Digit7: 0x24, Digit8: 0x25, Digit9: 0x26, Digit0: 0x27,
   Enter: 0x28, Escape: 0x29, Backspace: 0x2a, Tab: 0x2b, Space: 0x2c,
+  Minus: 0x2d, Equal: 0x2e, BracketLeft: 0x2f, BracketRight: 0x30, Backslash: 0x31,
+  Semicolon: 0x33, Quote: 0x34, Backquote: 0x35, Comma: 0x36, Period: 0x37, Slash: 0x38,
+  CapsLock: 0x39,
+  F1: 0x3a, F2: 0x3b, F3: 0x3c, F4: 0x3d, F5: 0x3e, F6: 0x3f,
+  F7: 0x40, F8: 0x41, F9: 0x42, F10: 0x43, F11: 0x44, F12: 0x45,
+  Insert: 0x49, Home: 0x4a, PageUp: 0x4b, Delete: 0x4c, End: 0x4d, PageDown: 0x4e,
   ArrowRight: 0x4f, ArrowLeft: 0x50, ArrowDown: 0x51, ArrowUp: 0x52,
   ControlLeft: 0xe0, ShiftLeft: 0xe1, AltLeft: 0xe2, MetaLeft: 0xe3,
   ControlRight: 0xe4, ShiftRight: 0xe5, AltRight: 0xe6, MetaRight: 0xe7,
 };
+
+const MODIFIER_CODES = new Set([
+  "ControlLeft", "ControlRight",
+  "ShiftLeft", "ShiftRight",
+  "AltLeft", "AltRight",
+  "MetaLeft", "MetaRight",
+]);
+
+const pressedKeys = new Map();        // code -> hid
+const metaPendingRelease = new Map(); // non-modifier keys pressed while Meta held (macOS drops keyup)
+
+function isViewportActive() {
+  return !$("viewport").classList.contains("hidden");
+}
+
+function releaseAllPressedKeys() {
+  for (const [code, hid] of pressedKeys.entries()) {
+    if (!MODIFIER_CODES.has(code)) {
+      invoke("send_key_event", { scancode: hid, pressed: false, modifiers: 0 });
+    }
+  }
+  for (const [code, hid] of pressedKeys.entries()) {
+    if (MODIFIER_CODES.has(code)) {
+      invoke("send_key_event", { scancode: hid, pressed: false, modifiers: 0 });
+    }
+  }
+  pressedKeys.clear();
+  metaPendingRelease.clear();
+}
+
+function flushMetaPendingKeys(exceptCode, modMask) {
+  for (const [code, hid] of Array.from(metaPendingRelease.entries())) {
+    if (code === exceptCode) continue;
+    metaPendingRelease.delete(code);
+    pressedKeys.delete(code);
+    invoke("send_key_event", { scancode: hid, pressed: false, modifiers: modMask });
+  }
+}
 
 function getModMask(ev) {
   return (
@@ -536,20 +584,61 @@ canvas.addEventListener("wheel", (ev) => {
     smooth,
   });
 }, { passive: false });
-canvas.addEventListener("keydown", (ev) => {
+window.addEventListener("keydown", (ev) => {
+  if (!isViewportActive()) return;
   const hid = CODE_TO_HID[ev.code];
-  if (hid) {
-    ev.preventDefault();
-    invoke("send_key_event", { scancode: hid, pressed: true, modifiers: getModMask(ev) });
+  if (!hid) return;
+  ev.preventDefault();
+  if (ev.repeat && MODIFIER_CODES.has(ev.code)) return;
+
+  const mods = getModMask(ev);
+  if (ev.metaKey && !MODIFIER_CODES.has(ev.code)) {
+    // macOS WebView omits keyup while Command is held: cleanly release previous chord keys
+    // (or re-arm the same key on a fresh non-repeat tap like Cmd+V, Cmd+V).
+    flushMetaPendingKeys(ev.repeat ? ev.code : null, mods);
+    metaPendingRelease.set(ev.code, hid);
+  }
+  pressedKeys.set(ev.code, hid);
+  invoke("send_key_event", { scancode: hid, pressed: true, modifiers: mods });
+});
+
+window.addEventListener("keyup", (ev) => {
+  if (!isViewportActive()) return;
+  const hid = CODE_TO_HID[ev.code];
+  if (!hid) return;
+  ev.preventDefault();
+
+  const mods = getModMask(ev);
+  if (ev.code === "MetaLeft" || ev.code === "MetaRight") {
+    // Release any keys whose keyup was suppressed while Command was held BEFORE releasing Meta.
+    flushMetaPendingKeys(null, mods | 8);
+  } else {
+    metaPendingRelease.delete(ev.code);
+  }
+  pressedKeys.delete(ev.code);
+  invoke("send_key_event", { scancode: hid, pressed: false, modifiers: mods });
+});
+
+window.addEventListener("blur", () => {
+  if (isViewportActive()) releaseAllPressedKeys();
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && isViewportActive()) releaseAllPressedKeys();
+});
+
+window.addEventListener("focus", () => {
+  if (isViewportActive()) {
+    canvas.focus();
+    invoke("sync_clipboard_now");
   }
 });
-canvas.addEventListener("keyup", (ev) => {
-  const hid = CODE_TO_HID[ev.code];
-  if (hid) {
-    ev.preventDefault();
-    invoke("send_key_event", { scancode: hid, pressed: false, modifiers: getModMask(ev) });
-  }
-});
+
+for (const evtName of ["copy", "cut", "paste"]) {
+  document.addEventListener(evtName, (ev) => {
+    if (isViewportActive()) ev.preventDefault();
+  });
+}
 
 // HUD 本身也要能唤醒（鼠标移到状态条上时不能消失）
 $("hud-bar").addEventListener("mousemove", wakeHud);
