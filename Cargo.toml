@@ -5,6 +5,7 @@ members = [
     "crates/transport",
     "crates/capture",
     "crates/codec",
+    "crates/renderer",
     "crates/input",
     "crates/host-daemon",
     "crates/viewer-core",
@@ -24,6 +25,7 @@ velodesk-protocol = { path = "crates/protocol" }
 velodesk-transport = { path = "crates/transport" }
 velodesk-capture = { path = "crates/capture" }
 velodesk-codec = { path = "crates/codec" }
+velodesk-renderer = { path = "crates/renderer" }
 velodesk-input = { path = "crates/input" }
 velodesk-host = { path = "crates/host-daemon" }
 velodesk-viewer = { path = "crates/viewer-core" }
