@@ -3,26 +3,31 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use tokio::net::UdpSocket;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 use velodesk_capture::{
-    start_native_capturer, CaptureConfig, CaptureError, ScreenCapturer, SyntheticCapturer,
+    enumerate_displays, start_native_capturer, CaptureConfig, CaptureError, PixelFormat,
+    ScreenCapturer, SyntheticCapturer,
 };
-use velodesk_codec::{create_hardware_encoder, EncoderConfig};
+use velodesk_codec::{create_hardware_encoder_for_surface, EncoderConfig};
 use velodesk_input::{create_native_injector, ClipboardSync, NoopInjector, PlatformOs};
 use velodesk_protocol::{
-    host_accept_handshake, AuthChallenge, AuthProof, CandidateKind, ChromaFormat,
-    ClipboardPayload, DeviceId, DeviceIdentity, HandshakeInit, IceCandidate, MsgType, PacketFlags,
-    PacketHeader, PunchPacket, RelayBindPacket, RelayToken, SignalingMessage, VideoCodec,
-    VideoFramePayload, WirePacket,
+    chroma_flags, codec_flags, feature_flags, host_accept_handshake, split_annexb_vcl_slices,
+    AuthChallenge, AuthProof, CandidateKind, ChromaFormat, ClipboardPayload, CursorUpdate,
+    DeviceId, DeviceIdentity, DirtyRect, DisplayConfigMsg, DisplayDescriptor, HandshakeInit,
+    IceCandidate, InputEvent, MsgType, PacketFlags, PacketHeader, PunchPacket, RelayBindPacket,
+    RelayToken, ScalingMode, SessionCapabilities, SignalingMessage, SpecialAction, VideoCodec,
+    VideoFramePayload, VideoSlicePayload, WirePacket, LAN_UDP_PACKET_LEN,
 };
 use velodesk_transport::{
-    discover_local_lan_candidates, race_udp_hole_punch, stun_discover_reflexive, AbrConfig,
-    FrameAction, Priority, SessionEvent, VeloSession,
+    bind_tuned_udp_socket, discover_local_lan_candidates, race_udp_hole_punch,
+    stun_discover_reflexive, AbrConfig, Priority, SessionEvent, VeloSession,
+    DEFAULT_UDP_SOCKET_BUF_BYTES,
 };
 
 use crate::config::{HostConfig, LocalAuthGuard, QualityPreset};
@@ -41,6 +46,120 @@ pub struct HostRuntimeStatus {
 pub struct LiveHostSettings {
     pub cfg: HostConfig,
     pub temp_password: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EncodeControl {
+    codec: VideoCodec,
+    chroma: ChromaFormat,
+    display_id: u32,
+    drs_scale_pct: u8,
+    slices_per_frame: u8,
+    target_bps: u32,
+    max_bps: u32,
+    current_fps: u8,
+    max_fps: u8,
+    refinement_delay_ms: u64,
+    idr_generation: u64,
+    shutdown: bool,
+}
+
+struct HostSessionState {
+    active_display_id: u32,
+    negotiated_codec: VideoCodec,
+    negotiated_chroma: ChromaFormat,
+    negotiated_max_fps: u8,
+    negotiated_slices: u8,
+    drs_scale_pct: u8,
+    last_drs_change: Instant,
+    last_idr_req: Instant,
+    idr_generation: u64,
+}
+
+enum WorkerMsg {
+    Video(EncodedFrameMsg),
+    Cursor(CursorUpdate),
+}
+
+struct EncodedFrameMsg {
+    native_width: u16,
+    native_height: u16,
+    width: u16,
+    height: u16,
+    codec: VideoCodec,
+    chroma: ChromaFormat,
+    is_keyframe: bool,
+    is_refinement: bool,
+    dirty_rects: Vec<DirtyRect>,
+    bitstream: Bytes,
+}
+
+fn local_host_capabilities(max_fps: u8) -> SessionCapabilities {
+    #[cfg(target_os = "windows")]
+    let codecs = codec_flags::H264 | codec_flags::H265 | codec_flags::AV1;
+    #[cfg(not(target_os = "windows"))]
+    let codecs = codec_flags::H264 | codec_flags::H265;
+
+    #[cfg(target_os = "windows")]
+    let chromas = chroma_flags::YUV420_8 | chroma_flags::YUV420_10 | chroma_flags::YUV444_8;
+    #[cfg(not(target_os = "windows"))]
+    let chromas = chroma_flags::YUV420_8 | chroma_flags::YUV420_10;
+
+    #[cfg(target_os = "windows")]
+    let features = feature_flags::STRIPED_FEC
+        | feature_flags::DYNAMIC_RESOLUTION
+        | feature_flags::HARDWARE_CURSOR
+        | feature_flags::INTRA_REFRESH
+        | feature_flags::SLICE_STREAMING;
+    #[cfg(not(target_os = "windows"))]
+    let features = feature_flags::STRIPED_FEC
+        | feature_flags::DYNAMIC_RESOLUTION
+        | feature_flags::SLICE_STREAMING;
+
+    SessionCapabilities {
+        codecs,
+        chromas,
+        features,
+        max_width: 5120,
+        max_height: 2880,
+        max_fps,
+        viewport_width: 0,
+        viewport_height: 0,
+        scale_factor_x100: 100,
+        scaling_mode: ScalingMode::Native,
+        platform_os: PlatformOs::current().to_wire_byte(),
+    }
+}
+
+fn build_display_list_msg(requested_active_id: u32) -> (u32, DisplayConfigMsg) {
+    let raw = enumerate_displays();
+    let displays: Vec<DisplayDescriptor> = raw
+        .iter()
+        .map(|d| DisplayDescriptor {
+            id: d.id,
+            width: d.width,
+            height: d.height,
+            scale_factor_x100: (d.scale_factor * 100.0).round().clamp(100.0, 400.0) as u16,
+            is_primary: d.is_primary,
+        })
+        .collect();
+    let active_id = if requested_active_id != 0 && displays.iter().any(|d| d.id == requested_active_id) {
+        requested_active_id
+    } else {
+        displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| displays.first())
+            .map(|d| d.id)
+            .unwrap_or(0)
+    };
+    (
+        active_id,
+        DisplayConfigMsg::DisplayList {
+            active_display_id: active_id,
+            displays,
+        },
+    )
 }
 
 /// Publishes supervisor-side status without clobbering `active_sessions`, which is owned by
@@ -87,7 +206,6 @@ pub async fn run_host_supervisor(
             Ok((ws, _)) => {
                 let (mut ws_tx, mut ws_rx) = ws.split();
 
-                // 1. Register with Ed25519 public key.
                 let reg = SignalingMessage::Register {
                     device_id: current.cfg.device_id,
                     public_key_hex: pub_hex.clone(),
@@ -156,10 +274,12 @@ pub async fn run_host_supervisor(
                                     relay_token_hex,
                                     ..
                                 } => {
-                                    // Always snapshot latest hot-reloaded passwords, quality & STUN!
                                     let live = settings_rx.borrow().clone();
                                     info!(session_id, "received incoming viewer SessionOffer");
-                                    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+                                    let Ok(sock) = bind_tuned_udp_socket(
+                                        "0.0.0.0:0".parse().unwrap(),
+                                        DEFAULT_UDP_SOCKET_BUF_BYTES,
+                                    ) else {
                                         continue;
                                     };
                                     let sock = Arc::new(sock);
@@ -201,7 +321,6 @@ pub async fn run_host_supervisor(
                                     let perm_v = live.cfg.permanent_verifier();
                                     let preset = live.cfg.quality_preset;
 
-                                    // Count this session as live from the moment it is accepted.
                                     if let Some(tx) = &status_tx {
                                         tx.send_modify(|s| {
                                             s.active_sessions = s.active_sessions.saturating_add(1);
@@ -253,7 +372,6 @@ pub async fn run_host_supervisor(
                 publish_status(&status_tx, &mut status);
             }
         }
-        // Wake early from retry sleep if user changes signaling URL in settings!
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
             _ = settings_rx.changed() => {}
@@ -308,9 +426,7 @@ async fn handle_host_udp_session(
         info!(session_id, %peer_addr, rtt_ms = route.rtt_ms, "host established direct IPv4 P2P route!");
     }
 
-    // 2. Complete 1-RTT E2EE handshake:
-    //    - Still echoes late PunchPings so peer converges on direct P2P
-    //    - Automatically binds Relay after 1.2s if direct HandshakeInit hasn't arrived (100% anti-split-brain!)
+    // 2. Complete 1-RTT E2EE v2 handshake (negotiates hardware AES-128-GCM / ChaCha20).
     let mut recv_buf = [0u8; 2048];
     let hs_deadline = Instant::now() + Duration::from_secs(7);
     let rescue_at = Instant::now() + Duration::from_millis(1200);
@@ -409,52 +525,640 @@ async fn handle_host_udp_session(
         warn!(session_id, %peer_addr, "viewer password authentication failed");
         return Ok(());
     }
+
     let is_relay = peer_addr == relay_addr;
-    // Prefer HEVC (H.265) for macOS Viewers (built-in Apple VideoToolbox HW decode -> ~40% better
-    // 2K clarity per Mbps!); prefer universal H.264 for Windows Viewers (zero Store-extension risk).
-    let preferred_codec = match viewer_os {
+    // Initial codec before capability message arrives; refined immediately upon DisplayConfig::Capabilities!
+    let initial_codec = match viewer_os {
         Some(PlatformOs::Windows) => VideoCodec::H264,
         _ => VideoCodec::H265,
     };
-    info!(session_id, is_relay, ?viewer_os, ?preferred_codec, "viewer authenticated! starting adaptive GPU streaming");
 
-    // 4. Initialize hardware capturer + hardware encoder + input injector + VeloSession.
-    // On Relay routes, start at 30fps / 4 Mbps (up to 12 Mbps) so each frame gets 2x bits
-    // instead of starving 60fps over constrained public cloud bandwidth.
+    // High-ceiling BPP-driven ABR presets for native 4K@60~120fps on LAN/P2P + crisp Relay fallback.
     let abr_cfg = match preset {
         QualityPreset::UltraSmooth if is_relay => AbrConfig {
             min_bps: 1_200_000,
-            max_bps: 12_000_000,
-            initial_bps: 4_000_000,
-            max_fps: 30,
-            ..AbrConfig::default()
+            max_bps: 20_000_000,
+            initial_bps: 5_000_000,
+            max_fps: 60,
+            idle_refinement_delay_ms: 200,
         },
-        QualityPreset::UltraSmooth => AbrConfig::default(),
+        QualityPreset::UltraSmooth => AbrConfig {
+            min_bps: 1_500_000,
+            max_bps: 100_000_000,
+            initial_bps: 12_000_000,
+            max_fps: 120,
+            idle_refinement_delay_ms: 180,
+        },
         QualityPreset::CrispOffice if is_relay => AbrConfig {
             min_bps: 1_500_000,
-            max_bps: 14_000_000,
-            initial_bps: 5_000_000,
-            max_fps: 30,
-            ..AbrConfig::default()
+            max_bps: 24_000_000,
+            initial_bps: 6_000_000,
+            max_fps: 60,
+            idle_refinement_delay_ms: 180,
         },
         QualityPreset::CrispOffice => AbrConfig {
-            max_bps: 30_000_000,
-            initial_bps: 8_000_000,
-            ..AbrConfig::default()
+            min_bps: 2_000_000,
+            max_bps: 150_000_000,
+            initial_bps: 16_000_000,
+            max_fps: 120,
+            idle_refinement_delay_ms: 160,
         },
         QualityPreset::LowBandwidth => AbrConfig {
             min_bps: 500_000,
             max_bps: 4_000_000,
             initial_bps: 1_500_000,
             max_fps: 30,
-            ..AbrConfig::default()
+            idle_refinement_delay_ms: 220,
         },
     };
 
+    let host_caps = local_host_capabilities(abr_cfg.max_fps);
+    let cipher_suite = crypto.cipher_suite();
+    info!(
+        session_id,
+        is_relay,
+        ?cipher_suite,
+        ?viewer_os,
+        ?initial_codec,
+        max_bps = abr_cfg.max_bps,
+        max_fps = abr_cfg.max_fps,
+        "viewer authenticated! launching decoupled capture/encode + high-throughput network pipeline"
+    );
+
     let mut session = VeloSession::new(crypto, abr_cfg);
-    let mut capturer: Box<dyn ScreenCapturer> = match start_native_capturer(CaptureConfig::default()) {
+    let _ = session.send_display_config(&DisplayConfigMsg::Capabilities(host_caps), 0);
+    let (initial_display_id, initial_display_list) = build_display_list_msg(0);
+    let _ = session.send_display_config(&initial_display_list, 0);
+    if !is_relay {
+        let _ = session.probe_mtu(LAN_UDP_PACKET_LEN as u16, 0);
+    }
+
+    let mut injector = create_native_injector().unwrap_or_else(|e| {
+        warn!(session_id, error = %e, "native input injector unavailable; keyboard/mouse injection disabled");
+        Box::new(NoopInjector)
+    });
+    let mut clipboard = ClipboardSync::native();
+    clipboard.snapshot_current();
+    let mut last_clipboard_poll = Instant::now();
+
+    // Decoupled capture + hardware encode OS thread so blocking capture/encode never stalls
+    // P0 input injection, NACK retransmissions, or sub-millisecond UDP packet pacing!
+    let (ctrl_tx, ctrl_rx) = watch::channel(EncodeControl {
+        codec: initial_codec,
+        chroma: ChromaFormat::Yuv420,
+        display_id: initial_display_id,
+        drs_scale_pct: 100,
+        slices_per_frame: 1,
+        target_bps: abr_cfg.initial_bps,
+        max_bps: abr_cfg.max_bps,
+        current_fps: abr_cfg.max_fps,
+        max_fps: abr_cfg.max_fps,
+        refinement_delay_ms: abr_cfg.idle_refinement_delay_ms,
+        idr_generation: 1,
+        shutdown: false,
+    });
+    let (encoded_tx, mut encoded_rx) = mpsc::channel::<WorkerMsg>(8);
+
+    let enc_thread = std::thread::Builder::new()
+        .name(format!("velodesk-enc-{session_id}"))
+        .spawn(move || {
+            run_capture_encode_worker(
+                session_id,
+                use_synthetic_fallback,
+                ctrl_rx,
+                encoded_tx,
+            );
+        })?;
+
+    let start = Instant::now();
+    let mut last_rx = Instant::now();
+    let mut ltr_counter: u16 = 1;
+    let mut logged_first_send = false;
+    let mut hs_state = HostSessionState {
+        active_display_id: initial_display_id,
+        negotiated_codec: initial_codec,
+        negotiated_chroma: ChromaFormat::Yuv420,
+        negotiated_max_fps: abr_cfg.max_fps,
+        negotiated_slices: 1,
+        drs_scale_pct: 100,
+        last_drs_change: Instant::now() - Duration::from_secs(5),
+        last_idr_req: Instant::now() - Duration::from_secs(1),
+        idr_generation: 1,
+    };
+
+    // 5ms lightweight maintenance tick (never throttles 60/120fps event-driven capture or P0 receive!).
+    let mut tick_interval = tokio::time::interval(Duration::from_millis(5));
+    tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // Flush initial Capabilities + DisplayList + PMTUD probe immediately.
+    flush_outbound_paced(
+        &socket,
+        peer_addr,
+        &mut session,
+        is_relay,
+        &start,
+        &mut last_rx,
+        &mut injector,
+        &mut clipboard,
+        &mut hs_state,
+        &host_caps,
+        &ctrl_tx,
+        session_id,
+    )
+    .await;
+
+    loop {
+        if last_rx.elapsed() > Duration::from_secs(30) {
+            info!(session_id, "viewer timed out (30s inactivity); closing session");
+            break;
+        }
+
+        tokio::select! {
+            biased;
+
+            // 1. Highest priority: incoming UDP datagrams (P0 input, NACK, Feedback, Capabilities, PMTUD).
+            recv = socket.recv_from(&mut recv_buf) => {
+                if let Ok((n, _)) = recv {
+                    let now_ms = start.elapsed().as_millis() as u64;
+                    process_host_datagram(
+                        &mut recv_buf[..n],
+                        now_ms,
+                        &mut session,
+                        &mut last_rx,
+                        &mut injector,
+                        &mut clipboard,
+                        &mut hs_state,
+                        &host_caps,
+                        &ctrl_tx,
+                        session_id,
+                    );
+                    // Opportunistically drain burst of already-queued control/NACK datagrams.
+                    for _ in 0..64 {
+                        match socket.try_recv_from(&mut recv_buf) {
+                            Ok((m, _)) => {
+                                let now_ms = start.elapsed().as_millis() as u64;
+                                process_host_datagram(
+                                    &mut recv_buf[..m],
+                                    now_ms,
+                                    &mut session,
+                                    &mut last_rx,
+                                    &mut injector,
+                                    &mut clipboard,
+                                    &mut hs_state,
+                                    &host_caps,
+                                    &ctrl_tx,
+                                    session_id,
+                                );
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+
+            // 2. Freshly encoded video frame or hardware cursor update from dedicated capture/encode OS thread.
+            maybe_msg = encoded_rx.recv() => {
+                let Some(worker_msg) = maybe_msg else {
+                    warn!(session_id, "capture/encode worker exited; closing session");
+                    break;
+                };
+                let now_ms = start.elapsed().as_millis() as u64;
+                match worker_msg {
+                    WorkerMsg::Cursor(cursor) => {
+                        if let Err(e) = session.enqueue_cursor(&cursor, now_ms) {
+                            warn!(session_id, error = %e, "enqueue_cursor failed");
+                        }
+                    }
+                    WorkerMsg::Video(enc_msg) => {
+                        // Anchor ABR geometry to NATIVE display dimensions so closed-loop DRS never oscillates!
+                        session
+                            .abr_mut()
+                            .set_video_geometry(enc_msg.native_width, enc_msg.native_height);
+
+                        let mut flags = PacketFlags::NONE;
+                        if enc_msg.is_keyframe {
+                            flags = flags.with(PacketFlags::KEYFRAME);
+                        }
+                        if enc_msg.is_refinement {
+                            flags = flags.with(PacketFlags::REFINEMENT);
+                        }
+                        let ltr_mark = if enc_msg.is_keyframe {
+                            let id = ltr_counter;
+                            ltr_counter = ltr_counter.wrapping_add(1).max(1);
+                            id
+                        } else {
+                            0
+                        };
+
+                        if !logged_first_send {
+                            logged_first_send = true;
+                            info!(
+                                session_id,
+                                codec = ?enc_msg.codec,
+                                chroma = ?enc_msg.chroma,
+                                enc_w = enc_msg.width,
+                                enc_h = enc_msg.height,
+                                bytes = enc_msg.bitstream.len(),
+                                is_keyframe = enc_msg.is_keyframe,
+                                mtu = session.video_mtu(),
+                                "sending first encoded video frame to viewer"
+                            );
+                        }
+
+                        // Sub-frame slice streaming: if multi-slice mode is negotiated and the GPU
+                        // emitted >=2 independent Annex-B VCL slices, transmit each slice with its
+                        // own Striped SIMD RS-FEC block immediately!
+                        let maybe_slices = if hs_state.negotiated_slices >= 2 {
+                            split_annexb_vcl_slices(&enc_msg.bitstream, enc_msg.codec)
+                        } else {
+                            None
+                        };
+
+                        if let Some(slices) = maybe_slices {
+                            let pic_id = session.next_slice_picture_id();
+                            let slice_count = slices.len().min(u8::MAX as usize) as u8;
+                            for (idx, slice_bytes) in slices.into_iter().take(slice_count as usize).enumerate() {
+                                let slice_payload = VideoSlicePayload {
+                                    picture_id: pic_id,
+                                    slice_idx: idx as u8,
+                                    slice_count,
+                                    frame: VideoFramePayload {
+                                        codec: enc_msg.codec,
+                                        chroma: enc_msg.chroma,
+                                        width: enc_msg.width,
+                                        height: enc_msg.height,
+                                        ltr_mark_id: if idx == 0 { ltr_mark } else { 0 },
+                                        ltr_ref_id: 0,
+                                        dirty_rects: if idx == 0 {
+                                            enc_msg.dirty_rects.clone()
+                                        } else {
+                                            Vec::new()
+                                        },
+                                        bitstream: slice_bytes,
+                                    },
+                                };
+                                if let Err(e) = session.send_video_slice(&slice_payload, flags, now_ms) {
+                                    warn!(session_id, slice = idx, error = %e, "send_video_slice failed");
+                                    break;
+                                }
+                            }
+                        } else {
+                            let payload = VideoFramePayload {
+                                codec: enc_msg.codec,
+                                chroma: enc_msg.chroma,
+                                width: enc_msg.width,
+                                height: enc_msg.height,
+                                ltr_mark_id: ltr_mark,
+                                ltr_ref_id: 0,
+                                dirty_rects: enc_msg.dirty_rects,
+                                bitstream: enc_msg.bitstream,
+                            };
+                            if let Err(e) = session.send_video_frame(&payload, flags, now_ms) {
+                                warn!(session_id, error = %e, "send_video_frame failed");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Lightweight 5ms maintenance tick (session timers + clipboard sequence poll).
+            _ = tick_interval.tick() => {
+                let now_ms = start.elapsed().as_millis() as u64;
+                let _ = session.tick(now_ms);
+
+                if last_clipboard_poll.elapsed() >= Duration::from_millis(120) {
+                    last_clipboard_poll = Instant::now();
+                    if let Some(text) = clipboard.poll_local_change() {
+                        match ClipboardPayload::from_utf8_text(&text) {
+                            Ok(payload) => {
+                                if let Err(e) = session.enqueue_clipboard(&payload, now_ms) {
+                                    warn!(session_id, error = %e, "failed to enqueue host clipboard");
+                                } else {
+                                    info!(session_id, bytes = text.len(), "queued host clipboard text for viewer");
+                                }
+                            }
+                            Err(e) => warn!(session_id, error = %e, "failed to compress host clipboard"),
+                        }
+                    }
+                }
+            }
+        }
+
+        // Closed-loop DRS: update resolution scale with 2s cooldown to avoid rapid resizes.
+        let rec_drs_pct = (session.abr().recommended_drs_scale() * 100.0)
+            .round()
+            .clamp(50.0, 100.0) as u8;
+        if rec_drs_pct != hs_state.drs_scale_pct
+            && hs_state.last_drs_change.elapsed() >= Duration::from_secs(2)
+        {
+            info!(
+                session_id,
+                old_pct = hs_state.drs_scale_pct,
+                new_pct = rec_drs_pct,
+                bps = session.abr().current_bps(),
+                "closed-loop DRS adjusted stream resolution scale"
+            );
+            hs_state.drs_scale_pct = rec_drs_pct;
+            hs_state.last_drs_change = Instant::now();
+        }
+
+        // Push latest ABR / DRS / display / chroma parameters to the capture/encode worker.
+        ctrl_tx.send_modify(|c| {
+            c.codec = hs_state.negotiated_codec;
+            c.chroma = hs_state.negotiated_chroma;
+            c.display_id = hs_state.active_display_id;
+            c.drs_scale_pct = hs_state.drs_scale_pct;
+            c.slices_per_frame = hs_state.negotiated_slices;
+            c.target_bps = session.abr().current_bps();
+            c.current_fps = session.abr().current_fps();
+            c.max_fps = hs_state.negotiated_max_fps;
+            c.idr_generation = hs_state.idr_generation;
+        });
+
+        // Drain outbound P0 -> P1 -> P2 with responsive micro-pacing that interleaves incoming P0 checks.
+        flush_outbound_paced(
+            &socket,
+            peer_addr,
+            &mut session,
+            is_relay,
+            &start,
+            &mut last_rx,
+            &mut injector,
+            &mut clipboard,
+            &mut hs_state,
+            &host_caps,
+            &ctrl_tx,
+            session_id,
+        )
+        .await;
+    }
+
+    ctrl_tx.send_modify(|c| c.shutdown = true);
+    drop(encoded_rx);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = enc_thread.join();
+    })
+    .await;
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_host_datagram(
+    buf: &mut [u8],
+    now_ms: u64,
+    session: &mut VeloSession,
+    last_rx: &mut Instant,
+    injector: &mut Box<dyn velodesk_input::InputInjector>,
+    clipboard: &mut ClipboardSync,
+    state: &mut HostSessionState,
+    host_caps: &SessionCapabilities,
+    ctrl_tx: &watch::Sender<EncodeControl>,
+    session_id: u32,
+) {
+    *last_rx = Instant::now();
+    if let Ok(events) = session.on_datagram_in_place(buf, now_ms) {
+        for ev in events {
+            match ev {
+                SessionEvent::Input(InputEvent::Special {
+                    action: SpecialAction::SwitchDisplay,
+                    ..
+                }) => {
+                    let displays = enumerate_displays();
+                    if displays.len() >= 2 {
+                        let cur_idx = displays
+                            .iter()
+                            .position(|d| d.id == state.active_display_id)
+                            .unwrap_or(0);
+                        let next_id = displays[(cur_idx + 1) % displays.len()].id;
+                        state.active_display_id = next_id;
+                        state.idr_generation = state.idr_generation.wrapping_add(1);
+                        let (resolved_id, list_msg) = build_display_list_msg(next_id);
+                        state.active_display_id = resolved_id;
+                        let _ = session.send_display_config(&list_msg, now_ms);
+                        ctrl_tx.send_modify(|c| {
+                            c.display_id = resolved_id;
+                            c.idr_generation = state.idr_generation;
+                        });
+                        info!(session_id, display_id = resolved_id, "cycled active host display");
+                    }
+                }
+                SessionEvent::Input(inp) => {
+                    let _ = injector.inject(inp);
+                }
+                SessionEvent::Clipboard(clip) => match clip.decode_utf8_text() {
+                    Ok(Some(text)) => {
+                        if clipboard.apply_remote_text(&text) {
+                            info!(session_id, bytes = text.len(), "applied remote clipboard text on host");
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => warn!(session_id, error = %e, "failed to decode remote clipboard"),
+                },
+                SessionEvent::KeyframeRequested(_) => {
+                    if state.last_idr_req.elapsed() >= Duration::from_millis(350) {
+                        state.last_idr_req = Instant::now();
+                        state.idr_generation = state.idr_generation.wrapping_add(1);
+                    }
+                }
+                SessionEvent::DisplayConfig(DisplayConfigMsg::Capabilities(viewer_caps)) => {
+                    let neg = SessionCapabilities::negotiate(host_caps, &viewer_caps);
+                    state.negotiated_codec = neg.codec;
+                    state.negotiated_max_fps = neg.max_fps;
+                    let slice_ok =
+                        (host_caps.features & viewer_caps.features & feature_flags::SLICE_STREAMING)
+                            != 0;
+                    state.negotiated_slices = if slice_ok { 4 } else { 1 };
+                    session.abr_mut().set_max_fps(neg.max_fps);
+                    ctrl_tx.send_modify(|c| {
+                        c.codec = neg.codec;
+                        c.max_fps = neg.max_fps;
+                        c.slices_per_frame = state.negotiated_slices;
+                        c.current_fps = session.abr().current_fps();
+                    });
+                    info!(
+                        session_id,
+                        codec = ?neg.codec,
+                        chroma = ?neg.chroma,
+                        slices = state.negotiated_slices,
+                        max_fps = neg.max_fps,
+                        viewport_w = neg.viewport_width,
+                        viewport_h = neg.viewport_height,
+                        "negotiated session capabilities with viewer"
+                    );
+                }
+                SessionEvent::DisplayConfig(DisplayConfigMsg::ViewportUpdate { max_fps, .. }) => {
+                    let cap = max_fps.clamp(15, host_caps.max_fps);
+                    state.negotiated_max_fps = cap;
+                    session.abr_mut().set_max_fps(cap);
+                }
+                SessionEvent::DisplayConfig(DisplayConfigMsg::SelectDisplay { display_id }) => {
+                    let (resolved_id, list_msg) = build_display_list_msg(display_id);
+                    if resolved_id != state.active_display_id {
+                        state.active_display_id = resolved_id;
+                        state.idr_generation = state.idr_generation.wrapping_add(1);
+                        ctrl_tx.send_modify(|c| {
+                            c.display_id = resolved_id;
+                            c.idr_generation = state.idr_generation;
+                        });
+                        info!(session_id, display_id = resolved_id, "switched active host display per viewer request");
+                    }
+                    let _ = session.send_display_config(&list_msg, now_ms);
+                }
+                SessionEvent::DisplayConfig(DisplayConfigMsg::RequestChroma { chroma }) => {
+                    state.negotiated_chroma = chroma;
+                    state.idr_generation = state.idr_generation.wrapping_add(1);
+                    ctrl_tx.send_modify(|c| {
+                        c.chroma = chroma;
+                        c.idr_generation = state.idr_generation;
+                    });
+                    info!(session_id, ?chroma, "updated host target chroma format per viewer request");
+                }
+                SessionEvent::MtuUpdated(mtu) => {
+                    info!(session_id, mtu, "PMTUD upgraded host video MTU");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_outbound_paced(
+    socket: &UdpSocket,
+    peer_addr: SocketAddr,
+    session: &mut VeloSession,
+    is_relay: bool,
+    start: &Instant,
+    last_rx: &mut Instant,
+    injector: &mut Box<dyn velodesk_input::InputInjector>,
+    clipboard: &mut ClipboardSync,
+    state: &mut HostSessionState,
+    host_caps: &SessionCapabilities,
+    ctrl_tx: &watch::Sender<EncodeControl>,
+    session_id: u32,
+) {
+    let now_ms = start.elapsed().as_millis() as u64;
+    let Ok(batch) = session.drain_outbound(2048, now_ms) else {
+        return;
+    };
+    if batch.is_empty() {
+        return;
+    }
+
+    let media_cnt = batch.iter().filter(|(p, _)| *p != Priority::P0Control).count();
+    let target_bps = session.abr().current_bps().max(2_000_000) as u64;
+    let mtu_bits = (session.video_mtu() as u64) * 8;
+    // Burst size scales with link rate so 100Mbps LAN streams smoothly without micro-stalls.
+    let burst_cap = if is_relay {
+        8usize
+    } else if target_bps >= 40_000_000 {
+        24usize
+    } else {
+        16usize
+    };
+    let total_bursts = media_cnt.div_ceil(burst_cap);
+    // Compute theoretical wire time for one burst at 1.4x target_bps, capped to <= 6ms/3ms per frame.
+    let max_pacing_us: u64 = if is_relay { 6_000 } else { 2_500 };
+    let wire_burst_us = ((burst_cap as u64) * mtu_bits * 1_000_000) / (target_bps * 14 / 10).max(1);
+    let spacing_us = if total_bursts > 1 {
+        wire_burst_us.min(max_pacing_us / (total_bursts as u64)).clamp(40, 450)
+    } else {
+        0
+    };
+
+    let pacing_deadline = Instant::now() + Duration::from_micros(max_pacing_us);
+    let mut media_since_yield = 0usize;
+    let mut rx_scratch = [0u8; 2048];
+
+    for (prio, datagram) in batch {
+        let _ = socket.send_to(&datagram, peer_addr).await;
+        if prio != Priority::P0Control && spacing_us > 0 {
+            media_since_yield += 1;
+            if media_since_yield >= burst_cap {
+                media_since_yield = 0;
+                // Interleave non-blocking P0 receive check during big 4K IDR transmission!
+                for _ in 0..8 {
+                    match socket.try_recv_from(&mut rx_scratch) {
+                        Ok((m, _)) => {
+                            let ts = start.elapsed().as_millis() as u64;
+                            process_host_datagram(
+                                &mut rx_scratch[..m],
+                                ts,
+                                session,
+                                last_rx,
+                                injector,
+                                clipboard,
+                                state,
+                                host_caps,
+                                ctrl_tx,
+                                session_id,
+                            );
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let now = Instant::now();
+                if now < pacing_deadline {
+                    let next = (now + Duration::from_micros(spacing_us)).min(pacing_deadline);
+                    while Instant::now() < next {
+                        tokio::task::yield_now().await;
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn preferred_capture_format(chroma: ChromaFormat) -> PixelFormat {
+    #[cfg(target_os = "macos")]
+    {
+        match chroma {
+            ChromaFormat::Yuv420P10 => PixelFormat::P010,
+            ChromaFormat::Yuv444 => PixelFormat::Bgra8,
+            ChromaFormat::Yuv420 => PixelFormat::Nv12,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = chroma;
+        PixelFormat::Nv12
+    }
+}
+
+/// Dedicated OS thread for event-driven screen capture + hardware video encoding (up to 120fps).
+/// Never runs on Tokio async workers so capture/encode stalls cannot jitter P0 input or NACKs.
+fn run_capture_encode_worker(
+    session_id: u32,
+    use_synthetic_fallback: bool,
+    ctrl_rx: watch::Receiver<EncodeControl>,
+    encoded_tx: mpsc::Sender<WorkerMsg>,
+) {
+    let initial = *ctrl_rx.borrow();
+    let mut active_display_id = initial.display_id;
+    let mut active_cap_fmt = preferred_capture_format(initial.chroma);
+    let mut active_drs_pct: u8 = 100;
+    let mut native_w: u16 = 0;
+    let mut native_h: u16 = 0;
+
+    let cap_cfg = CaptureConfig {
+        display_id: active_display_id,
+        target_fps: initial.max_fps,
+        include_cursor: false,
+        preferred_format: active_cap_fmt,
+        max_width: 0,
+        max_height: 0,
+    };
+
+    let mut capturer: Box<dyn ScreenCapturer> = match start_native_capturer(cap_cfg) {
         Ok(c) => {
-            info!(session_id, "native screen capturer started");
+            info!(
+                session_id,
+                display_id = active_display_id,
+                target_fps = cap_cfg.target_fps,
+                "native screen capturer started on worker thread"
+            );
             c
         }
         Err(e) if use_synthetic_fallback => {
@@ -463,119 +1167,100 @@ async fn handle_host_udp_session(
         }
         Err(e) => {
             error!(session_id, error = %e, "native screen capturer failed to start");
-            return Err(Box::new(e));
+            return;
         }
     };
-    let mut injector = create_native_injector().unwrap_or_else(|e| {
-        warn!(session_id, error = %e, "native input injector unavailable; keyboard/mouse injection disabled");
-        Box::new(NoopInjector)
-    });
-    let mut clipboard = ClipboardSync::native();
-    clipboard.snapshot_current();
-    let mut last_clipboard_poll = Instant::now();
-    let mut encoder: Option<(u16, u16, Box<dyn velodesk_codec::VideoEncoder>)> = None;
+
+    let mut encoder: Option<(
+        u16,
+        u16,
+        VideoCodec,
+        ChromaFormat,
+        u8,
+        Box<dyn velodesk_codec::VideoEncoder>,
+    )> = None;
     let mut last_captured: Option<velodesk_capture::CapturedFrame> = None;
     let mut has_pending_dirty = false;
     let mut pending_dirty_ratio = 0.0f32;
     let mut logged_first_capture = false;
-    let mut logged_first_send = false;
-    let mut force_next_idr = true;
-    let mut ltr_counter: u16 = 1;
-    let start = Instant::now();
+    let mut seen_idr_gen: u64 = 0;
     let mut last_encode_at = Instant::now() - Duration::from_secs(1);
-    let mut last_idr_sent = Instant::now() - Duration::from_secs(1);
-    let mut last_bitrate = abr_cfg.initial_bps;
-
-    // Stream loop: capture/encode + receive P0 inputs/NACKs/Feedback concurrently.
-    let mut tick_interval = tokio::time::interval(Duration::from_millis(16));
-    let mut last_rx = Instant::now();
+    let mut last_dirty_at = Instant::now();
+    let mut refinement_pending = false;
+    let mut last_bitrate = initial.target_bps;
 
     loop {
-        if last_rx.elapsed() > Duration::from_secs(30) {
-            info!(session_id, "viewer timed out (30s inactivity); closing session");
+        let ctrl = *ctrl_rx.borrow();
+        if ctrl.shutdown || encoded_tx.is_closed() {
             break;
         }
 
-        // Drain any pending incoming UDP packets (P0 input, NACK, Feedback, Keepalive).
-        while let Ok((n, _)) = socket.try_recv_from(&mut recv_buf) {
-            last_rx = Instant::now();
-            let now_ms = start.elapsed().as_millis() as u64;
-            if let Ok(events) = session.on_datagram(&recv_buf[..n], now_ms) {
-                for ev in events {
-                    match ev {
-                        SessionEvent::Input(inp) => {
-                            let _ = injector.inject(inp);
-                        }
-                        SessionEvent::Clipboard(clip) => match clip.decode_utf8_text() {
-                            Ok(Some(text)) => {
-                                if clipboard.apply_remote_text(&text) {
-                                    info!(
-                                        session_id,
-                                        bytes = text.len(),
-                                        "applied remote clipboard text on host"
-                                    );
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                warn!(session_id, error = %e, "failed to decode remote clipboard");
-                            }
-                        },
-                        SessionEvent::KeyframeRequested(_) => {
-                            // Cooldown prevents back-to-back IDR storms from amplifying Relay congestion.
-                            if last_idr_sent.elapsed() >= Duration::from_millis(450) {
-                                force_next_idr = true;
-                            }
-                        }
-                        _ => {}
-                    }
+        // Reinitialize capturer cleanly on live multi-display switch or macOS P010/BGRA format switch.
+        let want_cap_fmt = preferred_capture_format(ctrl.chroma);
+        if ctrl.display_id != active_display_id || want_cap_fmt != active_cap_fmt {
+            let new_cfg = CaptureConfig {
+                display_id: ctrl.display_id,
+                target_fps: ctrl.max_fps,
+                include_cursor: false,
+                preferred_format: want_cap_fmt,
+                max_width: 0,
+                max_height: 0,
+            };
+            match start_native_capturer(new_cfg) {
+                Ok(new_cap) => {
+                    info!(
+                        session_id,
+                        display_id = ctrl.display_id,
+                        format = ?want_cap_fmt,
+                        "reinitialized screen capturer for display/chroma switch"
+                    );
+                    capturer = new_cap;
+                    active_display_id = ctrl.display_id;
+                    active_cap_fmt = want_cap_fmt;
+                    active_drs_pct = 100;
+                    native_w = 0;
+                    native_h = 0;
+                    encoder = None;
+                    last_captured = None;
+                    seen_idr_gen = 0;
+                }
+                Err(e) => {
+                    warn!(session_id, error = %e, "capturer reinit failed; keeping current capturer");
+                    active_display_id = ctrl.display_id;
+                    active_cap_fmt = want_cap_fmt;
                 }
             }
         }
 
-        tick_interval.tick().await;
-        let now_ms = start.elapsed().as_millis() as u64;
-        let _ = session.tick(now_ms);
-
-        // Poll host OS clipboard cheaply via lock-free sequence counter (~8Hz) for Host -> Viewer sync.
-        if last_clipboard_poll.elapsed() >= Duration::from_millis(120) {
-            last_clipboard_poll = Instant::now();
-            if let Some(text) = clipboard.poll_local_change() {
-                match ClipboardPayload::from_utf8_text(&text) {
-                    Ok(payload) => {
-                        if let Err(e) = session.enqueue_clipboard(&payload, now_ms) {
-                            warn!(session_id, error = %e, "failed to enqueue host clipboard");
-                        } else {
-                            info!(
-                                session_id,
-                                bytes = text.len(),
-                                "queued host clipboard text for viewer"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        warn!(session_id, error = %e, "failed to compress host clipboard");
-                    }
-                }
-            }
-        }
-
-        // Capture next desktop frame (non-blocking 4ms poll; handles Winlogon desktop switch cleanly!).
+        // Event-driven capture wait (4ms steady-state keeps 120fps latency tight without busy-looping).
         let poll_ms = if last_captured.is_none() { 25 } else { 4 };
         let captured = match capturer.next_frame(Duration::from_millis(poll_ms)) {
             Ok(opt) => opt,
             Err(CaptureError::DesktopSwitched) => {
                 info!(session_id, "active desktop switched (lock screen <-> desktop); reinitializing capturer");
-                if let Ok(new_cap) = start_native_capturer(CaptureConfig::default()) {
+                if let Ok(new_cap) = start_native_capturer(CaptureConfig {
+                    display_id: active_display_id,
+                    target_fps: ctrl.max_fps,
+                    preferred_format: active_cap_fmt,
+                    ..CaptureConfig::default()
+                }) {
                     capturer = new_cap;
-                    force_next_idr = true;
+                    encoder = None; // Re-bind zero-copy GPU encoder to fresh D3D11/IOSurface context
+                    seen_idr_gen = 0;
                 }
                 None
             }
             Err(_) => None,
         };
 
-        if let Some(f) = captured {
+        if let Some(mut f) = captured {
+            if let Some(cursor) = f.cursor.take() {
+                let _ = encoded_tx.try_send(WorkerMsg::Cursor(cursor));
+            }
+            if native_w == 0 || native_h == 0 {
+                native_w = f.width;
+                native_h = f.height;
+            }
             if !logged_first_capture {
                 logged_first_capture = true;
                 info!(
@@ -583,190 +1268,194 @@ async fn handle_host_udp_session(
                     width = f.width,
                     height = f.height,
                     stride = f.stride,
+                    format = ?f.format,
+                    gpu_zero_copy = f.surface.is_gpu_zero_copy(),
                     "captured first desktop frame"
                 );
             }
             pending_dirty_ratio = pending_dirty_ratio.max(f.dirty_area_ratio());
             has_pending_dirty = true;
+            last_dirty_at = Instant::now();
+            refinement_pending = true;
             last_captured = Some(f);
         }
 
-        // Enforce VFR target FPS so constrained Relay links invest 2x-2.5x bits into every frame
-        // instead of starving 60fps into blurry macroblocks.
-        let action = if force_next_idr && last_captured.is_some() {
-            FrameAction::EncodeNormal {
-                target_bps: session.abr().current_bps(),
-                target_fps: session.abr().current_fps(),
-                fec_ratio_permille: (session.abr().current_fec_ratio() * 1000.0) as u16,
-            }
-        } else if has_pending_dirty {
-            let eff_fps = if pending_dirty_ratio < 0.03 {
-                session.abr().current_fps().min(30)
-            } else {
-                session.abr().current_fps()
-            }
-            .max(10);
-            let min_interval_ms = (1000 / (eff_fps as u64)).max(16);
-            if last_encode_at.elapsed().as_millis() as u64 >= min_interval_ms {
-                let ratio = pending_dirty_ratio;
-                has_pending_dirty = false;
-                pending_dirty_ratio = 0.0;
-                session.abr_mut().decide_frame(true, ratio, now_ms)
-            } else {
-                FrameAction::Skip
-            }
-        } else {
-            session.abr_mut().decide_frame(false, 0.0, now_ms)
+        // Apply closed-loop DRS scale (on macOS via SCK GPU resize; on Windows via D3D11 VP GPU resize).
+        if native_w > 0 && native_h > 0 && ctrl.drs_scale_pct != active_drs_pct {
+            let drs_w = ((((native_w as u32) * (ctrl.drs_scale_pct as u32) / 100) as u16) & !1)
+                .clamp(640, native_w);
+            let drs_h = ((((native_h as u32) * (ctrl.drs_scale_pct as u32) / 100) as u16) & !1)
+                .clamp(360, native_h);
+            let _ = capturer.update_output(drs_w, drs_h, ctrl.max_fps);
+            active_drs_pct = ctrl.drs_scale_pct;
+        }
+
+        let Some(frame) = last_captured.as_ref() else {
+            continue;
         };
 
-        match action {
-            FrameAction::Skip => {}
-            FrameAction::EncodeNormal { target_bps, .. }
-            | FrameAction::EncodeRefinement {
-                refinement_bps: target_bps,
-                ..
-            } => {
-                if let Some(frame) = last_captured.as_ref() {
-                    let is_refinement = matches!(action, FrameAction::EncodeRefinement { .. });
-                    let need_recreate = encoder
-                        .as_ref()
-                        .is_none_or(|(w, h, _)| *w != frame.width || *h != frame.height);
-                    if need_recreate {
-                        let enc = match create_hardware_encoder(EncoderConfig {
-                            width: frame.width,
-                            height: frame.height,
-                            bitrate_bps: target_bps,
-                            fps: abr_cfg.max_fps,
-                            codec: preferred_codec,
-                        }) {
-                            Ok(e) => e,
-                            Err(e) => {
-                                error!(
-                                    session_id,
-                                    width = frame.width,
-                                    height = frame.height,
-                                    error = %e,
-                                    "video encoder creation failed"
-                                );
-                                return Err(Box::new(e));
-                            }
-                        };
-                        let (enc_w, enc_h) = enc.output_size();
-                        info!(
-                            session_id,
-                            codec = ?enc.codec(),
-                            src_w = frame.width,
-                            src_h = frame.height,
-                            enc_w,
-                            enc_h,
-                            "video encoder ready"
-                        );
-                        encoder = Some((frame.width, frame.height, enc));
-                        force_next_idr = true;
-                    }
+        let force_idr = ctrl.idr_generation != seen_idr_gen;
+        let mut is_refinement = false;
+        let mut encode_bps = ctrl.target_bps;
+        let should_encode = if force_idr {
+            true
+        } else if has_pending_dirty {
+            let eff_fps = if pending_dirty_ratio < 0.03 {
+                ctrl.current_fps.min(30)
+            } else {
+                ctrl.current_fps
+            }
+            .max(10);
+            // Microsecond pacing supports up to 120fps (8,333 us) cleanly!
+            let min_interval_us = 1_000_000u128 / (eff_fps as u128);
+            if last_encode_at.elapsed().as_micros() >= min_interval_us {
+                has_pending_dirty = false;
+                pending_dirty_ratio = 0.0;
+                true
+            } else {
+                false
+            }
+        } else if refinement_pending
+            && last_dirty_at.elapsed() >= Duration::from_millis(ctrl.refinement_delay_ms)
+        {
+            // Emit ONE sharp high-bitrate P-frame refinement (never a giant 500KB forced IDR!), then 0 kbps silence.
+            refinement_pending = false;
+            is_refinement = true;
+            let min_refine = if frame.width >= 3200 {
+                16_000_000.0
+            } else {
+                6_000_000.0
+            };
+            encode_bps = (((ctrl.target_bps as f64) * 1.8).max(min_refine) as u32).min(ctrl.max_bps);
+            true
+        } else {
+            false
+        };
 
-                    if let Some((_, _, enc)) = &mut encoder {
-                        if target_bps.abs_diff(last_bitrate) > 250_000 {
-                            let _ = enc.set_bitrate(target_bps);
-                            last_bitrate = target_bps;
-                        }
-                        // On constrained links (< 8 Mbps), force a clean high-bitrate refresh frame once
-                        // after 200ms of stillness so residual motion compression blur is completely wiped!
-                        let request_kf = force_next_idr
-                            || (is_refinement
-                                && session.abr().current_bps() < 8_000_000
-                                && last_idr_sent.elapsed() >= Duration::from_millis(600));
-                        match enc.encode_bgra(&frame.data, frame.stride, request_kf) {
-                            Ok(encoded) => {
-                                last_encode_at = Instant::now();
-                                let (enc_w, enc_h) = enc.output_size();
-                                let mut flags = PacketFlags::NONE;
-                                if encoded.is_keyframe {
-                                    flags = flags.with(PacketFlags::KEYFRAME);
-                                    force_next_idr = false;
-                                    last_idr_sent = Instant::now();
-                                }
-                                if is_refinement {
-                                    flags = flags.with(PacketFlags::REFINEMENT);
-                                }
-                                let ltr_mark = if encoded.is_keyframe {
-                                    let id = ltr_counter;
-                                    ltr_counter = ltr_counter.wrapping_add(1).max(1);
-                                    id
-                                } else {
-                                    0
-                                };
+        if !should_encode {
+            continue;
+        }
 
-                                if !logged_first_send {
-                                    logged_first_send = true;
-                                    info!(
-                                        session_id,
-                                        codec = ?encoded.codec,
-                                        enc_w,
-                                        enc_h,
-                                        bytes = encoded.bitstream.len(),
-                                        is_keyframe = encoded.is_keyframe,
-                                        "sending first encoded video frame to viewer"
-                                    );
-                                }
-                                let payload = VideoFramePayload {
-                                    codec: encoded.codec,
-                                    chroma: ChromaFormat::Yuv420,
-                                    width: enc_w,
-                                    height: enc_h,
-                                    ltr_mark_id: ltr_mark,
-                                    ltr_ref_id: 0,
-                                    dirty_rects: frame.dirty_rects.clone(),
-                                    bitstream: encoded.bitstream,
-                                };
-                                if let Err(e) = session.send_video_frame(&payload, flags, now_ms) {
-                                    warn!(session_id, error = %e, "send_video_frame failed");
-                                }
-                            }
-                            Err(e) => {
-                                warn!(session_id, error = %e, "encode_bgra skipped/priming frame");
-                            }
-                        }
-                    }
+        // macOS SCK outputs already-DRS-scaled frames; Windows DXGI captures native frames and
+        // D3D11VideoPreprocessor scales to (enc_target_w, enc_target_h) in VRAM (<0.3ms).
+        #[cfg(target_os = "macos")]
+        let (enc_target_w, enc_target_h) = (frame.width, frame.height);
+        #[cfg(not(target_os = "macos"))]
+        let (enc_target_w, enc_target_h) = if active_drs_pct < 100 && native_w > 0 && native_h > 0 {
+            (
+                ((((native_w as u32) * (active_drs_pct as u32) / 100) as u16) & !1)
+                    .clamp(640, native_w),
+                ((((native_h as u32) * (active_drs_pct as u32) / 100) as u16) & !1)
+                    .clamp(360, native_h),
+            )
+        } else {
+            (frame.width, frame.height)
+        };
+
+        let want_slices = if enc_target_w >= 2560 && ctrl.codec != VideoCodec::Av1 {
+            ctrl.slices_per_frame.clamp(1, 4)
+        } else {
+            1
+        };
+
+        let need_recreate = encoder.as_ref().is_none_or(|(w, h, c, ch, sl, _)| {
+            *w != enc_target_w
+                || *h != enc_target_h
+                || *c != ctrl.codec
+                || *ch != ctrl.chroma
+                || *sl != want_slices
+        });
+        let mut request_kf = force_idr;
+        if need_recreate {
+            match create_hardware_encoder_for_surface(
+                EncoderConfig {
+                    width: enc_target_w,
+                    height: enc_target_h,
+                    bitrate_bps: encode_bps,
+                    fps: ctrl.max_fps,
+                    codec: ctrl.codec,
+                    chroma: ctrl.chroma,
+                    slices_per_frame: want_slices,
+                },
+                Some(&frame.surface),
+            ) {
+                Ok(enc) => {
+                    let (enc_w, enc_h) = enc.output_size();
+                    info!(
+                        session_id,
+                        codec = ?enc.codec(),
+                        chroma = ?enc.chroma(),
+                        slices = want_slices,
+                        src_w = frame.width,
+                        src_h = frame.height,
+                        enc_w,
+                        enc_h,
+                        fps = ctrl.max_fps,
+                        gpu_zero_copy = frame.surface.is_gpu_zero_copy(),
+                        "video encoder ready"
+                    );
+                    encoder = Some((
+                        enc_target_w,
+                        enc_target_h,
+                        ctrl.codec,
+                        ctrl.chroma,
+                        want_slices,
+                        enc,
+                    ));
+                    request_kf = true;
+                    last_bitrate = encode_bps;
+                }
+                Err(e) => {
+                    error!(
+                        session_id,
+                        width = enc_target_w,
+                        height = enc_target_h,
+                        error = %e,
+                        "video encoder creation failed"
+                    );
+                    break;
                 }
             }
         }
 
-        // Flush P0 -> P1 -> P2 encrypted UDP packets with timer-safe micro-pacing (uses QPC/Instant
-        // instead of tokio::time::sleep(1ms), avoiding Windows' 15.6ms timer tick stalling 2K IDRs!).
-        if let Ok(batch) = session.drain_outbound(256, now_ms) {
-            let media_cnt = batch.iter().filter(|(p, _)| *p != Priority::P0Control).count();
-            let media_burst_cap = if is_relay { 6usize } else { 16usize };
-            let total_bursts = media_cnt.div_ceil(media_burst_cap);
-            let max_pacing_us: u64 = if is_relay { 8_000 } else { 3_000 };
-            let spacing_us = if total_bursts > 1 {
-                (max_pacing_us / (total_bursts as u64)).clamp(150, 700)
-            } else {
-                0
-            };
-            let pacing_deadline = Instant::now() + Duration::from_micros(max_pacing_us);
-            let mut media_since_yield = 0usize;
-            for (prio, datagram) in batch {
-                let _ = socket.send_to(&datagram, peer_addr).await;
-                if prio != Priority::P0Control && spacing_us > 0 {
-                    media_since_yield += 1;
-                    if media_since_yield >= media_burst_cap {
-                        media_since_yield = 0;
-                        let now = Instant::now();
-                        if now < pacing_deadline {
-                            let next = (now + Duration::from_micros(spacing_us)).min(pacing_deadline);
-                            while Instant::now() < next {
-                                tokio::task::yield_now().await;
-                                std::hint::spin_loop();
-                            }
-                        }
+        if let Some((_, _, _, _, _, enc)) = &mut encoder {
+            if encode_bps.abs_diff(last_bitrate) > 250_000 {
+                let _ = enc.set_bitrate(encode_bps);
+                last_bitrate = encode_bps;
+            }
+            match enc.encode_surface(&frame.surface, frame.stride, request_kf) {
+                Ok(encoded) => {
+                    last_encode_at = Instant::now();
+                    if encoded.is_keyframe {
+                        seen_idr_gen = ctrl.idr_generation;
                     }
+                    let (enc_w, enc_h) = enc.output_size();
+                    let msg = EncodedFrameMsg {
+                        native_width: if native_w > 0 { native_w } else { enc_w },
+                        native_height: if native_h > 0 { native_h } else { enc_h },
+                        width: enc_w,
+                        height: enc_h,
+                        codec: encoded.codec,
+                        chroma: enc.chroma(),
+                        is_keyframe: encoded.is_keyframe,
+                        is_refinement,
+                        dirty_rects: frame.dirty_rects.clone(),
+                        bitstream: encoded.bitstream,
+                    };
+                    if msg.is_keyframe {
+                        if encoded_tx.blocking_send(WorkerMsg::Video(msg)).is_err() {
+                            break;
+                        }
+                    } else {
+                        let _ = encoded_tx.try_send(WorkerMsg::Video(msg));
+                    }
+                }
+                Err(e) => {
+                    warn!(session_id, error = %e, "encode_surface skipped/priming frame");
                 }
             }
         }
     }
-
-    Ok(())
 }
 
 async fn send_ws<S>(sink: &mut S, msg: &SignalingMessage) -> Result<(), ()>

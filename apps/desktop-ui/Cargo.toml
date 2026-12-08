@@ -10,9 +10,12 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 velodesk-protocol.workspace = true
 velodesk-capture.workspace = true
+velodesk-codec.workspace = true
+velodesk-renderer.workspace = true
 velodesk-input.workspace = true
 velodesk-host.workspace = true
 velodesk-viewer.workspace = true
+raw-window-handle = "0.6"
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = [] }

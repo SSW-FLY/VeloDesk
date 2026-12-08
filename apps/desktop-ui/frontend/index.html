@@ -165,8 +165,8 @@
       <div class="field">
         <label for="select-quality">被控端画质档位</label>
         <select id="select-quality">
-          <option value="ultra_smooth">极速流畅 — 60fps / 25Mbps / 静止精修</option>
-          <option value="crisp_office">高清办公 — 文字锐利优先 / 30Mbps</option>
+          <option value="ultra_smooth">极速流畅 — 4K@120fps / 100Mbps / 静止精修</option>
+          <option value="crisp_office">高清办公 — 4K 文字锐利 / 150Mbps</option>
           <option value="low_bandwidth">省流模式 — 弱网与移动热点 / 4Mbps</option>
         </select>
       </div>
@@ -190,10 +190,14 @@
         <span class="hud-metric"><span class="k">延迟</span><span class="v" id="hud-rtt">0 ms</span></span>
         <span class="hud-metric"><span class="k">帧率</span><span class="v" id="hud-fps">0 fps</span></span>
         <span class="hud-metric"><span class="k">码率</span><span class="v" id="hud-bitrate">0.0 Mbps</span></span>
-        <span class="hud-metric"><span class="v"><span id="hud-res">—</span> · <span id="hud-codec">H.265</span></span></span>
+        <span class="hud-metric"><span class="v"><span id="hud-res">—</span> · <span id="hud-codec">H.265</span> · <span id="hud-chroma">4:2:0</span></span></span>
+        <span class="hud-metric"><span class="v" id="hud-renderer">Metal 0-Copy</span></span>
         <span class="hud-metric hud-drop hidden" id="hud-drop-metric"><span class="k">丢帧</span><span class="v" id="hud-drop">0</span></span>
       </div>
       <div class="hud-actions">
+        <select id="hud-display-select" class="hud-select hidden" title="切换远程显示器" aria-label="切换远程显示器"></select>
+        <button id="btn-chroma" class="hud-btn" title="切换色彩深度 (4:2:0 / 10-bit P010 / 4:4:4)">色彩: 4:2:0</button>
+        <button id="btn-cas" class="hud-btn active" title="AMD FidelityFX CAS 自适应锐化">锐化: 开</button>
         <button id="btn-cad" class="hud-btn">Ctrl+Alt+Del</button>
         <button id="btn-fullscreen" class="hud-btn">全屏</button>
         <button id="btn-disconnect" class="hud-btn danger">断开</button>

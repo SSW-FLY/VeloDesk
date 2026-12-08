@@ -4,18 +4,23 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tokio::sync::{watch, Mutex};
 use velodesk_capture::{has_screen_permission, request_screen_permission};
+use velodesk_codec::DecoderDeviceTarget;
 use velodesk_host::{
     generate_temp_password, run_host_supervisor, HostConfig, HostRuntimeStatus, LiveHostSettings,
     QualityPreset,
 };
 use velodesk_input::{has_accessibility_permission, request_accessibility_permission};
-use velodesk_protocol::{DeviceId, InputEvent, SpecialAction};
-use velodesk_viewer::{connect_viewer, ConnectParams, LiveTelemetry, ViewerHandle};
+use velodesk_protocol::{ChromaFormat, DeviceId, InputEvent, SpecialAction};
+use velodesk_renderer::{HudHitRect, NativeRenderer, RenderSurfaceHandle};
+use velodesk_viewer::{
+    connect_viewer_with_device, ConnectParams, LiveTelemetry, RemoteDisplayState, ViewerHandle,
+};
 
 struct AppState {
     cfg_path: PathBuf,
@@ -24,6 +29,15 @@ struct AppState {
     settings_tx: watch::Sender<LiveHostSettings>,
     host_status_rx: watch::Receiver<HostRuntimeStatus>,
     active_viewer: Mutex<Option<Arc<ViewerHandle>>>,
+    native_renderer: Arc<std::sync::Mutex<Option<NativeRenderer>>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectResultDto {
+    native_renderer: bool,
+    native_input: bool,
+    renderer_name: String,
 }
 
 impl AppState {
@@ -162,6 +176,59 @@ fn set_macos_remote_menu(app: &AppHandle, remote_active: bool) {
 #[cfg(not(target_os = "macos"))]
 fn set_macos_remote_menu(_app: &AppHandle, _remote_active: bool) {}
 
+fn ensure_native_renderer(
+    app: &AppHandle,
+    slot: &Arc<std::sync::Mutex<Option<NativeRenderer>>>,
+) -> Option<(DecoderDeviceTarget, String)> {
+    if let Ok(guard) = slot.lock() {
+        if let Some(r) = guard.as_ref() {
+            return Some((r.decoder_device_target(), r.renderer_name().to_string()));
+        }
+    }
+
+    let win = app.get_webview_window("main")?;
+    let wh = win.window_handle().ok()?;
+    let surface_handle = match wh.as_raw() {
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(h) => RenderSurfaceHandle::MacNsView(h.ns_view.as_ptr()),
+        #[cfg(target_os = "windows")]
+        RawWindowHandle::Win32(h) => RenderSurfaceHandle::WinHwnd(h.hwnd.get()),
+        _ => return None,
+    };
+
+    match NativeRenderer::attach(surface_handle) {
+        Ok(renderer) => {
+            let target = renderer.decoder_device_target();
+            let name = renderer.renderer_name().to_string();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(renderer);
+            }
+            Some((target, name))
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "native GPU renderer unavailable; falling back to WebGL2 canvas"
+            );
+            None
+        }
+    }
+}
+
+fn set_window_transparent_bg(app: &AppHandle, transparent: bool) {
+    #[cfg(target_os = "windows")]
+    if let Some(win) = app.get_webview_window("main") {
+        let color = if transparent {
+            tauri::window::Color(0, 0, 0, 0)
+        } else {
+            tauri::window::Color(246, 246, 244, 255)
+        };
+        let _ = win.set_background_color(Some(color));
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (app, transparent);
+}
+
 #[tauri::command]
 async fn connect_remote(
     app: AppHandle,
@@ -169,7 +236,7 @@ async fn connect_remote(
     target_device_id: String,
     password: String,
     on_frame: Channel<InvokeResponseBody>,
-) -> Result<(), String> {
+) -> Result<ConnectResultDto, String> {
     let target = DeviceId::parse_str(&target_device_id)
         .map_err(|_| "请输入有效的 9 位数字设备码".to_string())?;
     let (signaling_url, stun_server) = {
@@ -182,39 +249,105 @@ async fn connect_remote(
         prev.disconnect();
     }
 
-    let mut handle = connect_viewer(ConnectParams {
-        signaling_url,
-        stun_server,
-        target_device_id: target,
-        password,
-    })
+    let native_info = ensure_native_renderer(&app, &state.native_renderer);
+    let (decoder_device, use_native, renderer_name) = match native_info {
+        Some((dev, name)) => (dev, true, name),
+        None => (DecoderDeviceTarget::default(), false, "WebGL2".to_string()),
+    };
+
+    let mut handle = connect_viewer_with_device(
+        ConnectParams {
+            signaling_url,
+            stun_server,
+            target_device_id: target,
+            password,
+        },
+        decoder_device,
+        use_native,
+    )
     .await
     .map_err(|e| e.to_string())?;
 
     let frame_rx = handle
         .take_frame_rx()
         .ok_or_else(|| "frame receiver already taken".to_string())?;
+    let cursor_rx = handle.take_cursor_rx();
+    let input_tx = handle.input_tx.clone();
     let shared = Arc::new(handle);
     *state.active_viewer.lock().await = Some(shared);
     set_macos_remote_menu(&app, true);
 
-    // Pump compact NV12/BGRA frames straight into WebGL2 frontend via zero-base64 Tauri v2 raw IPC!
-    // Wire layout: [u16 BE width][u16 BE height][u8 format: 0=BGRA, 1=NV12][pixel bytes]
-    tokio::spawn(async move {
-        let mut frame_rx = frame_rx;
-        while let Some(frame) = frame_rx.recv().await {
-            let mut packet = Vec::with_capacity(5 + frame.data.len());
-            packet.extend_from_slice(&frame.width.to_be_bytes());
-            packet.extend_from_slice(&frame.height.to_be_bytes());
-            packet.push(frame.format as u8);
-            packet.extend_from_slice(&frame.data);
-            if on_frame.send(InvokeResponseBody::Raw(packet)).is_err() {
-                break;
+    if use_native {
+        set_window_transparent_bg(&app, true);
+        if let Ok(guard) = state.native_renderer.lock() {
+            if let Some(r) = guard.as_ref() {
+                let tx = input_tx.clone();
+                r.set_input_callback(Some(Arc::new(move |ev| {
+                    let _ = tx.send(ev);
+                })));
+                r.set_active(true);
             }
         }
-    });
 
-    Ok(())
+        // Dedicated OS present thread: hands zero-copy GPU frames straight from VideoToolbox /
+        // D3D11VA into Metal CAMetalLayer / DirectComposition Flip-Discard (0 bytes over Tauri IPC!).
+        let renderer_for_frames = state.native_renderer.clone();
+        let _ = std::thread::Builder::new()
+            .name("velodesk-present".into())
+            .spawn(move || {
+                let mut frame_rx = frame_rx;
+                while let Some(frame) = frame_rx.blocking_recv() {
+                    if let Ok(mut guard) = renderer_for_frames.lock() {
+                        if let Some(r) = guard.as_mut() {
+                            if let Err(e) = r.present(&frame) {
+                                tracing::debug!(error = %e, "native GPU present skipped frame");
+                            }
+                        }
+                    }
+                }
+            });
+
+        // Hardware 0ms OS cursor update loop (NSCursor on macOS, CreateIconIndirect/SetCursor on Windows).
+        if let Some(mut cursor_rx) = cursor_rx {
+            let renderer_for_cursor = state.native_renderer.clone();
+            tokio::spawn(async move {
+                while let Some(cursor) = cursor_rx.recv().await {
+                    if let Ok(guard) = renderer_for_cursor.lock() {
+                        if let Some(r) = guard.as_ref() {
+                            r.apply_cursor(&cursor);
+                        }
+                    }
+                }
+            });
+        }
+
+        tracing::info!(renderer = %renderer_name, "zero-copy native GPU viewer rendering active");
+        Ok(ConnectResultDto {
+            native_renderer: true,
+            native_input: true,
+            renderer_name,
+        })
+    } else {
+        // Fallback WebGL2 path if native GPU layer is unavailable.
+        tokio::spawn(async move {
+            let mut frame_rx = frame_rx;
+            while let Some(frame) = frame_rx.recv().await {
+                let mut packet = Vec::with_capacity(5 + frame.data.len());
+                packet.extend_from_slice(&frame.width.to_be_bytes());
+                packet.extend_from_slice(&frame.height.to_be_bytes());
+                packet.push(frame.format as u8);
+                packet.extend_from_slice(&frame.data);
+                if on_frame.send(InvokeResponseBody::Raw(packet)).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(ConnectResultDto {
+            native_renderer: false,
+            native_input: false,
+            renderer_name,
+        })
+    }
 }
 
 #[tauri::command]
@@ -222,7 +355,48 @@ async fn disconnect_remote(app: AppHandle, state: State<'_, AppState>) -> Result
     if let Some(v) = state.active_viewer.lock().await.take() {
         v.disconnect();
     }
+    if let Ok(guard) = state.native_renderer.lock() {
+        if let Some(r) = guard.as_ref() {
+            r.set_input_callback(None);
+            r.set_active(false);
+            r.reset_cursor();
+        }
+    }
+    set_window_transparent_bg(&app, false);
     set_macos_remote_menu(&app, false);
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_cas_sharpness(state: State<'_, AppState>, sharpness: f32) -> Result<(), String> {
+    if let Ok(guard) = state.native_renderer.lock() {
+        if let Some(r) = guard.as_ref() {
+            r.set_cas_sharpness(sharpness);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_hud_bounds(
+    state: State<'_, AppState>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    visible: bool,
+) -> Result<(), String> {
+    if let Ok(guard) = state.native_renderer.lock() {
+        if let Some(r) = guard.as_ref() {
+            r.set_hud_rect(HudHitRect {
+                x,
+                y,
+                width,
+                height,
+                visible,
+            });
+        }
+    }
     Ok(())
 }
 
@@ -242,6 +416,38 @@ async fn get_telemetry(state: State<'_, AppState>) -> Result<LiveTelemetry, Stri
     } else {
         Ok(LiveTelemetry::default())
     }
+}
+
+#[tauri::command]
+async fn get_remote_displays(state: State<'_, AppState>) -> Result<RemoteDisplayState, String> {
+    let guard = state.active_viewer.lock().await;
+    if let Some(v) = guard.as_ref() {
+        Ok(v.displays_rx.borrow().clone())
+    } else {
+        Ok(RemoteDisplayState::default())
+    }
+}
+
+#[tauri::command]
+async fn select_remote_display(state: State<'_, AppState>, display_id: u32) -> Result<(), String> {
+    if let Some(v) = state.active_viewer.lock().await.as_ref() {
+        v.select_display(display_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_remote_chroma(state: State<'_, AppState>, chroma: String) -> Result<(), String> {
+    let fmt = match chroma.as_str() {
+        "yuv420" => ChromaFormat::Yuv420,
+        "yuv444" => ChromaFormat::Yuv444,
+        "p010" => ChromaFormat::Yuv420P10,
+        _ => return Err("unknown chroma format (expected yuv420, p010, or yuv444)".into()),
+    };
+    if let Some(v) = state.active_viewer.lock().await.as_ref() {
+        v.request_chroma(fmt);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -418,6 +624,7 @@ fn main() {
             settings_tx,
             host_status_rx: status_rx,
             active_viewer: Mutex::new(None),
+            native_renderer: Arc::new(std::sync::Mutex::new(None)),
         })
         .setup(move |_app| {
             tauri::async_runtime::spawn(async move {
@@ -433,7 +640,12 @@ fn main() {
             request_os_permissions,
             connect_remote,
             disconnect_remote,
+            set_cas_sharpness,
+            set_hud_bounds,
             get_telemetry,
+            get_remote_displays,
+            select_remote_display,
+            set_remote_chroma,
             send_mouse_abs,
             send_mouse_button,
             send_mouse_wheel,

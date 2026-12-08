@@ -1,25 +1,31 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
-use velodesk_codec::{create_hardware_decoder, DecodedFrame, VideoDecoder};
+#[cfg(target_os = "windows")]
+use velodesk_codec::create_hardware_decoder;
+use velodesk_codec::{
+    create_hardware_decoder_for_device, DecodedFrame, DecoderDeviceTarget, VideoDecoder,
+};
 use velodesk_input::keymap::mods;
 use velodesk_input::{ClipboardSync, CrossOsMapper, PlatformOs};
 use velodesk_protocol::{
-    AuthChallenge, CandidateKind, ClipboardPayload, DeviceId, HandshakeResp, IceCandidate,
-    InputEvent, MsgType, PacketFlags, PacketHeader, PasswordVerifier, RelayBindPacket, RelayToken,
-    SignalingMessage, VideoCodec, ViewerHandshake, WirePacket,
+    chroma_flags, codec_flags, feature_flags, AuthChallenge, CandidateKind, ChromaFormat,
+    ClipboardPayload, CursorUpdate, DeviceId, DisplayConfigMsg, DisplayDescriptor, HandshakeResp,
+    IceCandidate, InputEvent, MsgType, PacketFlags, PacketHeader, PasswordVerifier,
+    RelayBindPacket, RelayToken, ScalingMode, SessionCapabilities, SignalingMessage, VideoCodec,
+    VideoFramePayload, ViewerHandshake, WirePacket, LAN_UDP_PACKET_LEN,
 };
 use velodesk_transport::{
-    discover_local_lan_candidates, race_udp_hole_punch, stun_discover_reflexive, AbrConfig,
-    SessionEvent, VeloSession,
+    bind_tuned_udp_socket, discover_local_lan_candidates, race_udp_hole_punch,
+    stun_discover_reflexive, AbrConfig, SessionEvent, VeloSession, DEFAULT_UDP_SOCKET_BUF_BYTES,
 };
 
 #[derive(Debug, Error)]
@@ -51,8 +57,9 @@ pub struct ConnectParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveTelemetry {
     pub connected: bool,
-    pub route: String, // "LAN P2P" / "IPv4 P2P" / "Aliyun Relay"
-    pub codec: String, // "H.265" / "H.264"
+    pub route: String, // "LAN P2P" / "IPv4 P2P" / "Relay"
+    pub codec: String, // "H.265" / "H.264" / "AV1"
+    pub chroma: String, // "4:2:0" / "10-bit" / "4:4:4"
     pub width: u16,
     pub height: u16,
     pub rtt_ms: u16,
@@ -68,6 +75,7 @@ impl Default for LiveTelemetry {
             connected: false,
             route: "Connecting".into(),
             codec: "-".into(),
+            chroma: "4:2:0".into(),
             width: 0,
             height: 0,
             rtt_ms: 0,
@@ -79,11 +87,21 @@ impl Default for LiveTelemetry {
     }
 }
 
+/// Active multi-display inventory reported by the remote Host.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemoteDisplayState {
+    pub active_display_id: u32,
+    pub displays: Vec<DisplayDescriptor>,
+}
+
 pub struct ViewerHandle {
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub clipboard_nudge_tx: mpsc::UnboundedSender<()>,
+    display_cmd_tx: mpsc::UnboundedSender<DisplayConfigMsg>,
     frame_rx: Option<mpsc::Receiver<DecodedFrame>>,
+    cursor_rx: Option<mpsc::Receiver<CursorUpdate>>,
     pub telemetry_rx: watch::Receiver<LiveTelemetry>,
+    pub displays_rx: watch::Receiver<RemoteDisplayState>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -92,8 +110,24 @@ impl ViewerHandle {
         self.frame_rx.take()
     }
 
+    pub fn take_cursor_rx(&mut self) -> Option<mpsc::Receiver<CursorUpdate>> {
+        self.cursor_rx.take()
+    }
+
     pub fn sync_clipboard_now(&self) {
         let _ = self.clipboard_nudge_tx.send(());
+    }
+
+    pub fn select_display(&self, display_id: u32) {
+        let _ = self
+            .display_cmd_tx
+            .send(DisplayConfigMsg::SelectDisplay { display_id });
+    }
+
+    pub fn request_chroma(&self, chroma: ChromaFormat) {
+        let _ = self
+            .display_cmd_tx
+            .send(DisplayConfigMsg::RequestChroma { chroma });
     }
 
     pub fn disconnect(&self) {
@@ -101,12 +135,102 @@ impl ViewerHandle {
     }
 }
 
-/// Establishes an end-to-end encrypted, UDP-first VeloDesk viewer session to a 9-digit DeviceId.
+struct DecodeTelemetryAtomic {
+    decoded_frames: AtomicU32,
+    width: AtomicU32,
+    height: AtomicU32,
+    codec_wire: AtomicU8,
+    chroma_wire: AtomicU8,
+}
+
+impl Default for DecodeTelemetryAtomic {
+    fn default() -> Self {
+        Self {
+            decoded_frames: AtomicU32::new(0),
+            width: AtomicU32::new(0),
+            height: AtomicU32::new(0),
+            codec_wire: AtomicU8::new(0),
+            chroma_wire: AtomicU8::new(ChromaFormat::Yuv420 as u8),
+        }
+    }
+}
+
+fn probe_local_hevc_decode() -> bool {
+    static CAN_HEVC: OnceLock<bool> = OnceLock::new();
+    *CAN_HEVC.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            true
+        }
+        #[cfg(target_os = "windows")]
+        {
+            create_hardware_decoder(VideoCodec::H265, 1920, 1080).is_ok()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            false
+        }
+    })
+}
+
+fn probe_local_av1_decode() -> bool {
+    static CAN_AV1: OnceLock<bool> = OnceLock::new();
+    *CAN_AV1.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            create_hardware_decoder(VideoCodec::Av1, 1920, 1080).is_ok()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    })
+}
+
+fn local_viewer_capabilities() -> SessionCapabilities {
+    let mut codecs = codec_flags::H264;
+    if probe_local_hevc_decode() {
+        codecs |= codec_flags::H265;
+    }
+    if probe_local_av1_decode() {
+        codecs |= codec_flags::AV1;
+    }
+    SessionCapabilities {
+        codecs,
+        chromas: chroma_flags::YUV420_8 | chroma_flags::YUV420_10 | chroma_flags::YUV444_8,
+        features: feature_flags::STRIPED_FEC
+            | feature_flags::DYNAMIC_RESOLUTION
+            | feature_flags::HARDWARE_CURSOR
+            | feature_flags::SLICE_STREAMING,
+        max_width: 5120,
+        max_height: 2880,
+        max_fps: 120,
+        viewport_width: 0,
+        viewport_height: 0,
+        scale_factor_x100: 100,
+        scaling_mode: ScalingMode::Native,
+        platform_os: PlatformOs::current().to_wire_byte(),
+    }
+}
+
+/// Establishes an end-to-end encrypted, UDP-first VeloDesk viewer session (CPU pixel output).
 pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
+    connect_viewer_with_device(params, DecoderDeviceTarget::default(), false).await
+}
+
+/// Establishes an end-to-end encrypted VeloDesk viewer session with optional zero-copy GPU
+/// hardware decoding bound directly to the native Metal / DirectComposition renderer device.
+pub async fn connect_viewer_with_device(
+    params: ConnectParams,
+    decoder_device: DecoderDeviceTarget,
+    zero_copy_gpu: bool,
+) -> Result<ViewerHandle> {
     let socket = Arc::new(
-        UdpSocket::bind("0.0.0.0:0")
-            .await
-            .map_err(|e| ViewerError::Transport(e.to_string()))?,
+        bind_tuned_udp_socket(
+            "0.0.0.0:0".parse().unwrap(),
+            DEFAULT_UDP_SOCKET_BUF_BYTES,
+        )
+        .map_err(|e| ViewerError::Transport(e.to_string()))?,
     );
     let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
 
@@ -179,7 +303,7 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
             }
         };
 
-    // 3. Race IPv4 P2P UDP hole punch (800ms budget) -> seamless Relay fallback!
+    // 3. Race IPv4 P2P UDP hole punch (1200ms budget) -> seamless Relay fallback!
     let punch_key: [u8; 32] = hex::decode(&punch_key_hex)
         .map_err(|e| ViewerError::Transport(e.to_string()))?
         .try_into()
@@ -227,8 +351,7 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
             .map_err(|e| ViewerError::Transport(e.to_string()))?;
     }
 
-    // 4. Perform 1-RTT E2EE Handshake (verifies Host's Ed25519 identity pubkey!).
-    //    Retries across 4.2s and auto-rescues via Relay if direct path is blocked asymmetrically.
+    // 4. Perform 1-RTT E2EE v2 Handshake (verifies Host's Ed25519 identity pubkey & cipher).
     let host_pubkey: [u8; 32] = hex::decode(&host_pubkey_hex)
         .map_err(|e| ViewerError::Transport(e.to_string()))?
         .try_into()
@@ -248,7 +371,6 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
     let mut crypto = {
         let mut res = None;
         for attempt in 0..12 {
-            // If direct P2P handshake got no reply after 4 attempts (~1.4s), seamlessly switch to Relay!
             if attempt == 4 && peer_addr != relay_addr {
                 peer_addr = relay_addr;
                 route_label = "Relay".into();
@@ -314,7 +436,6 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
         &challenge.password_salt,
         &challenge.challenge_nonce,
     );
-    // Append Viewer PlatformOs byte (33rd byte; older hosts safely ignore trailing byte).
     let mut proof_payload = Vec::with_capacity(33);
     proof_payload.extend_from_slice(&proof.encode());
     proof_payload.push(PlatformOs::current().to_wire_byte());
@@ -354,18 +475,25 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
 
     let viewer_os = PlatformOs::current();
     let mapper = CrossOsMapper::new(viewer_os, host_os);
+    let is_relay = peer_addr == relay_addr;
+    let viewer_caps = local_viewer_capabilities();
     info!(
         session_id,
         route = %route_label,
         %peer_addr,
+        cipher = ?crypto.cipher_suite(),
+        codecs_mask = viewer_caps.codecs,
         ?viewer_os,
         ?host_os,
-        "Viewer authenticated! streaming live"
+        "Viewer authenticated! starting decoupled network + hardware decode pipeline"
     );
 
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
     let (clipboard_nudge_tx, mut clipboard_nudge_rx) = mpsc::unbounded_channel::<()>();
+    let (display_cmd_tx, mut display_cmd_rx) = mpsc::unbounded_channel::<DisplayConfigMsg>();
     let (frame_tx, frame_rx) = mpsc::channel::<DecodedFrame>(3);
+    let (cursor_tx, cursor_rx) = mpsc::channel::<CursorUpdate>(16);
+    let (displays_tx, displays_rx) = watch::channel(RemoteDisplayState::default());
     let (telemetry_tx, telemetry_rx) = watch::channel(LiveTelemetry {
         connected: true,
         route: route_label.clone(),
@@ -374,39 +502,133 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
     });
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+    // Spawn dedicated OS decoder thread so hardware/software decode NEVER stalls UDP socket receive,
+    // NACK generation, or P0 mouse/keyboard forwarding at 4K@60~120fps!
+    let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<VideoFramePayload>(3);
+    let dec_metrics = Arc::new(DecodeTelemetryAtomic::default());
+    let dec_metrics_worker = dec_metrics.clone();
+
+    let _dec_thread = std::thread::Builder::new()
+        .name(format!("velodesk-dec-{session_id}"))
+        .spawn(move || {
+            let mut decoder: Option<(VideoCodec, ChromaFormat, u16, u16, Box<dyn VideoDecoder>)> =
+                None;
+            while let Ok(frame) = dec_rx.recv() {
+                // Rebuild decoder cleanly on codec, chroma/bit-depth, OR dynamic resolution (DRS) changes!
+                let need_dec = decoder.as_ref().is_none_or(|(c, ch, w, h, _)| {
+                    *c != frame.codec
+                        || *ch != frame.chroma
+                        || *w != frame.width
+                        || *h != frame.height
+                });
+                if need_dec {
+                    match create_hardware_decoder_for_device(
+                        frame.codec,
+                        frame.width,
+                        frame.height,
+                        &decoder_device,
+                    ) {
+                        Ok(d) => {
+                            info!(
+                                codec = ?frame.codec,
+                                chroma = ?frame.chroma,
+                                width = frame.width,
+                                height = frame.height,
+                                zero_copy_gpu,
+                                "viewer decoder initialized"
+                            );
+                            decoder =
+                                Some((frame.codec, frame.chroma, frame.width, frame.height, d));
+                            dec_metrics_worker
+                                .codec_wire
+                                .store(frame.codec as u8, Ordering::Relaxed);
+                            dec_metrics_worker
+                                .chroma_wire
+                                .store(frame.chroma as u8, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            warn!(error = %e, codec = ?frame.codec, "failed to create decoder");
+                            continue;
+                        }
+                    }
+                }
+                if let Some((_, _, _, _, dec)) = &mut decoder {
+                    let dec_res = if zero_copy_gpu {
+                        dec.decode_zero_copy(&frame.bitstream)
+                    } else {
+                        dec.decode(&frame.bitstream)
+                    };
+                    match dec_res {
+                        Ok(decoded) => {
+                            dec_metrics_worker
+                                .width
+                                .store(decoded.width as u32, Ordering::Relaxed);
+                            dec_metrics_worker
+                                .height
+                                .store(decoded.height as u32, Ordering::Relaxed);
+                            dec_metrics_worker
+                                .chroma_wire
+                                .store(frame.chroma as u8, Ordering::Relaxed);
+                            dec_metrics_worker
+                                .decoded_frames
+                                .fetch_add(1, Ordering::Relaxed);
+                            let _ = frame_tx.try_send(decoded);
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "decoder waiting for next IDR");
+                        }
+                    }
+                }
+            }
+        });
+
     tokio::spawn(async move {
         let mut session = VeloSession::new(crypto, AbrConfig::default());
-        let mut decoder: Option<(VideoCodec, Box<dyn VideoDecoder>)> = None;
         let mut clipboard = ClipboardSync::native();
         let start = Instant::now();
-        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        let mut tick = tokio::time::interval(Duration::from_millis(8));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_clipboard_poll = Instant::now();
-        let mut fps_frames = 0u32;
         let mut fps_bytes = 0u64;
         let mut last_hud = Instant::now();
         let mut buf = [0u8; 2048];
-        let mut last_w = 0u16;
-        let mut last_h = 0u16;
+
+        // Announce Viewer hardware/display capabilities + probe LAN MTU immediately.
+        let _ = session.send_display_config(&DisplayConfigMsg::Capabilities(viewer_caps), 0);
+        if !is_relay {
+            let _ = session.probe_mtu(LAN_UDP_PACKET_LEN as u16, 0);
+        }
 
         // Sync Viewer's existing clipboard on connect so pre-copied text can be pasted right away.
         if let Some(initial_text) = clipboard.read_initial_for_sync() {
             if let Ok(payload) = ClipboardPayload::from_utf8_text(&initial_text) {
                 let now_ms = start.elapsed().as_millis() as u64;
-                if session.enqueue_clipboard(&payload, now_ms).is_ok() {
-                    if let Ok(batch) = session.drain_outbound(32, now_ms) {
-                        for (_, wire) in batch {
-                            let _ = socket.send_to(&wire, peer_addr).await;
-                        }
-                    }
-                }
+                let _ = session.enqueue_clipboard(&payload, now_ms);
+            }
+        }
+        if let Ok(batch) = session.drain_outbound(64, 0) {
+            for (_, wire) in batch {
+                let _ = socket.send_to(&wire, peer_addr).await;
             }
         }
 
         loop {
             tokio::select! {
+                biased;
+
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         break;
+                    }
+                }
+                Some(cfg_msg) = display_cmd_rx.recv() => {
+                    let now_ms = start.elapsed().as_millis() as u64;
+                    if session.send_display_config(&cfg_msg, now_ms).is_ok() {
+                        if let Ok(batch) = session.drain_outbound(32, now_ms) {
+                            for (_, wire) in batch {
+                                let _ = socket.send_to(&wire, peer_addr).await;
+                            }
+                        }
                     }
                 }
                 Some(()) = clipboard_nudge_rx.recv() => {
@@ -415,7 +637,7 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
                     if let Some(text) = clipboard.poll_local_change() {
                         if let Ok(payload) = ClipboardPayload::from_utf8_text(&text) {
                             if session.enqueue_clipboard(&payload, now_ms).is_ok() {
-                                if let Ok(batch) = session.drain_outbound(32, now_ms) {
+                                if let Ok(batch) = session.drain_outbound(64, now_ms) {
                                     for (_, wire) in batch {
                                         let _ = socket.send_to(&wire, peer_addr).await;
                                     }
@@ -428,19 +650,17 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
                     let now_ms = start.elapsed().as_millis() as u64;
                     let translated = mapper.translate(inp);
 
-                    // Flush any freshly copied local clipboard text RIGHT BEFORE a paste shortcut
-                    // (Cmd+V / Ctrl+V / Shift+Insert) so the remote host receives the clipboard first!
                     let is_paste_chord = matches!(
                         translated,
                         InputEvent::Key {
-                            scancode: 0x19, // HID 'V'
+                            scancode: 0x19,
                             pressed: true,
                             modifiers,
                         } if (modifiers & (mods::CTRL | mods::META)) != 0
                     ) || matches!(
                         translated,
                         InputEvent::Key {
-                            scancode: 0x49, // HID Insert
+                            scancode: 0x49,
                             pressed: true,
                             modifiers,
                         } if (modifiers & mods::SHIFT) != 0
@@ -455,7 +675,6 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
                                             let _ = socket.send_to(&wire, peer_addr).await;
                                         }
                                     }
-                                    // Brief head-start so the remote OS writes the clipboard before Ctrl/Cmd+V lands.
                                     tokio::time::sleep(Duration::from_millis(25)).await;
                                 }
                             }
@@ -473,50 +692,42 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
                     if let Ok((n, _)) = recv {
                         fps_bytes += n as u64;
                         let now_ms = start.elapsed().as_millis() as u64;
-                        if let Ok(events) = session.on_datagram(&buf[..n], now_ms) {
-                            for ev in events {
-                                match ev {
-                                    SessionEvent::VideoFrame { frame, .. } => {
-                                        let need_dec = decoder
-                                            .as_ref()
-                                            .is_none_or(|(c, _)| *c != frame.codec);
-                                        if need_dec {
-                                            if let Ok(d) = create_hardware_decoder(frame.codec, frame.width, frame.height) {
-                                                decoder = Some((frame.codec, d));
-                                            }
-                                        }
-                                        if let Some((_, dec)) = &mut decoder {
-                                            match dec.decode(&frame.bitstream) {
-                                                Ok(decoded) => {
-                                                    last_w = decoded.width;
-                                                    last_h = decoded.height;
-                                                    fps_frames += 1;
-                                                    let _ = frame_tx.try_send(decoded);
-                                                }
-                                                Err(e) => {
-                                                    warn!(error = %e, "decoder waiting for next IDR");
-                                                }
-                                            }
-                                        }
-                                    }
-                                    SessionEvent::Clipboard(clip) => {
-                                        match clip.decode_utf8_text() {
-                                            Ok(Some(text)) => {
-                                                if clipboard.apply_remote_text(&text) {
-                                                    info!(
-                                                        session_id,
-                                                        bytes = text.len(),
-                                                        "applied remote clipboard text on viewer"
-                                                    );
-                                                }
-                                            }
-                                            Ok(None) => {}
-                                            Err(e) => {
-                                                warn!(session_id, error = %e, "failed to decode remote clipboard");
-                                            }
-                                        }
-                                    }
-                                    _ => {}
+                        handle_viewer_datagram(
+                            &mut buf[..n],
+                            now_ms,
+                            &mut session,
+                            &dec_tx,
+                            &cursor_tx,
+                            &displays_tx,
+                            &mut clipboard,
+                            session_id,
+                        );
+                        // High-PPS batch drain (up to 64 packets/wakeup) keeps 4K@120fps jitter-free!
+                        for _ in 0..64 {
+                            match socket.try_recv_from(&mut buf) {
+                                Ok((m, _)) => {
+                                    fps_bytes += m as u64;
+                                    let ts = start.elapsed().as_millis() as u64;
+                                    handle_viewer_datagram(
+                                        &mut buf[..m],
+                                        ts,
+                                        &mut session,
+                                        &dec_tx,
+                                        &cursor_tx,
+                                        &displays_tx,
+                                        &mut clipboard,
+                                        session_id,
+                                    );
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        // Immediately flush any P0 responses (MTU Pong / ClipboardAck / Keepalive Pong).
+                        if session.scheduler().p0_len() > 0 {
+                            let ts = start.elapsed().as_millis() as u64;
+                            if let Ok(batch) = session.drain_outbound(32, ts) {
+                                for (_, wire) in batch {
+                                    let _ = socket.send_to(&wire, peer_addr).await;
                                 }
                             }
                         }
@@ -526,7 +737,6 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
                     let now_ms = start.elapsed().as_millis() as u64;
                     let _ = session.tick(now_ms);
 
-                    // Poll viewer OS clipboard cheaply (~8Hz) for Viewer -> Host sync.
                     if last_clipboard_poll.elapsed() >= Duration::from_millis(120) {
                         last_clipboard_poll = Instant::now();
                         if let Some(text) = clipboard.poll_local_change() {
@@ -534,33 +744,38 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
                                 if let Err(e) = session.enqueue_clipboard(&payload, now_ms) {
                                     warn!(session_id, error = %e, "failed to enqueue viewer clipboard");
                                 } else {
-                                    info!(
-                                        session_id,
-                                        bytes = text.len(),
-                                        "queued viewer clipboard text for host"
-                                    );
+                                    info!(session_id, bytes = text.len(), "queued viewer clipboard text for host");
                                 }
                             }
                         }
                     }
 
-                    if let Ok(batch) = session.drain_outbound(32, now_ms) {
+                    if let Ok(batch) = session.drain_outbound(64, now_ms) {
                         for (_, wire) in batch {
                             let _ = socket.send_to(&wire, peer_addr).await;
                         }
                     }
                     if last_hud.elapsed() >= Duration::from_secs(1) {
                         let secs = last_hud.elapsed().as_secs_f32().max(0.001);
-                        let codec_str = match decoder.as_ref().map(|(c, _)| *c) {
-                            Some(VideoCodec::H265) => "H.265",
-                            Some(VideoCodec::H264) => "H.264",
-                            Some(VideoCodec::Av1) => "AV1",
-                            None => "-",
+                        let fps_frames = dec_metrics.decoded_frames.swap(0, Ordering::Relaxed);
+                        let last_w = dec_metrics.width.load(Ordering::Relaxed) as u16;
+                        let last_h = dec_metrics.height.load(Ordering::Relaxed) as u16;
+                        let codec_str = match VideoCodec::try_from(dec_metrics.codec_wire.load(Ordering::Relaxed)) {
+                            Ok(VideoCodec::H265) => "H.265",
+                            Ok(VideoCodec::H264) => "H.264",
+                            Ok(VideoCodec::Av1) => "AV1",
+                            Err(_) => "-",
+                        };
+                        let chroma_str = match ChromaFormat::try_from(dec_metrics.chroma_wire.load(Ordering::Relaxed)) {
+                            Ok(ChromaFormat::Yuv444) => "4:4:4",
+                            Ok(ChromaFormat::Yuv420P10) => "10-bit",
+                            _ => "4:2:0",
                         };
                         let _ = telemetry_tx.send(LiveTelemetry {
                             connected: true,
                             route: route_label.clone(),
                             codec: codec_str.into(),
+                            chroma: chroma_str.into(),
                             width: last_w,
                             height: last_h,
                             rtt_ms: session.current_rtt_ms(),
@@ -569,22 +784,79 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
                             fec_recovered_frames: session.stats.video_frames_fec_recovered,
                             dropped_frames: session.stats.video_frames_dropped_timeout,
                         });
-                        fps_frames = 0;
                         fps_bytes = 0;
                         last_hud = Instant::now();
                     }
                 }
             }
         }
+        // Dropping `dec_tx` cleanly terminates the dedicated OS decoder thread.
+        drop(dec_tx);
     });
 
     Ok(ViewerHandle {
         input_tx,
         clipboard_nudge_tx,
+        display_cmd_tx,
         frame_rx: Some(frame_rx),
+        cursor_rx: Some(cursor_rx),
         telemetry_rx,
+        displays_rx,
         shutdown_tx,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_viewer_datagram(
+    buf: &mut [u8],
+    now_ms: u64,
+    session: &mut VeloSession,
+    dec_tx: &std::sync::mpsc::SyncSender<VideoFramePayload>,
+    cursor_tx: &mpsc::Sender<CursorUpdate>,
+    displays_tx: &watch::Sender<RemoteDisplayState>,
+    clipboard: &mut ClipboardSync,
+    session_id: u32,
+) {
+    if let Ok(events) = session.on_datagram_in_place(buf, now_ms) {
+        for ev in events {
+            match ev {
+                SessionEvent::VideoFrame { frame, .. } => {
+                    let _ = dec_tx.try_send(frame);
+                }
+                SessionEvent::Cursor(cursor) => {
+                    let _ = cursor_tx.try_send(cursor);
+                }
+                SessionEvent::DisplayConfig(DisplayConfigMsg::DisplayList {
+                    active_display_id,
+                    displays,
+                }) => {
+                    info!(
+                        session_id,
+                        active_display_id,
+                        count = displays.len(),
+                        "received remote host display list"
+                    );
+                    let _ = displays_tx.send(RemoteDisplayState {
+                        active_display_id,
+                        displays,
+                    });
+                }
+                SessionEvent::Clipboard(clip) => match clip.decode_utf8_text() {
+                    Ok(Some(text)) => {
+                        if clipboard.apply_remote_text(&text) {
+                            info!(session_id, bytes = text.len(), "applied remote clipboard text on viewer");
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => warn!(session_id, error = %e, "failed to decode remote clipboard"),
+                },
+                SessionEvent::MtuUpdated(mtu) => {
+                    info!(session_id, mtu, "PMTUD upgraded viewer session MTU");
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -595,8 +867,8 @@ mod tests {
         use std::time::Instant;
         use velodesk_codec::{create_hardware_decoder, create_hardware_encoder, EncoderConfig};
         use velodesk_protocol::{
-            host_accept_handshake, ChromaFormat, DeviceIdentity, FeedbackPacket, PacketFlags,
-            VideoCodec, VideoFramePayload, ViewerHandshake,
+            host_accept_handshake, ChromaFormat, CipherSuite, DeviceIdentity, FeedbackPacket,
+            PacketFlags, VideoCodec, VideoFramePayload, ViewerHandshake, LAN_UDP_PACKET_LEN,
         };
         use velodesk_transport::{AbrConfig, SessionEvent, VeloSession};
 
@@ -604,17 +876,28 @@ mod tests {
         let (v_hs, init) = ViewerHandshake::start(9001);
         let (resp, host_c) = host_accept_handshake(9001, &host_id, &init).unwrap();
         let viewer_c = v_hs.finish(&resp, &host_id.public_key_bytes()).unwrap();
+        assert_eq!(host_c.cipher_suite(), CipherSuite::Aes128Gcm);
 
         let mut host = VeloSession::new(host_c, AbrConfig::default());
         let mut viewer = VeloSession::new(viewer_c, AbrConfig::default());
 
-        // Turn on 20% adaptive FEC via 5% loss feedback.
+        // Upgrade MTU via PMTUD to 1440B LAN datagrams.
+        host.probe_mtu(LAN_UDP_PACKET_LEN as u16, 1).unwrap();
+        for (_, wire) in host.drain_outbound(8, 1).unwrap() {
+            let _ = viewer.on_datagram(&wire, 2).unwrap();
+        }
+        for (_, wire) in viewer.drain_outbound(8, 2).unwrap() {
+            let _ = host.on_datagram(&wire, 3).unwrap();
+        }
+        assert_eq!(host.video_mtu(), LAN_UDP_PACKET_LEN);
+
+        // Turn on 20% adaptive Striped SIMD FEC via 5% loss feedback.
         host.abr_mut().on_feedback(
             &FeedbackPacket {
                 rtt_ms: 20,
                 delay_gradient_ms: 0,
                 loss_permille: 50,
-                recv_bps: 10_000_000,
+                recv_bps: 60_000_000,
                 acked_ltr_id: 0,
                 acked_frame_id: 0,
             },
@@ -624,7 +907,6 @@ mod tests {
         let w = 1920u16;
         let h = 1080u16;
         let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-        // Smooth desktop-like gradient + UI card regions (realistic 1080p IDR ~45-90KB).
         for y in 0..(h as usize) {
             for x in 0..(w as usize) {
                 let off = (y * (w as usize) + x) * 4;
@@ -647,11 +929,12 @@ mod tests {
             bitrate_bps: 8_000_000,
             fps: 60,
             codec: VideoCodec::H265,
+            chroma: ChromaFormat::Yuv420,
+            slices_per_frame: 1,
         })
         .unwrap();
         let mut dec = create_hardware_decoder(enc.codec(), w, h).unwrap();
 
-        // Warm-up IDR frame through full encrypted + 10% lossy UDP + RS-FEC pipeline!
         let encoded = enc.encode_bgra(&bgra, (w as u32) * 4, true).unwrap();
         let vf = VideoFramePayload {
             codec: encoded.codec,
@@ -666,12 +949,12 @@ mod tests {
         host.send_video_frame(&vf, PacketFlags::NONE.with(PacketFlags::KEYFRAME), 100)
             .unwrap();
         let packets = host.drain_outbound(512, 100).unwrap();
-        assert!(packets.len() >= 10, "1080p IDR should span multiple MTU shards");
+        assert!(packets.len() >= 8, "1080p IDR should span multiple MTU shards");
 
         let mut idr_recovered_via_fec = false;
         for (idx, (_, wire)) in packets.into_iter().enumerate() {
             if idx % 10 == 1 {
-                continue; // Drop 10% of encrypted UDP datagrams!
+                continue;
             }
             for ev in viewer.on_datagram(&wire, 110).unwrap() {
                 if let SessionEvent::VideoFrame {
@@ -687,9 +970,9 @@ mod tests {
                 }
             }
         }
-        assert!(idr_recovered_via_fec, "1080p IDR with 10% UDP drop must recover via RS-FEC");
+        assert!(idr_recovered_via_fec, "1080p IDR with 10% UDP drop must recover via Striped RS-FEC");
 
-        // Also verify a giant >300KB high-entropy 4K-sized frame fragments & reassembles without PayloadTooLarge!
+        // Verify giant 600KB 4K keyframe recovers with 10% loss via Striped SIMD RS-FEC!
         let giant_vf = VideoFramePayload {
             codec: VideoCodec::H265,
             chroma: ChromaFormat::Yuv444,
@@ -698,28 +981,37 @@ mod tests {
             ltr_mark_id: 2,
             ltr_ref_id: 0,
             dirty_rects: vec![],
-            bitstream: bytes::Bytes::from(vec![0x5Au8; 320_000]),
+            bitstream: bytes::Bytes::from(vec![0x5Au8; 600_000]),
         };
         host.send_video_frame(&giant_vf, PacketFlags::NONE.with(PacketFlags::KEYFRAME), 150)
             .unwrap();
-        let giant_pkts = host.drain_outbound(512, 150).unwrap();
-        assert!(giant_pkts.len() > 250);
+        let giant_pkts = host.drain_outbound(2048, 150).unwrap();
+        assert!(giant_pkts.len() > 500);
         let mut giant_ok = false;
-        for (_, wire) in giant_pkts {
+        let mut giant_fec = false;
+        for (idx, (_, wire)) in giant_pkts.into_iter().enumerate() {
+            if idx % 10 == 2 {
+                continue; // 10% loss across all 4K stripes!
+            }
             for ev in viewer.on_datagram(&wire, 160).unwrap() {
-                if let SessionEvent::VideoFrame { frame, .. } = ev {
-                    assert_eq!(frame.bitstream.len(), 320_000);
+                if let SessionEvent::VideoFrame {
+                    frame,
+                    recovered_via_fec,
+                    ..
+                } = ev
+                {
+                    assert_eq!(frame.bitstream.len(), 600_000);
                     giant_ok = true;
+                    giant_fec = recovered_via_fec;
                 }
             }
         }
-        assert!(giant_ok, "giant 320KB 4K keyframe must reassemble cleanly");
+        assert!(giant_ok && giant_fec, "600KB 4K keyframe with 10% loss must recover via Striped RS-FEC");
 
-        // Measure steady-state 1080p P-frame full pipeline (HW encode + ChaCha20 + FEC + 10% loss + HW decode).
+        // Measure steady-state 1080p P-frame full pipeline.
         let mut sum_ms = 0.0f64;
         let runs = 5usize;
         for i in 0..runs {
-            // Simulate realistic window drag / scroll mutation across the frame.
             let stripe = ((i * 120) % (h as usize)) * (w as usize) * 4;
             let end = (stripe + 80_000).min(bgra.len());
             for b in &mut bgra[stripe..end] {
@@ -757,9 +1049,157 @@ mod tests {
             sum_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
         println!(
-            "Steady-state 1080p {:?} FULL PIPELINE (HW encode + ChaCha20 + RS-FEC + 10% UDP drop + HW decode): avg={:.2}ms",
+            "Steady-state 1080p {:?} FULL PIPELINE (HW encode + AES-128-GCM + Striped SIMD FEC + 10% UDP drop + HW decode): avg={:.2}ms",
             enc.codec(),
             sum_ms / (runs as f64)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn benchmark_4k_120fps_transport_aes_gcm_and_striped_simd_fec() {
+        use std::time::Instant;
+        use velodesk_codec::{create_hardware_decoder, create_hardware_encoder, EncoderConfig};
+        use velodesk_protocol::{
+            host_accept_handshake, ChromaFormat, DeviceIdentity, FeedbackPacket, PacketFlags,
+            VideoCodec, VideoFramePayload, ViewerHandshake, LAN_UDP_PACKET_LEN,
+        };
+        use velodesk_transport::{AbrConfig, SessionEvent, VeloSession};
+
+        let host_id = DeviceIdentity::generate();
+        let (v_hs, init) = ViewerHandshake::start(9044);
+        let (resp, host_c) = host_accept_handshake(9044, &host_id, &init).unwrap();
+        let viewer_c = v_hs.finish(&resp, &host_id.public_key_bytes()).unwrap();
+
+        let mut host = VeloSession::new(host_c, AbrConfig::default());
+        let mut viewer = VeloSession::new(viewer_c, AbrConfig::default());
+        host.probe_mtu(LAN_UDP_PACKET_LEN as u16, 1).unwrap();
+        for (_, wire) in host.drain_outbound(4, 1).unwrap() {
+            let _ = viewer.on_datagram(&wire, 2).unwrap();
+        }
+        for (_, wire) in viewer.drain_outbound(4, 2).unwrap() {
+            let _ = host.on_datagram(&wire, 3).unwrap();
+        }
+
+        // 1. Real 4K (3840x2160) Apple Silicon VideoToolbox HEVC encode -> 10% lossy AES-GCM + Striped FEC -> decode!
+        let w = 3840u16;
+        let h = 2160u16;
+        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..(h as usize) {
+            let row = y * (w as usize) * 4;
+            for x in 0..(w as usize) {
+                let off = row + x * 4;
+                bgra[off] = ((x >> 3) & 0xFF) as u8;
+                bgra[off + 1] = ((y >> 3) & 0xFF) as u8;
+                bgra[off + 2] = (((x + y) >> 4) & 0xFF) as u8;
+                bgra[off + 3] = 255;
+            }
+        }
+
+        host.abr_mut().set_video_geometry(w, h);
+        host.abr_mut().on_feedback(
+            &FeedbackPacket {
+                rtt_ms: 2,
+                delay_gradient_ms: 0,
+                loss_permille: 50, // Enable 20% Striped SIMD FEC
+                recv_bps: 100_000_000,
+                acked_ltr_id: 0,
+                acked_frame_id: 0,
+            },
+            10,
+        );
+
+        let mut enc = create_hardware_encoder(EncoderConfig {
+            width: w,
+            height: h,
+            bitrate_bps: 60_000_000,
+            fps: 120,
+            codec: VideoCodec::H265,
+            chroma: ChromaFormat::Yuv420,
+            slices_per_frame: 1,
+        })
+        .expect("Apple Silicon 4K@120 HEVC hardware encoder must initialize");
+        let mut dec = create_hardware_decoder(enc.codec(), w, h)
+            .expect("Apple Silicon 4K HEVC hardware decoder must initialize");
+
+        let t_idr = Instant::now();
+        let idr = enc.encode_bgra(&bgra, (w as u32) * 4, true).unwrap();
+        let idr_enc_ms = t_idr.elapsed().as_secs_f64() * 1000.0;
+        let idr_bytes = idr.bitstream.len();
+
+        let idr_vf = VideoFramePayload {
+            codec: idr.codec,
+            chroma: ChromaFormat::Yuv420,
+            width: w,
+            height: h,
+            ltr_mark_id: 1,
+            ltr_ref_id: 0,
+            dirty_rects: vec![],
+            bitstream: idr.bitstream,
+        };
+        let t_tx = Instant::now();
+        host.send_video_frame(&idr_vf, PacketFlags::NONE.with(PacketFlags::KEYFRAME), 50)
+            .unwrap();
+        let pkts = host.drain_outbound(2048, 50).unwrap();
+        let tx_ms = t_tx.elapsed().as_secs_f64() * 1000.0;
+
+        let t_rx = Instant::now();
+        let mut decoded_4k = false;
+        for (idx, (_, wire)) in pkts.into_iter().enumerate() {
+            if idx % 10 == 1 {
+                continue; // 10% packet drop
+            }
+            let mut raw = wire.to_vec();
+            for ev in viewer.on_datagram_in_place(&mut raw, 52).unwrap() {
+                if let SessionEvent::VideoFrame { frame, .. } = ev {
+                    let out = dec.decode(&frame.bitstream).unwrap();
+                    assert_eq!((out.width, out.height), (w, h));
+                    decoded_4k = true;
+                }
+            }
+        }
+        let rx_dec_ms = t_rx.elapsed().as_secs_f64() * 1000.0;
+        assert!(decoded_4k, "4K HEVC IDR under 10% drop must decode cleanly");
+
+        // 2. Pure transport-layer 4K@120fps 100Mbps throughput benchmark (120 frames x 105KB = ~100 Mbps).
+        let frame_payload = VideoFramePayload {
+            codec: VideoCodec::H265,
+            chroma: ChromaFormat::Yuv420,
+            width: w,
+            height: h,
+            ltr_mark_id: 0,
+            ltr_ref_id: 0,
+            dirty_rects: vec![],
+            bitstream: bytes::Bytes::from(vec![0x3Cu8; 105_000]),
+        };
+        let t_bench = Instant::now();
+        let mut total_wire_bytes = 0usize;
+        for i in 0..120u64 {
+            let ts = 1000 + i * 8;
+            host.send_video_frame(&frame_payload, PacketFlags::NONE, ts)
+                .unwrap();
+            let batch = host.drain_outbound(512, ts).unwrap();
+            let mut got = false;
+            for (idx, (_, wire)) in batch.into_iter().enumerate() {
+                total_wire_bytes += wire.len();
+                if idx % 10 == 0 {
+                    continue; // Sustained 10% loss + Striped SIMD FEC recovery!
+                }
+                let mut raw = wire.to_vec();
+                for ev in viewer.on_datagram_in_place(&mut raw, ts + 1).unwrap() {
+                    if let SessionEvent::VideoFrame { frame, .. } = ev {
+                        assert_eq!(frame.bitstream.len(), 105_000);
+                        got = true;
+                    }
+                }
+            }
+            assert!(got);
+        }
+        let bench_ms = t_bench.elapsed().as_secs_f64() * 1000.0;
+        let throughput_mbps = (total_wire_bytes as f64) * 8.0 / (bench_ms * 1000.0);
+        println!(
+            "4K (3840x2160) Apple HEVC IDR ({}B): enc={:.2}ms, tx_fec_aes={:.2}ms, rx_fec_dec={:.2}ms | 120fps@100Mbps 10%-loss transport (1s simulated): took {:.1}ms ({:.0} Mbps capacity)",
+            idr_bytes, idr_enc_ms, tx_ms, rx_dec_ms, bench_ms, throughput_mbps
         );
     }
 }

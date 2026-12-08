@@ -7,6 +7,11 @@ let telemetryTimer = null;
 let hudIdleTimer = null;
 let glCtx = null;
 let glState = null;
+let nativeRendererActive = false;
+let nativeInputActive = false;
+let casEnabled = true;
+let chromaMode = "yuv420";
+let lastDisplaysSig = "";
 
 const $ = (id) => document.getElementById(id);
 
@@ -485,31 +490,55 @@ $("connect-form").addEventListener("submit", async (ev) => {
 
   setConnectLoading(true);
   try {
-    await invoke("connect_remote", {
+    const conn = await invoke("connect_remote", {
       targetDeviceId: id,
       password: pw,
       onFrame: frameChannel,
     });
+    nativeRendererActive = Boolean(conn && conn.nativeRenderer);
+    nativeInputActive = Boolean(conn && conn.nativeInput);
+    $("hud-renderer").textContent = (conn && conn.rendererName) || "WebGL2";
+    document.documentElement.classList.toggle("native-gpu", nativeRendererActive);
+    document.body.classList.toggle("native-gpu", nativeRendererActive);
+    $("viewport").classList.toggle("native-gpu", nativeRendererActive);
+
     saveRecent(id, alias);
     $("dashboard").classList.add("hidden");
     $("viewport").classList.remove("hidden");
-    $("remote-canvas").focus();
+    if (!nativeRendererActive) {
+      $("remote-canvas").focus();
+    }
+    casEnabled = true;
+    chromaMode = "yuv420";
+    lastDisplaysSig = "";
+    $("hud-display-select").classList.add("hidden");
+    $("hud-display-select").innerHTML = "";
+    updateCasButton();
+    updateChromaButton();
+    if (nativeRendererActive) {
+      invoke("set_cas_sharpness", { sharpness: 0.45 });
+    }
     wakeHud();
 
     telemetryTimer = setInterval(async () => {
       try {
-        const t = await invoke("get_telemetry");
+        const [t, d] = await Promise.all([
+          invoke("get_telemetry"),
+          invoke("get_remote_displays"),
+        ]);
         $("hud-route").textContent = t.connected ? t.route : "连接中断";
         $("hud-rtt").textContent = `${t.rtt_ms} ms`;
         $("hud-fps").textContent = `${t.fps.toFixed(0)} fps`;
         $("hud-bitrate").textContent = `${t.bitrate_mbps.toFixed(1)} Mbps`;
         $("hud-res").textContent = t.width && t.height ? `${t.width}×${t.height}` : "—";
         $("hud-codec").textContent = t.codec;
+        $("hud-chroma").textContent = t.chroma || "4:2:0";
         const dropped = t.dropped_frames || 0;
         $("hud-drop").textContent = String(dropped);
         $("hud-drop-metric").classList.toggle("hidden", dropped === 0);
         $("hud-bar").dataset.quality =
           !t.connected || t.rtt_ms > 160 ? "bad" : t.rtt_ms > 70 ? "warn" : "good";
+        updateDisplaySelector(d);
       } catch (e) {
         console.error(e);
       }
@@ -528,10 +557,119 @@ $("btn-disconnect").onclick = async () => {
   if (hudIdleTimer) clearTimeout(hudIdleTimer);
   hudIdleTimer = null;
   await invoke("disconnect_remote");
+  nativeRendererActive = false;
+  nativeInputActive = false;
+  document.documentElement.classList.remove("native-gpu");
+  document.body.classList.remove("native-gpu");
+  $("viewport").classList.remove("native-gpu");
   $("viewport").classList.add("hidden");
   $("dashboard").classList.remove("hidden");
   $("hud-bar").classList.remove("idle");
 };
+
+function updateCasButton() {
+  const btn = $("btn-cas");
+  if (!btn) return;
+  btn.textContent = casEnabled ? "锐化: 开" : "锐化: 关";
+  btn.classList.toggle("active", casEnabled);
+}
+
+const CHROMA_CYCLE = [
+  { key: "yuv420", label: "4:2:0", desc: "标准 4:2:0" },
+  { key: "p010", label: "10-bit", desc: "10-bit P010 HDR/广色深" },
+  { key: "yuv444", label: "4:4:4", desc: "4:4:4 无损色度 (极清文本)" },
+];
+
+function updateChromaButton() {
+  const btn = $("btn-chroma");
+  if (!btn) return;
+  const item = CHROMA_CYCLE.find((c) => c.key === chromaMode) || CHROMA_CYCLE[0];
+  btn.textContent = `色彩: ${item.label}`;
+  btn.classList.toggle("active", chromaMode !== "yuv420");
+}
+
+function updateDisplaySelector(state) {
+  const sel = $("hud-display-select");
+  if (!sel || !state || !Array.isArray(state.displays)) return;
+  if (state.displays.length < 2) {
+    if (!sel.classList.contains("hidden")) {
+      sel.classList.add("hidden");
+      syncHudBounds(!$("hud-bar").classList.contains("idle"));
+    }
+    return;
+  }
+  const sig = `${state.active_display_id}:${state.displays
+    .map((d) => `${d.id}_${d.width}x${d.height}_${d.is_primary}`)
+    .join(",")}`;
+  if (sig === lastDisplaysSig) return;
+  lastDisplaysSig = sig;
+
+  sel.innerHTML = "";
+  state.displays.forEach((d, idx) => {
+    const opt = document.createElement("option");
+    opt.value = String(d.id);
+    const tag = d.is_primary ? "主屏" : `屏幕 ${idx + 1}`;
+    opt.textContent = `${tag} ${d.width}×${d.height}`;
+    sel.appendChild(opt);
+  });
+  sel.value = String(state.active_display_id);
+  sel.classList.remove("hidden");
+  syncHudBounds(!$("hud-bar").classList.contains("idle"));
+}
+
+$("hud-display-select").onchange = async (ev) => {
+  const id = Number(ev.target.value);
+  if (!Number.isFinite(id)) return;
+  try {
+    await invoke("select_remote_display", { displayId: id });
+    toast("已切换远程显示器");
+  } catch (e) {
+    toast(String(e), "err");
+  }
+};
+
+$("btn-chroma").onclick = async () => {
+  const idx = CHROMA_CYCLE.findIndex((c) => c.key === chromaMode);
+  const next = CHROMA_CYCLE[(idx + 1) % CHROMA_CYCLE.length];
+  chromaMode = next.key;
+  updateChromaButton();
+  try {
+    await invoke("set_remote_chroma", { chroma: chromaMode });
+    toast(`色彩模式已请求：${next.desc}`);
+  } catch (e) {
+    toast(String(e), "err");
+  }
+};
+
+$("btn-cas").onclick = () => {
+  casEnabled = !casEnabled;
+  updateCasButton();
+  if (nativeRendererActive) {
+    invoke("set_cas_sharpness", { sharpness: casEnabled ? 0.45 : 0.0 });
+  }
+};
+
+function syncHudBounds(visible) {
+  if (!nativeRendererActive) return;
+  const hud = $("hud-bar");
+  const r = hud.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  // Pass physical px on Windows (Win32 client coords) and logical pts on macOS (AppKit pts).
+  const scale = lastHostState && lastHostState.os_name === "windows" ? dpr : 1;
+  invoke("set_hud_bounds", {
+    x: r.left * scale,
+    y: r.top * scale,
+    width: r.width * scale,
+    height: r.height * scale,
+    visible: Boolean(visible),
+  });
+}
+
+window.addEventListener("resize", () => {
+  if (isViewportActive() && nativeRendererActive) {
+    syncHudBounds(!$("hud-bar").classList.contains("idle"));
+  }
+});
 
 $("btn-cad").onclick = () => {
   invoke("send_special_action", { action: "ctrl_alt_del" });
@@ -555,8 +693,12 @@ document.addEventListener("fullscreenchange", () => {
 function wakeHud() {
   const hud = $("hud-bar");
   hud.classList.remove("idle");
+  syncHudBounds(true);
   if (hudIdleTimer) clearTimeout(hudIdleTimer);
-  hudIdleTimer = setTimeout(() => hud.classList.add("idle"), 3500);
+  hudIdleTimer = setTimeout(() => {
+    hud.classList.add("idle");
+    syncHudBounds(false);
+  }, 3500);
 }
 
 // --- Browser KeyboardEvent.code -> USB HID Usage ID ---
@@ -655,9 +797,13 @@ function getVideoContentRect(el) {
   };
 }
 
-// --- P0 Mouse / Smooth Scroll / Keyboard Forwarding ---
+// --- P0 Mouse / Smooth Scroll / Keyboard Forwarding (DOM fallback when native OS input is inactive) ---
 const canvas = $("remote-canvas");
+document.addEventListener("mousemove", (ev) => {
+  if (isViewportActive() && ev.clientY <= 40) wakeHud();
+});
 canvas.addEventListener("mousemove", (ev) => {
+  if (nativeInputActive) return;
   if (ev.clientY <= 36) wakeHud();
   const rect = getVideoContentRect(canvas);
   const xNorm = Math.max(0, Math.min(65535, Math.round(((ev.clientX - rect.left) / rect.width) * 65535)));
@@ -665,16 +811,19 @@ canvas.addEventListener("mousemove", (ev) => {
   invoke("send_mouse_abs", { xNorm, yNorm });
 });
 canvas.addEventListener("mousedown", (ev) => {
+  if (nativeInputActive) return;
   ev.preventDefault();
   canvas.focus();
   invoke("send_mouse_button", { button: ev.button + 1, pressed: true });
 });
 canvas.addEventListener("mouseup", (ev) => {
+  if (nativeInputActive) return;
   ev.preventDefault();
   invoke("send_mouse_button", { button: ev.button + 1, pressed: false });
 });
 canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
 canvas.addEventListener("wheel", (ev) => {
+  if (nativeInputActive) return;
   ev.preventDefault();
   const smooth = ev.deltaMode === 0;
   invoke("send_mouse_wheel", {
@@ -685,6 +834,11 @@ canvas.addEventListener("wheel", (ev) => {
 }, { passive: false });
 window.addEventListener("keydown", (ev) => {
   if (!isViewportActive()) return;
+  if (nativeInputActive) {
+    // Native NSEvent / WM_INPUT already forwards keys at <0.05ms; prevent browser defaults only.
+    ev.preventDefault();
+    return;
+  }
   const hid = CODE_TO_HID[ev.code];
   if (!hid) return;
   ev.preventDefault();
@@ -703,6 +857,10 @@ window.addEventListener("keydown", (ev) => {
 
 window.addEventListener("keyup", (ev) => {
   if (!isViewportActive()) return;
+  if (nativeInputActive) {
+    ev.preventDefault();
+    return;
+  }
   const hid = CODE_TO_HID[ev.code];
   if (!hid) return;
   ev.preventDefault();
