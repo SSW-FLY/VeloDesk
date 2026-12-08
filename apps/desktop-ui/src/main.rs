@@ -37,6 +37,7 @@ impl AppState {
 #[derive(Debug, Serialize)]
 struct HostStateDto {
     online: bool,
+    active_sessions: u32,
     device_id: String,
     temp_password: String,
     has_permanent_password: bool,
@@ -62,6 +63,7 @@ async fn get_host_state(state: State<'_, AppState>) -> Result<HostStateDto, Stri
 
     Ok(HostStateDto {
         online: status.online,
+        active_sessions: status.active_sessions,
         device_id: dev_id,
         temp_password: temp_pw,
         has_permanent_password: cfg.permanent_verifier().is_some(),

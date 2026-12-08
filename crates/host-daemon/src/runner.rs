@@ -43,6 +43,20 @@ pub struct LiveHostSettings {
     pub temp_password: String,
 }
 
+/// Publishes supervisor-side status without clobbering `active_sessions`, which is owned by
+/// the spawned session tasks (they increment on start and decrement on exit).
+fn publish_status(
+    status_tx: &Option<watch::Sender<HostRuntimeStatus>>,
+    status: &mut HostRuntimeStatus,
+) {
+    if let Some(tx) = status_tx {
+        tx.send_modify(|current| {
+            status.active_sessions = current.active_sessions;
+            *current = status.clone();
+        });
+    }
+}
+
 /// Runs the Host Supervisor loop: connects to Signaling, maintains 9-digit DeviceId,
 /// hot-reloads password/quality/server edits without restart, and spawns encrypted UDP sessions.
 pub async fn run_host_supervisor(
@@ -91,9 +105,7 @@ pub async fn run_host_supervisor(
                             }
                             let next = settings_rx.borrow().clone();
                             status.temp_password = next.temp_password.clone();
-                            if let Some(tx) = &status_tx {
-                                let _ = tx.send(status.clone());
-                            }
+                            publish_status(&status_tx, &mut status);
                             if next.cfg.signaling_url != active_signaling_url {
                                 info!(
                                     old = %active_signaling_url,
@@ -101,9 +113,7 @@ pub async fn run_host_supervisor(
                                     "signaling URL changed; reconnecting immediately"
                                 );
                                 status.online = false;
-                                if let Some(tx) = &status_tx {
-                                    let _ = tx.send(status.clone());
-                                }
+                                publish_status(&status_tx, &mut status);
                                 break;
                             }
                             current = next;
@@ -135,9 +145,7 @@ pub async fn run_host_supervisor(
                                     status.online = true;
                                     status.device_id = Some(device_id);
                                     status.last_error = None;
-                                    if let Some(tx) = &status_tx {
-                                        let _ = tx.send(status.clone());
-                                    }
+                                    publish_status(&status_tx, &mut status);
                                     info!(device_id = %device_id, "VeloDesk Host ONLINE and ready");
                                 }
                                 SignalingMessage::SessionOffer {
@@ -193,6 +201,14 @@ pub async fn run_host_supervisor(
                                     let perm_v = live.cfg.permanent_verifier();
                                     let preset = live.cfg.quality_preset;
 
+                                    // Count this session as live from the moment it is accepted.
+                                    if let Some(tx) = &status_tx {
+                                        tx.send_modify(|s| {
+                                            s.active_sessions = s.active_sessions.saturating_add(1);
+                                        });
+                                    }
+                                    let session_status_tx = status_tx.clone();
+
                                     tokio::spawn(async move {
                                         if let Err(e) = handle_host_udp_session(
                                             sock,
@@ -211,14 +227,18 @@ pub async fn run_host_supervisor(
                                         {
                                             warn!(session_id, error = %e, "host streaming session ended");
                                         }
+                                        if let Some(tx) = session_status_tx {
+                                            tx.send_modify(|s| {
+                                                s.active_sessions =
+                                                    s.active_sessions.saturating_sub(1);
+                                            });
+                                        }
                                     });
                                 }
                                 SignalingMessage::Error { code, message } => {
                                     warn!(code, %message, "signaling error");
                                     status.last_error = Some(message);
-                                    if let Some(tx) = &status_tx {
-                                        let _ = tx.send(status.clone());
-                                    }
+                                    publish_status(&status_tx, &mut status);
                                 }
                                 _ => {}
                             }
@@ -230,9 +250,7 @@ pub async fn run_host_supervisor(
                 error!(error = %e, "signaling connection failed; retrying in 3s");
                 status.online = false;
                 status.last_error = Some(e.to_string());
-                if let Some(tx) = &status_tx {
-                    let _ = tx.send(status.clone());
-                }
+                publish_status(&status_tx, &mut status);
             }
         }
         // Wake early from retry sleep if user changes signaling URL in settings!

@@ -124,6 +124,11 @@ async function refreshHostState() {
     $("btn-clear-perm-pw").classList.toggle("hidden", !st.has_permanent_password);
     $("quality-label").textContent = QUALITY_LABEL[st.quality_preset] || "—";
 
+    const sessions = st.active_sessions || 0;
+    $("host-session").classList.toggle("on", sessions > 0);
+    $("host-session-text").textContent =
+      sessions > 0 ? `${sessions} 个设备已连入这台电脑` : "当前无人连接";
+
     const dot = $("online-dot");
     const txt = $("online-text");
     if (st.online) {
@@ -405,12 +410,17 @@ $("connect-form").addEventListener("submit", async (ev) => {
     telemetryTimer = setInterval(async () => {
       try {
         const t = await invoke("get_telemetry");
-        $("hud-route").textContent = t.route;
+        $("hud-route").textContent = t.connected ? t.route : "连接中断";
         $("hud-rtt").textContent = `${t.rtt_ms} ms`;
         $("hud-fps").textContent = `${t.fps.toFixed(0)} fps`;
         $("hud-bitrate").textContent = `${t.bitrate_mbps.toFixed(1)} Mbps`;
+        $("hud-res").textContent = t.width && t.height ? `${t.width}×${t.height}` : "—";
         $("hud-codec").textContent = t.codec;
-        $("hud-bar").dataset.quality = t.rtt_ms > 160 ? "bad" : t.rtt_ms > 70 ? "warn" : "good";
+        const dropped = t.dropped_frames || 0;
+        $("hud-drop").textContent = String(dropped);
+        $("hud-drop-metric").classList.toggle("hidden", dropped === 0);
+        $("hud-bar").dataset.quality =
+          !t.connected || t.rtt_ms > 160 ? "bad" : t.rtt_ms > 70 ? "warn" : "good";
       } catch (e) {
         console.error(e);
       }

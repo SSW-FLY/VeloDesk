@@ -13,7 +13,7 @@
 
   --ink: #14181a;
   --ink-2: #4a555a;
-  --ink-3: #868f93;
+  --ink-3: #646e73; /* 4.83:1 on --bg，小字也满足 WCAG AA */
 
   --hair: rgba(16, 22, 24, 0.1);
   --hair-strong: rgba(16, 22, 24, 0.22);
@@ -27,8 +27,8 @@
 
   --warn: #9a6a05;
   --warn-soft: rgba(227, 179, 65, 0.14);
-  --danger: #d6453a;
-  --danger-soft: rgba(214, 69, 58, 0.1);
+  --danger: #c0392b; /* 5.03:1 on --bg */
+  --danger-soft: rgba(192, 57, 43, 0.1);
 
   --radius: 10px;
 
@@ -278,6 +278,40 @@ h2 {
   gap: 12px;
 }
 
+/* 被控状态：平时一行灰字，有人连入时变蓝并轻微脉动 */
+.session {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink-3);
+  transition: color var(--dur) var(--ease);
+}
+
+.session-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--ink-3);
+  transition:
+    background var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
+}
+
+.session.on {
+  color: var(--accent);
+  font-weight: 550;
+}
+
+.session.on .session-dot {
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  animation: pulse 1.6s var(--ease) infinite;
+}
+
 /* ---------- 本机凭证 ---------- */
 
 .code-line {
@@ -291,7 +325,7 @@ h2 {
 /* 全页最大的字：设备码是这一页的锚点 */
 .device-code {
   font-family: var(--mono);
-  font-size: 28px;
+  font-size: 32px;
   font-weight: 600;
   line-height: 1.15;
   letter-spacing: 0.01em;
@@ -381,7 +415,6 @@ label {
 
 .opt {
   color: var(--ink-3);
-  opacity: 0.7;
 }
 
 input,
@@ -403,7 +436,7 @@ select {
 }
 
 input::placeholder {
-  color: #b4bcc0;
+  color: #868f93;
 }
 
 input:hover,
@@ -907,8 +940,14 @@ button:disabled {
   transform: translateX(-50%);
   z-index: calc(var(--z-hud) + 1);
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
   gap: 6px;
+  /* left:50% 会把可用宽度限制在半个视口，用 max-content 撑开、再由 max-width 兜底 */
+  width: max-content;
+  /* 窗口最窄 820px，状态条放不下时折成两行而不是被裁掉 */
+  max-width: calc(100vw - 24px);
   padding: 5px 5px 5px 12px;
   border-radius: 13px;
   background: rgba(13, 17, 19, 0.72);
@@ -969,6 +1008,11 @@ button:disabled {
   border-radius: 50%;
   background: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* 丢帧只在真的发生时出现，避免状态条平时变宽 */
+.hud-drop .v {
+  color: var(--warn);
 }
 
 .hud-bar[data-quality="warn"] #hud-rtt {
@@ -1048,11 +1092,6 @@ button:disabled {
   .field-row {
     grid-template-columns: 1fr;
     gap: 18px;
-  }
-
-  .hud-bar {
-    max-width: calc(100vw - 24px);
-    overflow-x: auto;
   }
 }
 

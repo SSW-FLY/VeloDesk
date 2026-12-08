@@ -44,6 +44,10 @@
             <h2 id="host-title">本机</h2>
             <span class="meta" id="os-badge">macOS</span>
           </div>
+          <p class="session" id="host-session">
+            <span class="session-dot"></span>
+            <span id="host-session-text">当前无人连接</span>
+          </p>
         </div>
 
         <div class="block">
@@ -186,7 +190,8 @@
         <span class="hud-metric"><span class="k">延迟</span><span class="v" id="hud-rtt">0 ms</span></span>
         <span class="hud-metric"><span class="k">帧率</span><span class="v" id="hud-fps">0 fps</span></span>
         <span class="hud-metric"><span class="k">码率</span><span class="v" id="hud-bitrate">0.0 Mbps</span></span>
-        <span class="hud-metric"><span class="v" id="hud-codec">H.265</span></span>
+        <span class="hud-metric"><span class="v"><span id="hud-res">—</span> · <span id="hud-codec">H.265</span></span></span>
+        <span class="hud-metric hud-drop hidden" id="hud-drop-metric"><span class="k">丢帧</span><span class="v" id="hud-drop">0</span></span>
       </div>
       <div class="hud-actions">
         <button id="btn-cad" class="hud-btn">Ctrl+Alt+Del</button>
