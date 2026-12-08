@@ -15,8 +15,8 @@ impl RetransmitCache {
     pub fn new(ttl_ms: u64) -> Self {
         Self {
             ttl_ms,
-            entries: HashMap::with_capacity(512),
-            expiry_order: VecDeque::with_capacity(512),
+            entries: HashMap::with_capacity(4096),
+            expiry_order: VecDeque::with_capacity(4096),
         }
     }
 

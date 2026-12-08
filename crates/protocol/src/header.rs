@@ -3,18 +3,29 @@ use bytes::{BufMut, Bytes, BytesMut};
 use crate::error::{ProtocolError, Result};
 
 /// Current wire protocol version (checked during handshake).
-pub const PROTOCOL_VERSION: u8 = 1;
+/// v2 adds cipher-suite negotiation (AES-128-GCM / ChaCha20), Striped SIMD RS-FEC,
+/// PMTUD (up to 1440B LAN datagrams), and structured capability negotiation.
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// Fixed 16-byte VeloProto header size.
 pub const HEADER_LEN: usize = 16;
 
-/// ChaCha20-Poly1305 authentication tag length.
+/// AEAD authentication tag length (16 bytes for both AES-128-GCM and ChaCha20-Poly1305).
 pub const AEAD_TAG_LEN: usize = 16;
 
-/// Conservative MTU-safe UDP datagram limit (avoids IPv4 fragmentation on PPPoE/VPN links).
-pub const MAX_UDP_PACKET_LEN: usize = 1200;
+/// Conservative WAN/PPPoE/VPN-safe UDP datagram size.
+pub const DEFAULT_UDP_PACKET_LEN: usize = 1200;
 
-/// Maximum plaintext payload per single UDP datagram after 16B header + 16B AEAD tag.
+/// High-efficiency LAN / PMTUD-verified UDP datagram size (~20% fewer packets at 4K@120fps).
+pub const LAN_UDP_PACKET_LEN: usize = 1440;
+
+/// Maximum IPv4 non-fragmented Ethernet UDP datagram size (1500 - 20B IP - 8B UDP).
+pub const MAX_UDP_PACKET_LEN: usize = 1472;
+
+/// Default conservative plaintext payload per UDP datagram (1168 bytes).
+pub const DEFAULT_PLAINTEXT_PAYLOAD_LEN: usize = DEFAULT_UDP_PACKET_LEN - HEADER_LEN - AEAD_TAG_LEN;
+
+/// Maximum plaintext payload per single UDP datagram after 16B header + 16B AEAD tag (1440 bytes).
 pub const MAX_PLAINTEXT_PAYLOAD_LEN: usize = MAX_UDP_PACKET_LEN - HEADER_LEN - AEAD_TAG_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,6 +53,7 @@ pub enum MsgType {
     Feedback = 0x31,
     KeyframeReq = 0x32,
     Keepalive = 0x33,
+    MtuProbe = 0x34,
 
     // Bulk background channels (P2)
     Clipboard = 0x40,
@@ -73,6 +85,7 @@ impl TryFrom<u8> for MsgType {
             0x31 => Ok(Self::Feedback),
             0x32 => Ok(Self::KeyframeReq),
             0x33 => Ok(Self::Keepalive),
+            0x34 => Ok(Self::MtuProbe),
             0x40 => Ok(Self::Clipboard),
             0x41 => Ok(Self::FileChunk),
             0x42 => Ok(Self::ClipboardAck),
@@ -100,6 +113,7 @@ impl MsgType {
                 | Self::Feedback
                 | Self::KeyframeReq
                 | Self::Keepalive
+                | Self::MtuProbe
                 | Self::ClipboardAck
                 | Self::PunchPing
                 | Self::PunchPong
@@ -123,6 +137,7 @@ impl PacketFlags {
     pub const REFINEMENT: u8 = 1 << 2;
     pub const LTR_MARK: u8 = 1 << 3;
     pub const COMPRESSED: u8 = 1 << 4;
+    pub const SLICE_MODE: u8 = 1 << 5;
 
     pub fn with(self, flag: u8) -> Self {
         Self(self.0 | flag)
@@ -154,6 +169,10 @@ impl PacketFlags {
 
     pub fn is_compressed(self) -> bool {
         self.has(Self::COMPRESSED)
+    }
+
+    pub fn is_slice_mode(self) -> bool {
+        self.has(Self::SLICE_MODE)
     }
 }
 

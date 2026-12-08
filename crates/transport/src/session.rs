@@ -2,9 +2,11 @@ use std::collections::HashMap;
 
 use bytes::{Bytes, BytesMut};
 use velodesk_protocol::{
-    fragment_frame, ClipboardAckPacket, ClipboardPayload, CursorUpdate, FeedbackPacket,
-    FrameReassembler, InputEvent, KeepalivePacket, KeyframeReq, MsgType, NackPacket, PacketFlags,
-    PacketHeader, ProtocolError, ReassembledFrame, SessionCrypto, VideoFramePayload, WirePacket,
+    fragment_frame_with_mtu, CipherSuite, ClipboardAckPacket, ClipboardPayload, CursorUpdate,
+    DisplayConfigMsg, FeedbackPacket, FrameReassembler, InputEvent, KeepalivePacket, KeyframeReq,
+    MsgType, MtuProbePacket, NackPacket, PacketFlags, PacketHeader, ProtocolError,
+    ReassembledFrame, SessionCrypto, VideoFramePayload, VideoSlicePayload, WirePacket,
+    AEAD_TAG_LEN, DEFAULT_UDP_PACKET_LEN, HEADER_LEN, MAX_UDP_PACKET_LEN,
 };
 
 use crate::abr::{AbrConfig, AbrController};
@@ -47,6 +49,10 @@ pub enum SessionEvent {
     Input(InputEvent),
     Cursor(CursorUpdate),
     Clipboard(ClipboardPayload),
+    /// Capability negotiation or runtime viewport/stream parameter update (P0).
+    DisplayConfig(DisplayConfigMsg),
+    /// Path MTU Discovery verified a larger non-fragmented UDP datagram size (e.g. 1440B on LAN).
+    MtuUpdated(usize),
     /// Receiver dropped an unrecoverable frame (> 80ms) and asks sender for LTR delta or IDR recovery.
     KeyframeRequested(KeyframeReq),
     /// Periodic congestion telemetry received from peer (already fed into `AbrController`).
@@ -55,11 +61,23 @@ pub enum SessionEvent {
     RttUpdated(u16),
 }
 
+struct PendingSlicePicture {
+    slice_count: usize,
+    slices: Vec<Option<Bytes>>,
+    received: usize,
+    meta: VideoFramePayload,
+    flags: PacketFlags,
+    recovered_via_fec: bool,
+    first_seen_ms: u64,
+}
+
 /// Session-level counters for live UI HUD & stress testing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionStats {
     pub video_frames_sent: u64,
     pub video_frames_received: u64,
+    pub video_slices_sent: u64,
+    pub video_slices_received: u64,
     pub video_frames_fec_recovered: u64,
     pub video_frames_dropped_timeout: u64,
     pub nack_packets_sent: u64,
@@ -80,10 +98,14 @@ pub struct VeloSession {
     loss_tracker: LossTracker,
     abr: AbrController,
     next_video_frame_id: u32,
+    next_slice_picture_id: u32,
     next_control_seq: u32,
     next_clipboard_id: u32,
+    next_mtu_probe_id: u32,
+    video_mtu: usize,
     outbound_clipboard: Option<OutboundClipboard>,
     inbound_clipboard: Option<InboundClipboard>,
+    pending_slices: HashMap<u32, PendingSlicePicture>,
     last_completed_clipboard_id: u32,
     last_feedback_sent_ms: u64,
     last_keepalive_sent_ms: u64,
@@ -100,10 +122,14 @@ impl VeloSession {
             loss_tracker: LossTracker::new(),
             abr: AbrController::new(abr_cfg),
             next_video_frame_id: 1,
+            next_slice_picture_id: 1,
             next_control_seq: 1,
             next_clipboard_id: 1,
+            next_mtu_probe_id: 1,
+            video_mtu: DEFAULT_UDP_PACKET_LEN,
             outbound_clipboard: None,
             inbound_clipboard: None,
+            pending_slices: HashMap::with_capacity(8),
             last_completed_clipboard_id: 0,
             last_feedback_sent_ms: 0,
             last_keepalive_sent_ms: 0,
@@ -127,7 +153,92 @@ impl VeloSession {
         self.loss_tracker.rtt_ms
     }
 
-    /// Fragments, applies adaptive RS-FEC, encrypts, caches for NACK, and queues a video frame on P1.
+    pub fn cipher_suite(&self) -> CipherSuite {
+        self.crypto.cipher_suite()
+    }
+
+    pub fn video_mtu(&self) -> usize {
+        self.video_mtu
+    }
+
+    pub fn video_shard_len(&self) -> usize {
+        self.video_mtu
+            .saturating_sub(HEADER_LEN + AEAD_TAG_LEN)
+            .clamp(512, MAX_UDP_PACKET_LEN - HEADER_LEN - AEAD_TAG_LEN)
+    }
+
+    /// Sends a P0 capability or viewport/stream DisplayConfig control message.
+    pub fn send_display_config(&mut self, msg: &DisplayConfigMsg, now_ms: u64) -> Result<()> {
+        let sealed = self.seal_control(MsgType::DisplayConfig, PacketFlags::NONE, msg.encode(), now_ms)?;
+        self.scheduler.push_p0_sealed(sealed);
+        Ok(())
+    }
+
+    /// Sends a padded PMTUD probe datagram of exact wire length `target_mtu` (e.g., 1440B on LAN/P2P).
+    pub fn probe_mtu(&mut self, target_mtu: u16, now_ms: u64) -> Result<()> {
+        let probe_id = self.next_mtu_probe_id;
+        self.next_mtu_probe_id = self.next_mtu_probe_id.wrapping_add(1).max(1);
+        let probe = MtuProbePacket {
+            probe_id,
+            target_mtu,
+            is_pong: false,
+        };
+        let sealed = self.seal_control(MsgType::MtuProbe, PacketFlags::NONE, probe.encode(), now_ms)?;
+        self.scheduler.push_p0_sealed(sealed);
+        Ok(())
+    }
+
+    /// Allocates a new logical picture ID for multi-slice sub-frame streaming.
+    pub fn next_slice_picture_id(&mut self) -> u32 {
+        let id = self.next_slice_picture_id;
+        self.next_slice_picture_id = self.next_slice_picture_id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Transmits a single sub-frame video slice with independent per-slice Striped SIMD RS-FEC
+    /// (`PacketFlags::SLICE_MODE`) so the first band hits the wire immediately without waiting for
+    /// later slices and packet loss stays localized to 1/N of the frame.
+    pub fn send_video_slice(
+        &mut self,
+        slice: &VideoSlicePayload,
+        mut flags: PacketFlags,
+        now_ms: u64,
+    ) -> Result<u32> {
+        flags = flags.with(PacketFlags::SLICE_MODE);
+        if slice.frame.ltr_mark_id != 0 {
+            flags = flags.with(PacketFlags::LTR_MARK);
+        }
+        let frame_id = self.next_video_frame_id;
+        self.next_video_frame_id = self.next_video_frame_id.wrapping_add(1).max(1);
+
+        let encoded = slice.encode()?;
+        let fec_ratio = self.abr.current_fec_ratio();
+        let shards = fragment_frame_with_mtu(
+            self.crypto.session_id(),
+            frame_id,
+            flags,
+            (now_ms & 0xFFFF) as u16,
+            &encoded,
+            fec_ratio,
+            self.video_shard_len(),
+        )?;
+
+        let is_kf = flags.is_keyframe();
+        for pkt in shards {
+            let frag_idx = pkt.header.frag_idx;
+            let sealed = self.crypto.seal(&pkt)?;
+            self.retransmit_cache
+                .insert(frame_id, frag_idx, sealed.clone(), now_ms);
+            self.scheduler.push_p1_video(frame_id, is_kf, sealed);
+        }
+        self.stats.video_slices_sent += 1;
+        if slice.slice_idx + 1 == slice.slice_count {
+            self.stats.video_frames_sent += 1;
+        }
+        Ok(frame_id)
+    }
+
+    /// Fragments, applies Striped SIMD RS-FEC, encrypts, caches for NACK, and queues a video frame on P1.
     pub fn send_video_frame(
         &mut self,
         frame: &VideoFramePayload,
@@ -142,21 +253,23 @@ impl VeloSession {
 
         let encoded = frame.encode()?;
         let fec_ratio = self.abr.current_fec_ratio();
-        let shards = fragment_frame(
+        let shards = fragment_frame_with_mtu(
             self.crypto.session_id(),
             frame_id,
             flags,
             (now_ms & 0xFFFF) as u16,
             &encoded,
             fec_ratio,
+            self.video_shard_len(),
         )?;
 
+        let is_kf = flags.is_keyframe();
         for pkt in shards {
             let frag_idx = pkt.header.frag_idx;
             let sealed = self.crypto.seal(&pkt)?;
             self.retransmit_cache
                 .insert(frame_id, frag_idx, sealed.clone(), now_ms);
-            self.scheduler.push_p1_media(sealed);
+            self.scheduler.push_p1_video(frame_id, is_kf, sealed);
         }
         self.stats.video_frames_sent += 1;
         Ok(frame_id)
@@ -249,17 +362,36 @@ impl VeloSession {
         Ok(out)
     }
 
+    /// Zero-allocation in-place receive path: decrypts directly inside the socket read buffer.
+    pub fn on_datagram_in_place(&mut self, raw: &mut [u8], now_ms: u64) -> Result<Vec<SessionEvent>> {
+        let raw_len = raw.len();
+        self.stats.bytes_received += raw_len as u64;
+        let (header, pt_len) = self.crypto.open_in_place(raw)?;
+        let payload = Bytes::copy_from_slice(&raw[HEADER_LEN..HEADER_LEN + pt_len]);
+        self.handle_opened_packet(WirePacket::new(header, payload), raw_len, now_ms)
+    }
+
     /// Processes an incoming encrypted UDP datagram (authenticates, decrypts, updates telemetry, emits events).
     pub fn on_datagram(&mut self, raw: &[u8], now_ms: u64) -> Result<Vec<SessionEvent>> {
-        self.stats.bytes_received += raw.len() as u64;
+        let raw_len = raw.len();
+        self.stats.bytes_received += raw_len as u64;
         let pkt = self.crypto.open(raw)?;
+        self.handle_opened_packet(pkt, raw_len, now_ms)
+    }
+
+    fn handle_opened_packet(
+        &mut self,
+        pkt: WirePacket,
+        raw_len: usize,
+        now_ms: u64,
+    ) -> Result<Vec<SessionEvent>> {
         let h = pkt.header;
         let mut events = Vec::new();
 
         match h.msg_type {
             MsgType::VideoData | MsgType::VideoFec => {
                 self.loss_tracker
-                    .record_received_packet(raw.len(), h.time_delta_ms, now_ms);
+                    .record_received_packet(raw_len, h.time_delta_ms, now_ms);
                 if let Some(ReassembledFrame {
                     frame_id,
                     flags,
@@ -268,21 +400,89 @@ impl VeloSession {
                     ..
                 }) = self.reassembler.push(&pkt, now_ms)?
                 {
-                    let vf = VideoFramePayload::decode(data)?;
-                    self.stats.video_frames_received += 1;
-                    if recovered_via_fec {
-                        self.stats.video_frames_fec_recovered += 1;
+                    if flags.has(PacketFlags::SLICE_MODE) {
+                        let slice = VideoSlicePayload::decode(data)?;
+                        self.stats.video_slices_received += 1;
+                        let pic_id = slice.picture_id;
+                        let sc = slice.slice_count as usize;
+                        let sidx = slice.slice_idx as usize;
+
+                        // Evict stale incomplete slice pictures (>140ms) to keep latency & memory tight.
+                        self.pending_slices
+                            .retain(|_, p| now_ms.saturating_sub(p.first_seen_ms) <= 140);
+
+                        let entry = self.pending_slices.entry(pic_id).or_insert_with(|| {
+                            PendingSlicePicture {
+                                slice_count: sc,
+                                slices: vec![None; sc],
+                                received: 0,
+                                meta: VideoFramePayload {
+                                    bitstream: Bytes::new(),
+                                    ..slice.frame.clone()
+                                },
+                                flags,
+                                recovered_via_fec,
+                                first_seen_ms: now_ms,
+                            }
+                        });
+                        if sidx < entry.slice_count && entry.slices[sidx].is_none() {
+                            entry.slices[sidx] = Some(slice.frame.bitstream);
+                            entry.received += 1;
+                            entry.recovered_via_fec |= recovered_via_fec;
+                            if sidx == 0 {
+                                entry.meta.dirty_rects = slice.frame.dirty_rects;
+                                entry.meta.ltr_mark_id = slice.frame.ltr_mark_id;
+                                entry.meta.ltr_ref_id = slice.frame.ltr_ref_id;
+                            }
+                        }
+
+                        if entry.received == entry.slice_count {
+                            if let Some(done) = self.pending_slices.remove(&pic_id) {
+                                let total_len: usize = done
+                                    .slices
+                                    .iter()
+                                    .flatten()
+                                    .map(|b| b.len())
+                                    .sum();
+                                let mut combined = BytesMut::with_capacity(total_len);
+                                for part in done.slices.into_iter().flatten() {
+                                    combined.extend_from_slice(&part);
+                                }
+                                let mut vf = done.meta;
+                                vf.bitstream = combined.freeze();
+                                self.stats.video_frames_received += 1;
+                                if done.recovered_via_fec {
+                                    self.stats.video_frames_fec_recovered += 1;
+                                }
+                                self.loss_tracker.last_acked_frame_id = frame_id;
+                                if vf.ltr_mark_id != 0 {
+                                    self.loss_tracker.confirmed_ltr_id = vf.ltr_mark_id;
+                                }
+                                events.push(SessionEvent::VideoFrame {
+                                    frame_id,
+                                    flags: done.flags,
+                                    recovered_via_fec: done.recovered_via_fec,
+                                    frame: vf,
+                                });
+                            }
+                        }
+                    } else {
+                        let vf = VideoFramePayload::decode(data)?;
+                        self.stats.video_frames_received += 1;
+                        if recovered_via_fec {
+                            self.stats.video_frames_fec_recovered += 1;
+                        }
+                        self.loss_tracker.last_acked_frame_id = frame_id;
+                        if vf.ltr_mark_id != 0 {
+                            self.loss_tracker.confirmed_ltr_id = vf.ltr_mark_id;
+                        }
+                        events.push(SessionEvent::VideoFrame {
+                            frame_id,
+                            flags,
+                            recovered_via_fec,
+                            frame: vf,
+                        });
                     }
-                    self.loss_tracker.last_acked_frame_id = frame_id;
-                    if vf.ltr_mark_id != 0 {
-                        self.loss_tracker.confirmed_ltr_id = vf.ltr_mark_id;
-                    }
-                    events.push(SessionEvent::VideoFrame {
-                        frame_id,
-                        flags,
-                        recovered_via_fec,
-                        frame: vf,
-                    });
                 }
             }
             MsgType::InputEvent => {
@@ -293,6 +493,33 @@ impl VeloSession {
             MsgType::CursorUpdate => {
                 let cur = CursorUpdate::decode(pkt.payload)?;
                 events.push(SessionEvent::Cursor(cur));
+            }
+            MsgType::DisplayConfig => {
+                let cfg = DisplayConfigMsg::decode(&pkt.payload)?;
+                events.push(SessionEvent::DisplayConfig(cfg));
+            }
+            MsgType::MtuProbe => {
+                let probe = MtuProbePacket::decode(&pkt.payload)?;
+                if probe.is_pong {
+                    let target = (probe.target_mtu as usize).clamp(DEFAULT_UDP_PACKET_LEN, MAX_UDP_PACKET_LEN);
+                    if target > self.video_mtu {
+                        self.video_mtu = target;
+                        events.push(SessionEvent::MtuUpdated(target));
+                    }
+                } else {
+                    let pong = MtuProbePacket {
+                        probe_id: probe.probe_id,
+                        target_mtu: probe.target_mtu,
+                        is_pong: true,
+                    };
+                    let sealed = self.seal_control(
+                        MsgType::MtuProbe,
+                        PacketFlags::NONE,
+                        pong.encode(),
+                        now_ms,
+                    )?;
+                    self.scheduler.push_p0_sealed(sealed);
+                }
             }
             MsgType::Clipboard => {
                 let transfer_id = h.frame_id;
@@ -472,20 +699,26 @@ impl VeloSession {
             self.scheduler.push_p0_sealed(sealed);
         }
 
-        // 2. Selective NACK for in-flight incomplete frames.
+        // 2. Selective NACK for in-flight incomplete frames (chunked <= 512 indices/packet so giant 4K NACKs stay MTU-safe).
         for frame_id in self.reassembler.in_flight_frame_ids() {
             let missing = self.reassembler.missing_shards(frame_id);
             if !missing.is_empty() && self.loss_tracker.should_send_nack(frame_id, now_ms) {
                 self.loss_tracker
                     .record_missing_shards(missing.len() as u32, now_ms);
-                let nack = NackPacket {
-                    frame_id,
-                    missing_indices: missing,
-                };
-                let sealed =
-                    self.seal_control(MsgType::Nack, PacketFlags::NONE, nack.encode(), now_ms)?;
-                self.scheduler.push_p0_sealed(sealed);
-                self.stats.nack_packets_sent += 1;
+                for chunk in missing.chunks(512) {
+                    let nack = NackPacket {
+                        frame_id,
+                        missing_indices: chunk.to_vec(),
+                    };
+                    let sealed = self.seal_control(
+                        MsgType::Nack,
+                        PacketFlags::NONE,
+                        nack.encode(),
+                        now_ms,
+                    )?;
+                    self.scheduler.push_p0_sealed(sealed);
+                    self.stats.nack_packets_sent += 1;
+                }
             }
         }
 

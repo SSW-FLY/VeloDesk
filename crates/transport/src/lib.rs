@@ -4,6 +4,7 @@ pub mod nack;
 pub mod nat;
 pub mod scheduler;
 pub mod session;
+pub mod socket;
 
 pub use abr::{AbrConfig, AbrController, FrameAction};
 pub use error::{Result, TransportError};
@@ -15,6 +16,10 @@ pub use nat::{
 };
 pub use scheduler::{OutboundItem, Priority, PriorityScheduler};
 pub use session::{SessionEvent, SessionStats, VeloSession};
+pub use socket::{
+    bind_tuned_std_udp_socket, bind_tuned_udp_socket, DEFAULT_UDP_SOCKET_BUF_BYTES,
+    HIGH_UDP_SOCKET_BUF_BYTES,
+};
 
 #[cfg(test)]
 mod tests {
@@ -464,5 +469,234 @@ mod tests {
         }
         assert_eq!(abr.current_bps(), 4_000_000, "cooldown must prevent 50ms snowball crash");
         assert_eq!(abr.current_fps(), 30, "4 Mbps should run at 30fps for 2x bits per frame");
+    }
+
+    #[test]
+    fn frame_aware_scheduler_evicts_whole_stale_pframes_never_active_keyframe() {
+        let mut sched = PriorityScheduler::new(64);
+        // Queue IDR frame #1 (30 shards) and begin transmitting shard 0.
+        for i in 0..30u8 {
+            sched.push_p1_video(1, true, Bytes::from(vec![1u8, i]));
+        }
+        let first = sched.pop_next().unwrap();
+        assert_eq!(first.0, Priority::P1Media);
+
+        // Queue stale P-frame #2 (30 shards), then new P-frame #3 (20 shards) causing overflow.
+        for i in 0..30u8 {
+            sched.push_p1_video(2, false, Bytes::from(vec![2u8, i]));
+        }
+        for i in 0..20u8 {
+            sched.push_p1_video(3, false, Bytes::from(vec![3u8, i]));
+        }
+        assert_eq!(sched.dropped_p1_frames, 1, "must evict whole stale P-frame #2");
+
+        // All remaining 29 shards of active IDR frame #1 must come out completely intact!
+        let mut idr_remaining = 0usize;
+        let mut p2_seen = 0usize;
+        let mut p3_seen = 0usize;
+        while let Some((_, OutboundItem::SealedDatagram(d))) = sched.pop_next() {
+            match d[0] {
+                1 => idr_remaining += 1,
+                2 => p2_seen += 1,
+                3 => p3_seen += 1,
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(idr_remaining, 29, "in-flight IDR frame must never be truncated");
+        assert_eq!(p2_seen, 0, "evicted P-frame #2 must be dropped as a whole unit");
+        assert_eq!(p3_seen, 20, "latest P-frame #3 must remain intact");
+    }
+
+    #[test]
+    fn pmtud_upgrades_session_mtu_to_1440_and_4k_600kb_idr_recovers_under_10_percent_loss() {
+        let (mut host, mut viewer) = make_paired_sessions();
+        assert_eq!(host.video_mtu(), velodesk_protocol::DEFAULT_UDP_PACKET_LEN);
+
+        // 1. PMTUD probe -> Pong upgrades host MTU to 1440B.
+        host.probe_mtu(velodesk_protocol::LAN_UDP_PACKET_LEN as u16, 10)
+            .unwrap();
+        let probe_pkts = host.drain_outbound(4, 10).unwrap();
+        assert_eq!(probe_pkts[0].1.len(), velodesk_protocol::LAN_UDP_PACKET_LEN);
+        for (_, wire) in probe_pkts {
+            let _ = viewer.on_datagram(&wire, 12).unwrap();
+        }
+        let pong_pkts = viewer.drain_outbound(4, 12).unwrap();
+        let mut upgraded = false;
+        for (_, wire) in pong_pkts {
+            for ev in host.on_datagram(&wire, 14).unwrap() {
+                if ev == SessionEvent::MtuUpdated(velodesk_protocol::LAN_UDP_PACKET_LEN) {
+                    upgraded = true;
+                }
+            }
+        }
+        assert!(upgraded);
+        assert_eq!(host.video_mtu(), velodesk_protocol::LAN_UDP_PACKET_LEN);
+
+        // 2. Enable 20% Striped SIMD FEC and transmit a 600KB 4K IDR with 10% packet drop!
+        host.abr_mut().on_feedback(
+            &FeedbackPacket {
+                rtt_ms: 4,
+                delay_gradient_ms: 0,
+                loss_permille: 50,
+                recv_bps: 80_000_000,
+                acked_ltr_id: 0,
+                acked_frame_id: 0,
+            },
+            20,
+        );
+        let idr_4k = VideoFramePayload {
+            codec: VideoCodec::H265,
+            chroma: ChromaFormat::Yuv420,
+            width: 3840,
+            height: 2160,
+            ltr_mark_id: 1,
+            ltr_ref_id: 0,
+            dirty_rects: vec![],
+            bitstream: Bytes::from((0..600_000).map(|i| ((i * 53) & 0xFF) as u8).collect::<Vec<_>>()),
+        };
+        host.send_video_frame(&idr_4k, PacketFlags::NONE.with(PacketFlags::KEYFRAME), 30)
+            .unwrap();
+        let pkts = host.drain_outbound(2048, 30).unwrap();
+        let mut got_4k = false;
+        for (idx, (_, mut wire_vec)) in pkts
+            .into_iter()
+            .map(|(p, b)| (p, b.to_vec()))
+            .enumerate()
+        {
+            if idx % 10 == 3 {
+                continue; // 10% loss across all 4K stripes!
+            }
+            for ev in viewer.on_datagram_in_place(&mut wire_vec, 34).unwrap() {
+                if let SessionEvent::VideoFrame {
+                    frame,
+                    recovered_via_fec,
+                    ..
+                } = ev
+                {
+                    assert!(recovered_via_fec);
+                    assert_eq!(frame.bitstream, idr_4k.bitstream);
+                    got_4k = true;
+                }
+            }
+        }
+        assert!(got_4k, "600KB 4K IDR over 1440B MTU with 10% drop must recover with 0 NACK");
+    }
+
+    #[test]
+    fn bpp_abr_scales_4k_to_120fps_at_high_bitrate_and_recommends_drs_when_starved() {
+        let mut abr = AbrController::new(AbrConfig {
+            min_bps: 1_500_000,
+            max_bps: 120_000_000,
+            initial_bps: 12_000_000,
+            max_fps: 120,
+            idle_refinement_delay_ms: 180,
+        });
+        abr.set_video_geometry(3840, 2160);
+
+        // Ramp up on clean LAN link -> should reach 120fps at 4K!
+        let clean = FeedbackPacket {
+            rtt_ms: 2,
+            delay_gradient_ms: 0,
+            loss_permille: 0,
+            recv_bps: 100_000_000,
+            acked_ltr_id: 0,
+            acked_frame_id: 0,
+        };
+        for i in 1..=30u64 {
+            abr.on_feedback(&clean, i * 50);
+        }
+        assert!(abr.current_bps() >= 80_000_000);
+        assert_eq!(abr.current_fps(), 120);
+        assert!((abr.recommended_drs_scale() - 1.0).abs() < 0.01);
+
+        // Starve link severely -> ABR cuts bitrate and recommends DRS downscaling from 4K.
+        let congested = FeedbackPacket {
+            rtt_ms: 90,
+            delay_gradient_ms: 35,
+            loss_permille: 80,
+            recv_bps: 4_000_000,
+            acked_ltr_id: 0,
+            acked_frame_id: 0,
+        };
+        for i in 1..=25u64 {
+            abr.on_feedback(&congested, 2000 + i * 350);
+        }
+        assert!(abr.recommended_drs_scale() < 0.9, "starved 4K must recommend DRS downscale");
+    }
+
+    #[tokio::test]
+    async fn tuned_udp_socket_binds_cleanly() {
+        let sock = bind_tuned_udp_socket("127.0.0.1:0".parse().unwrap(), DEFAULT_UDP_SOCKET_BUF_BYTES)
+            .expect("tuned UDP socket bind must succeed");
+        assert!(sock.local_addr().unwrap().port() > 0);
+    }
+
+    #[test]
+    fn subframe_4_slice_4k_streaming_recovers_under_10_percent_loss() {
+        use velodesk_protocol::VideoSlicePayload;
+
+        let (mut host, mut viewer) = make_paired_sessions();
+        host.abr_mut().on_feedback(
+            &FeedbackPacket {
+                rtt_ms: 4,
+                delay_gradient_ms: 0,
+                loss_permille: 50, // Enable 20% Striped SIMD FEC per slice
+                recv_bps: 80_000_000,
+                acked_ltr_id: 0,
+                acked_frame_id: 0,
+            },
+            10,
+        );
+
+        let pic_id = host.next_slice_picture_id();
+        let mut expected = Vec::new();
+        for s_idx in 0..4u8 {
+            let mut band = vec![0u8, 0, 0, 1, 0x26, s_idx];
+            band.extend(std::iter::repeat_n(0x40u8.wrapping_add(s_idx), 45_000));
+            expected.extend_from_slice(&band);
+            let slice = VideoSlicePayload {
+                picture_id: pic_id,
+                slice_idx: s_idx,
+                slice_count: 4,
+                frame: VideoFramePayload {
+                    codec: VideoCodec::H265,
+                    chroma: ChromaFormat::Yuv420P10,
+                    width: 3840,
+                    height: 2160,
+                    ltr_mark_id: if s_idx == 0 { 1 } else { 0 },
+                    ltr_ref_id: 0,
+                    dirty_rects: vec![],
+                    bitstream: Bytes::from(band),
+                },
+            };
+            host.send_video_slice(&slice, PacketFlags::NONE.with(PacketFlags::KEYFRAME), 100 + s_idx as u64)
+                .unwrap();
+        }
+        assert_eq!(host.stats.video_slices_sent, 4);
+        assert_eq!(host.stats.video_frames_sent, 1);
+
+        let pkts = host.drain_outbound(2048, 105).unwrap();
+        let mut got = None;
+        for (idx, (_, wire)) in pkts.into_iter().enumerate() {
+            if idx % 10 == 3 {
+                continue; // 10% packet drop across all 4 slices!
+            }
+            for ev in viewer.on_datagram(&wire, 110).unwrap() {
+                if let SessionEvent::VideoFrame {
+                    frame,
+                    recovered_via_fec,
+                    flags,
+                    ..
+                } = ev
+                {
+                    assert!(flags.has(PacketFlags::SLICE_MODE));
+                    assert!(recovered_via_fec);
+                    assert_eq!(frame.chroma, ChromaFormat::Yuv420P10);
+                    got = Some(frame.bitstream);
+                }
+            }
+        }
+        assert_eq!(viewer.stats.video_slices_received, 4);
+        assert_eq!(got.unwrap().as_ref(), expected.as_slice());
     }
 }

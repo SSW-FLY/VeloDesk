@@ -75,6 +75,7 @@ impl TryFrom<u8> for VideoCodec {
 pub enum ChromaFormat {
     Yuv420 = 1,
     Yuv444 = 2,
+    Yuv420P10 = 3,
 }
 
 impl TryFrom<u8> for ChromaFormat {
@@ -83,8 +84,408 @@ impl TryFrom<u8> for ChromaFormat {
         match v {
             1 => Ok(Self::Yuv420),
             2 => Ok(Self::Yuv444),
+            3 => Ok(Self::Yuv420P10),
             _ => Err(ProtocolError::InvalidField("chroma_format")),
         }
+    }
+}
+
+/// Bitmask of supported video codecs advertised during session capability negotiation.
+pub mod codec_flags {
+    pub const H264: u8 = 1 << 0;
+    pub const H265: u8 = 1 << 1;
+    pub const AV1: u8 = 1 << 2;
+}
+
+/// Bitmask of supported chroma/bit-depth formats.
+pub mod chroma_flags {
+    pub const YUV420_8: u8 = 1 << 0;
+    pub const YUV420_10: u8 = 1 << 1;
+    pub const YUV444_8: u8 = 1 << 2;
+}
+
+/// Bitmask of high-performance transport & codec features.
+pub mod feature_flags {
+    pub const STRIPED_FEC: u16 = 1 << 0;
+    pub const HARDWARE_CURSOR: u16 = 1 << 1;
+    pub const INTRA_REFRESH: u16 = 1 << 2;
+    pub const LTR_RECOVERY: u16 = 1 << 3;
+    pub const SLICE_STREAMING: u16 = 1 << 4;
+    pub const DYNAMIC_RESOLUTION: u16 = 1 << 5;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ScalingMode {
+    /// Stream at the host's native display pixel resolution (e.g. 1:1 4K).
+    #[default]
+    Native = 0,
+    /// Scale on host GPU to match viewer's physical viewport dimensions.
+    FitViewport = 1,
+}
+
+impl TryFrom<u8> for ScalingMode {
+    type Error = ProtocolError;
+    fn try_from(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Native),
+            1 => Ok(Self::FitViewport),
+            _ => Err(ProtocolError::InvalidField("scaling_mode")),
+        }
+    }
+}
+
+/// Endpoint hardware & display capability advertisement exchanged via `MsgType::DisplayConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionCapabilities {
+    pub codecs: u8,
+    pub chromas: u8,
+    pub features: u16,
+    pub max_width: u16,
+    pub max_height: u16,
+    pub max_fps: u8,
+    pub viewport_width: u16,
+    pub viewport_height: u16,
+    pub scale_factor_x100: u16,
+    pub scaling_mode: ScalingMode,
+    /// Platform OS wire byte (1=macOS, 2=Windows, 3=Linux, 0=Unknown).
+    pub platform_os: u8,
+}
+
+impl Default for SessionCapabilities {
+    fn default() -> Self {
+        Self {
+            codecs: codec_flags::H264 | codec_flags::H265,
+            chromas: chroma_flags::YUV420_8,
+            features: feature_flags::STRIPED_FEC | feature_flags::DYNAMIC_RESOLUTION,
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 120,
+            viewport_width: 0,
+            viewport_height: 0,
+            scale_factor_x100: 100,
+            scaling_mode: ScalingMode::Native,
+            platform_os: 0,
+        }
+    }
+}
+
+/// Result of intersecting Host and Viewer `SessionCapabilities`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NegotiatedStreamConfig {
+    pub codec: VideoCodec,
+    pub chroma: ChromaFormat,
+    pub max_width: u16,
+    pub max_height: u16,
+    pub max_fps: u8,
+    pub features: u16,
+    pub scaling_mode: ScalingMode,
+    pub viewport_width: u16,
+    pub viewport_height: u16,
+}
+
+impl SessionCapabilities {
+    pub const WIRE_LEN: usize = 17;
+
+    /// Intersects Host encode capabilities and Viewer decode/display capabilities.
+    /// Codec preference: AV1 -> H.265 -> H.264 (highest 4K/120fps efficiency first).
+    pub fn negotiate(host: &Self, viewer: &Self) -> NegotiatedStreamConfig {
+        let common_codecs = host.codecs & viewer.codecs;
+        let codec = if (common_codecs & codec_flags::AV1) != 0 {
+            VideoCodec::Av1
+        } else if (common_codecs & codec_flags::H265) != 0 {
+            VideoCodec::H265
+        } else {
+            VideoCodec::H264
+        };
+
+        let common_chromas = host.chromas & viewer.chromas;
+        let chroma = if (common_chromas & chroma_flags::YUV444_8) != 0 {
+            ChromaFormat::Yuv444
+        } else if (common_chromas & chroma_flags::YUV420_10) != 0 {
+            ChromaFormat::Yuv420P10
+        } else {
+            ChromaFormat::Yuv420
+        };
+
+        let max_width = host.max_width.min(viewer.max_width).max(640);
+        let max_height = host.max_height.min(viewer.max_height).max(480);
+        let max_fps = host.max_fps.min(viewer.max_fps).clamp(15, 144);
+        let features = host.features & viewer.features;
+
+        NegotiatedStreamConfig {
+            codec,
+            chroma,
+            max_width,
+            max_height,
+            max_fps,
+            features,
+            scaling_mode: viewer.scaling_mode,
+            viewport_width: viewer.viewport_width,
+            viewport_height: viewer.viewport_height,
+        }
+    }
+
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(Self::WIRE_LEN);
+        buf.put_u8(self.codecs);
+        buf.put_u8(self.chromas);
+        buf.put_u16(self.features);
+        buf.put_u16(self.max_width);
+        buf.put_u16(self.max_height);
+        buf.put_u8(self.max_fps);
+        buf.put_u16(self.viewport_width);
+        buf.put_u16(self.viewport_height);
+        buf.put_u16(self.scale_factor_x100);
+        buf.put_u8(self.scaling_mode as u8);
+        buf.put_u8(self.platform_os);
+        buf.freeze()
+    }
+
+    pub fn decode(mut data: &[u8]) -> Result<Self> {
+        ensure_len(data, Self::WIRE_LEN)?;
+        let codecs = data.get_u8();
+        let chromas = data.get_u8();
+        let features = data.get_u16();
+        let max_width = data.get_u16();
+        let max_height = data.get_u16();
+        let max_fps = data.get_u8();
+        let viewport_width = data.get_u16();
+        let viewport_height = data.get_u16();
+        let scale_factor_x100 = data.get_u16();
+        let scaling_mode = ScalingMode::try_from(data.get_u8())?;
+        let platform_os = data.get_u8();
+        Ok(Self {
+            codecs,
+            chromas,
+            features,
+            max_width,
+            max_height,
+            max_fps,
+            viewport_width,
+            viewport_height,
+            scale_factor_x100,
+            scaling_mode,
+            platform_os,
+        })
+    }
+}
+
+/// Physical monitor descriptor advertised by Host for multi-display 4K switching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayDescriptor {
+    pub id: u32,
+    pub width: u16,
+    pub height: u16,
+    pub scale_factor_x100: u16,
+    pub is_primary: bool,
+}
+
+/// Control payload carried in `MsgType::DisplayConfig` (P0 priority).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayConfigMsg {
+    /// Initial or updated endpoint hardware/display capabilities.
+    Capabilities(SessionCapabilities),
+    /// Viewer viewport / refresh preference changed at runtime.
+    ViewportUpdate {
+        viewport_width: u16,
+        viewport_height: u16,
+        scale_factor_x100: u16,
+        scaling_mode: ScalingMode,
+        max_fps: u8,
+    },
+    /// Host announces active video stream parameters.
+    StreamParams {
+        width: u16,
+        height: u16,
+        fps: u8,
+        codec: VideoCodec,
+        chroma: ChromaFormat,
+    },
+    /// Host advertises all available displays and which one is currently streamed.
+    DisplayList {
+        active_display_id: u32,
+        displays: Vec<DisplayDescriptor>,
+    },
+    /// Viewer requests switching capture to a specific Host display ID.
+    SelectDisplay { display_id: u32 },
+    /// Viewer requests runtime chroma / bit-depth mode (4:2:0 / 4:4:4 / 10-bit P010).
+    RequestChroma { chroma: ChromaFormat },
+}
+
+impl DisplayConfigMsg {
+    pub fn encode(&self) -> Bytes {
+        match self {
+            Self::Capabilities(caps) => {
+                let mut buf = BytesMut::with_capacity(1 + SessionCapabilities::WIRE_LEN);
+                buf.put_u8(1);
+                buf.put_slice(&caps.encode());
+                buf.freeze()
+            }
+            Self::ViewportUpdate {
+                viewport_width,
+                viewport_height,
+                scale_factor_x100,
+                scaling_mode,
+                max_fps,
+            } => {
+                let mut buf = BytesMut::with_capacity(9);
+                buf.put_u8(2);
+                buf.put_u16(*viewport_width);
+                buf.put_u16(*viewport_height);
+                buf.put_u16(*scale_factor_x100);
+                buf.put_u8(*scaling_mode as u8);
+                buf.put_u8(*max_fps);
+                buf.freeze()
+            }
+            Self::StreamParams {
+                width,
+                height,
+                fps,
+                codec,
+                chroma,
+            } => {
+                let mut buf = BytesMut::with_capacity(8);
+                buf.put_u8(3);
+                buf.put_u16(*width);
+                buf.put_u16(*height);
+                buf.put_u8(*fps);
+                buf.put_u8(*codec as u8);
+                buf.put_u8(*chroma as u8);
+                buf.freeze()
+            }
+            Self::DisplayList {
+                active_display_id,
+                displays,
+            } => {
+                let cnt = displays.len().min(32);
+                let mut buf = BytesMut::with_capacity(6 + cnt * 11);
+                buf.put_u8(4);
+                buf.put_u32(*active_display_id);
+                buf.put_u8(cnt as u8);
+                for d in displays.iter().take(cnt) {
+                    buf.put_u32(d.id);
+                    buf.put_u16(d.width);
+                    buf.put_u16(d.height);
+                    buf.put_u16(d.scale_factor_x100);
+                    buf.put_u8(u8::from(d.is_primary));
+                }
+                buf.freeze()
+            }
+            Self::SelectDisplay { display_id } => {
+                let mut buf = BytesMut::with_capacity(5);
+                buf.put_u8(5);
+                buf.put_u32(*display_id);
+                buf.freeze()
+            }
+            Self::RequestChroma { chroma } => {
+                let mut buf = BytesMut::with_capacity(2);
+                buf.put_u8(6);
+                buf.put_u8(*chroma as u8);
+                buf.freeze()
+            }
+        }
+    }
+
+    pub fn decode(mut data: &[u8]) -> Result<Self> {
+        ensure_len(data, 1)?;
+        match data.get_u8() {
+            1 => Ok(Self::Capabilities(SessionCapabilities::decode(data)?)),
+            2 => {
+                ensure_len(data, 8)?;
+                Ok(Self::ViewportUpdate {
+                    viewport_width: data.get_u16(),
+                    viewport_height: data.get_u16(),
+                    scale_factor_x100: data.get_u16(),
+                    scaling_mode: ScalingMode::try_from(data.get_u8())?,
+                    max_fps: data.get_u8(),
+                })
+            }
+            3 => {
+                ensure_len(data, 7)?;
+                Ok(Self::StreamParams {
+                    width: data.get_u16(),
+                    height: data.get_u16(),
+                    fps: data.get_u8(),
+                    codec: VideoCodec::try_from(data.get_u8())?,
+                    chroma: ChromaFormat::try_from(data.get_u8())?,
+                })
+            }
+            4 => {
+                ensure_len(data, 5)?;
+                let active_display_id = data.get_u32();
+                let cnt = data.get_u8() as usize;
+                ensure_len(data, cnt * 11)?;
+                let mut displays = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    displays.push(DisplayDescriptor {
+                        id: data.get_u32(),
+                        width: data.get_u16(),
+                        height: data.get_u16(),
+                        scale_factor_x100: data.get_u16(),
+                        is_primary: data.get_u8() != 0,
+                    });
+                }
+                Ok(Self::DisplayList {
+                    active_display_id,
+                    displays,
+                })
+            }
+            5 => {
+                ensure_len(data, 4)?;
+                Ok(Self::SelectDisplay {
+                    display_id: data.get_u32(),
+                })
+            }
+            6 => {
+                ensure_len(data, 1)?;
+                Ok(Self::RequestChroma {
+                    chroma: ChromaFormat::try_from(data.get_u8())?,
+                })
+            }
+            _ => Err(ProtocolError::InvalidField("display_config_kind")),
+        }
+    }
+}
+
+/// Safe Path MTU Discovery probe carried in `MsgType::MtuProbe`.
+/// Ping is zero-padded so the encrypted wire datagram equals `target_mtu`; Pong is unpadded (7 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MtuProbePacket {
+    pub probe_id: u32,
+    pub target_mtu: u16,
+    pub is_pong: bool,
+}
+
+impl MtuProbePacket {
+    pub const MIN_WIRE_LEN: usize = 7;
+
+    pub fn encode(&self) -> Bytes {
+        let wire_overhead = crate::header::HEADER_LEN + crate::header::AEAD_TAG_LEN;
+        let payload_len = if self.is_pong {
+            Self::MIN_WIRE_LEN
+        } else {
+            (self.target_mtu as usize)
+                .clamp(wire_overhead + Self::MIN_WIRE_LEN, crate::header::MAX_UDP_PACKET_LEN)
+                - wire_overhead
+        };
+        let mut buf = BytesMut::with_capacity(payload_len);
+        buf.put_u32(self.probe_id);
+        buf.put_u16(self.target_mtu);
+        buf.put_u8(u8::from(self.is_pong));
+        if payload_len > Self::MIN_WIRE_LEN {
+            buf.put_bytes(0, payload_len - Self::MIN_WIRE_LEN);
+        }
+        buf.freeze()
+    }
+
+    pub fn decode(mut data: &[u8]) -> Result<Self> {
+        ensure_len(data, Self::MIN_WIRE_LEN)?;
+        Ok(Self {
+            probe_id: data.get_u32(),
+            target_mtu: data.get_u16(),
+            is_pong: data.get_u8() != 0,
+        })
     }
 }
 
@@ -94,6 +495,114 @@ pub struct DirtyRect {
     pub y: u16,
     pub width: u16,
     pub height: u16,
+}
+
+/// Sub-frame slice payload carried inside `MsgType::VideoData` when `PacketFlags::SLICE_MODE` is set.
+/// Each horizontal slice is FEC-protected and transmitted independently the moment the GPU finishes
+/// encoding that band, cutting first-packet-to-wire latency and isolating packet loss to 1/N frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoSlicePayload {
+    pub picture_id: u32,
+    pub slice_idx: u8,
+    pub slice_count: u8,
+    pub frame: VideoFramePayload,
+}
+
+impl VideoSlicePayload {
+    pub fn encode(&self) -> Result<Bytes> {
+        let inner = self.frame.encode()?;
+        let mut buf = BytesMut::with_capacity(6 + inner.len());
+        buf.put_u32(self.picture_id);
+        buf.put_u8(self.slice_idx);
+        buf.put_u8(self.slice_count);
+        buf.put_slice(&inner);
+        Ok(buf.freeze())
+    }
+
+    pub fn decode(mut data: Bytes) -> Result<Self> {
+        if data.len() < 6 {
+            return Err(ProtocolError::BufferTooShort {
+                expected: 6,
+                actual: data.len(),
+            });
+        }
+        let picture_id = data.get_u32();
+        let slice_idx = data.get_u8();
+        let slice_count = data.get_u8();
+        if slice_count == 0 || slice_idx >= slice_count {
+            return Err(ProtocolError::InvalidField("video_slice_bounds"));
+        }
+        let frame = VideoFramePayload::decode(data)?;
+        Ok(Self {
+            picture_id,
+            slice_idx,
+            slice_count,
+            frame,
+        })
+    }
+}
+
+/// Splits an Annex-B bitstream containing multiple VCL slices (H.264/HEVC) into independent slice
+/// chunks, keeping any leading parameter sets (VPS/SPS/PPS/SEI) attached to slice 0.
+/// Returns `None` if the frame only contains a single slice (no slicing overhead needed).
+pub fn split_annexb_vcl_slices(bitstream: &[u8], codec: VideoCodec) -> Option<Vec<Bytes>> {
+    if codec == VideoCodec::Av1 || bitstream.len() < 8 {
+        return None;
+    }
+    let mut nalu_starts = Vec::with_capacity(8);
+    let mut i = 0usize;
+    while i + 3 < bitstream.len() {
+        if bitstream[i] == 0 && bitstream[i + 1] == 0 {
+            if bitstream[i + 2] == 1 {
+                nalu_starts.push((i, i + 3));
+                i += 3;
+                continue;
+            }
+            if i + 4 < bitstream.len() && bitstream[i + 2] == 0 && bitstream[i + 3] == 1 {
+                nalu_starts.push((i, i + 4));
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if nalu_starts.len() < 2 {
+        return None;
+    }
+
+    let mut vcl_offsets = Vec::with_capacity(nalu_starts.len());
+    for &(sc_pos, nalu_pos) in &nalu_starts {
+        let b = bitstream[nalu_pos];
+        let is_vcl = match codec {
+            VideoCodec::H264 => matches!(b & 0x1F, 1..=5),
+            VideoCodec::H265 => ((b >> 1) & 0x3F) < 32,
+            VideoCodec::Av1 => false,
+        };
+        if is_vcl {
+            vcl_offsets.push(sc_pos);
+        }
+    }
+    if vcl_offsets.len() < 2 {
+        return None;
+    }
+
+    let mut slices = Vec::with_capacity(vcl_offsets.len());
+    for idx in 0..vcl_offsets.len() {
+        let start = if idx == 0 { 0 } else { vcl_offsets[idx] };
+        let end = if idx + 1 < vcl_offsets.len() {
+            vcl_offsets[idx + 1]
+        } else {
+            bitstream.len()
+        };
+        if end > start {
+            slices.push(Bytes::copy_from_slice(&bitstream[start..end]));
+        }
+    }
+    if slices.len() >= 2 {
+        Some(slices)
+    } else {
+        None
+    }
 }
 
 /// Complete logical video frame before MTU fragmentation / after FEC reassembly.

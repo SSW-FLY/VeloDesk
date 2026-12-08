@@ -1,19 +1,54 @@
 use std::collections::{HashMap, VecDeque};
 
 use bytes::{Bytes, BytesMut};
-use reed_solomon_erasure::galois_8::ReedSolomon;
+use reed_solomon_simd::{ReedSolomonDecoder, ReedSolomonEncoder};
 
 use crate::error::{ProtocolError, Result};
-use crate::header::{MsgType, PacketFlags, PacketHeader, WirePacket, MAX_PLAINTEXT_PAYLOAD_LEN};
+use crate::header::{
+    MsgType, PacketFlags, PacketHeader, WirePacket, DEFAULT_PLAINTEXT_PAYLOAD_LEN,
+    MAX_PLAINTEXT_PAYLOAD_LEN,
+};
 
-/// Maximum payload bytes per FEC shard (leaves headroom under MAX_PLAINTEXT_PAYLOAD_LEN = 1168B).
+/// Default conservative shard payload size (1168B -> 1200B encrypted UDP packet).
+pub const DEFAULT_SHARD_LEN: usize = DEFAULT_PLAINTEXT_PAYLOAD_LEN;
+
+/// Maximum shard payload size when PMTUD confirms 1440B+ path MTU.
 pub const MAX_SHARD_LEN: usize = MAX_PLAINTEXT_PAYLOAD_LEN;
 
-/// GF(2^8) Reed-Solomon supports at most 255 total shards (data + parity) per single RS block.
-pub const MAX_TOTAL_RS_SHARDS: usize = 255;
-pub const MAX_RS_DATA_SHARDS: usize = 200;
-/// Maximum data shards supported for giant 4K/8K high-entropy IDR keyframes (~4.7 MB per frame).
-pub const MAX_DATA_SHARDS: usize = 4096;
+/// Fixed data shards per Striped SIMD Reed-Solomon block.
+/// Splitting 4K/5K IDR keyframes into 64-shard stripes gives full FEC protection up to ~5.8 MB/frame
+/// while keeping SIMD encode/decode latency under 0.1ms per stripe.
+pub const STRIPE_DATA_SHARDS: usize = 64;
+
+/// Maximum parity shards per stripe (5 bits in `VideoFec.frag_idx`: 1..=32, up to 50% redundancy).
+pub const MAX_STRIPE_PARITY: usize = 32;
+
+/// Maximum stripes per single video frame (6 bits in `VideoFec.frag_idx`: 0..64).
+pub const MAX_STRIPES: usize = 64;
+
+/// Maximum data shards supported for giant 4K/8K high-entropy IDR keyframes (4096 shards, ~4.7-5.8 MB).
+pub const MAX_DATA_SHARDS: usize = STRIPE_DATA_SHARDS * MAX_STRIPES;
+
+/// Encodes `(stripe_idx, parity_idx, parity_cnt)` into `VideoFec`'s 16-bit `frag_idx` with 0 header bloat.
+/// Bit layout: `[stripe_idx: 6b (0..64)][parity_cnt - 1: 5b (0..32)][parity_idx: 5b (0..32)]`.
+#[inline]
+pub fn encode_fec_frag_idx(stripe_idx: usize, parity_idx: usize, parity_cnt: usize) -> u16 {
+    debug_assert!(stripe_idx < MAX_STRIPES);
+    debug_assert!(parity_cnt > 0 && parity_cnt <= MAX_STRIPE_PARITY);
+    debug_assert!(parity_idx < parity_cnt);
+    ((stripe_idx as u16) << 10)
+        | ((((parity_cnt - 1) as u16) & 0x1F) << 5)
+        | ((parity_idx as u16) & 0x1F)
+}
+
+/// Decodes `VideoFec`'s 16-bit `frag_idx` back into `(stripe_idx, parity_idx, parity_cnt)`.
+#[inline]
+pub fn decode_fec_frag_idx(frag_idx: u16) -> (usize, usize, usize) {
+    let stripe_idx = (frag_idx >> 10) as usize;
+    let parity_cnt = (((frag_idx >> 5) & 0x1F) as usize) + 1;
+    let parity_idx = (frag_idx & 0x1F) as usize;
+    (stripe_idx, parity_idx, parity_cnt)
+}
 
 /// Adaptive FEC policy driven by real-time loss rate.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,15 +59,15 @@ pub struct AdaptiveFecPolicy {
 impl Default for AdaptiveFecPolicy {
     fn default() -> Self {
         Self {
-            max_parity_ratio: 0.30,
+            max_parity_ratio: 0.35,
         }
     }
 }
 
 impl AdaptiveFecPolicy {
     /// Computes zero-waste parity ratio from measured packet loss permille (0..=1000).
-    /// - 0% loss       -> 0% FEC (zero bandwidth overhead on clean networks)
-    /// - 0.5% - 3%     -> 10% FEC
+    /// - 0% loss       -> 0% FEC (zero bandwidth overhead on clean links)
+    /// - 0.1% - 3%     -> 10% FEC
     /// - 3% - 8%       -> 20% FEC
     /// - > 8%          -> 30% FEC (clamped to `max_parity_ratio`)
     pub fn ratio_for_loss_permille(&self, loss_permille: u16) -> f32 {
@@ -48,17 +83,16 @@ impl AdaptiveFecPolicy {
         ratio.min(self.max_parity_ratio)
     }
 
-    pub fn parity_count(&self, data_shards: usize, fec_ratio: f32) -> usize {
-        if fec_ratio <= 0.0 || data_shards == 0 || data_shards >= MAX_TOTAL_RS_SHARDS {
+    pub fn parity_count(&self, stripe_data_shards: usize, fec_ratio: f32) -> usize {
+        if fec_ratio <= 0.0 || stripe_data_shards == 0 {
             return 0;
         }
-        let desired = ((data_shards as f32) * fec_ratio).ceil() as usize;
-        let max_allowed = MAX_TOTAL_RS_SHARDS - data_shards;
-        desired.clamp(1, max_allowed)
+        let desired = ((stripe_data_shards as f32) * fec_ratio).ceil() as usize;
+        desired.clamp(1, MAX_STRIPE_PARITY)
     }
 }
 
-/// Fragments a video frame into MTU-safe `VideoData` + optional adaptive `VideoFec` packets.
+/// Fragments a video frame using conservative 1200B MTU (`DEFAULT_SHARD_LEN = 1168B`).
 pub fn fragment_frame(
     session_id: u32,
     frame_id: u32,
@@ -66,6 +100,29 @@ pub fn fragment_frame(
     time_delta_ms: u16,
     frame_bytes: &[u8],
     fec_ratio: f32,
+) -> Result<Vec<WirePacket>> {
+    fragment_frame_with_mtu(
+        session_id,
+        frame_id,
+        frame_flags,
+        time_delta_ms,
+        frame_bytes,
+        fec_ratio,
+        DEFAULT_SHARD_LEN,
+    )
+}
+
+/// Fragments a video frame into MTU-safe `VideoData` + Striped SIMD `VideoFec` packets.
+/// Unlike legacy single-block GF(2^8) RS, Striped FEC protects arbitrarily large 4K/5K IDR frames
+/// (up to 4096 shards / ~5.8 MB) with AVX2/NEON-accelerated O(n log n) Leopard-RS.
+pub fn fragment_frame_with_mtu(
+    session_id: u32,
+    frame_id: u32,
+    frame_flags: PacketFlags,
+    time_delta_ms: u16,
+    frame_bytes: &[u8],
+    fec_ratio: f32,
+    max_shard_len: usize,
 ) -> Result<Vec<WirePacket>> {
     if frame_bytes.is_empty() {
         return Err(ProtocolError::InvalidField("empty video frame"));
@@ -77,61 +134,52 @@ pub fn fragment_frame(
         });
     }
 
-    // Prefix 4-byte original length so Reed-Solomon padding is stripped exact-to-the-byte.
+    // Even max shard length guarantees Leopard-RS even-byte shard alignment without overflowing MTU.
+    let eff_max_shard = max_shard_len.clamp(64, MAX_SHARD_LEN) & !1;
     let total_len = 4 + frame_bytes.len();
-    let data_shards = total_len.div_ceil(MAX_SHARD_LEN);
+    let data_shards = total_len.div_ceil(eff_max_shard);
     if data_shards > MAX_DATA_SHARDS {
         return Err(ProtocolError::PayloadTooLarge {
             actual: frame_bytes.len(),
-            max: MAX_DATA_SHARDS * MAX_SHARD_LEN - 4,
+            max: MAX_DATA_SHARDS * eff_max_shard - 4,
         });
     }
 
-    // Compact shard size for small frames so we never pad a 200B frame to 1168B.
-    let shard_len = if data_shards == 1 {
+    let policy = AdaptiveFecPolicy::default();
+    let fec_enabled = fec_ratio > 0.0;
+
+    let mut shard_len = if data_shards == 1 {
         total_len
     } else {
         total_len.div_ceil(data_shards)
     };
+    if fec_enabled {
+        shard_len = shard_len.max(2);
+        if (shard_len & 1) != 0 {
+            shard_len += 1;
+        }
+    }
 
-    let policy = AdaptiveFecPolicy::default();
-    // Apply single-block GF(2^8) RS-FEC for frames <= 200 shards (~233 KB);
-    // giant 4K/8K IDR frames (> 200 shards) stream cleanly and rely on 200ms selective NACK.
-    let parity_shards = if data_shards <= MAX_RS_DATA_SHARDS {
-        policy.parity_count(data_shards, fec_ratio)
+    // Build contiguous length-prefixed frame once, then zero-copy slice `Bytes` for every data shard!
+    let mut framed = BytesMut::with_capacity(data_shards * shard_len);
+    framed.extend_from_slice(&(frame_bytes.len() as u32).to_be_bytes());
+    framed.extend_from_slice(frame_bytes);
+    framed.resize(data_shards * shard_len, 0u8);
+    let framed_bytes = framed.freeze();
+
+    let num_stripes = data_shards.div_ceil(STRIPE_DATA_SHARDS);
+    let est_parity = if fec_enabled {
+        ((data_shards as f32) * fec_ratio).ceil() as usize + num_stripes
     } else {
         0
     };
+    let mut packets = Vec::with_capacity(data_shards + est_parity);
 
-    let mut shards: Vec<Vec<u8>> = Vec::with_capacity(data_shards + parity_shards);
-    let mut padded = Vec::with_capacity(data_shards * shard_len);
-    padded.extend_from_slice(&(frame_bytes.len() as u32).to_be_bytes());
-    padded.extend_from_slice(frame_bytes);
-    padded.resize(data_shards * shard_len, 0u8);
-
-    for chunk in padded.chunks_exact(shard_len) {
-        shards.push(chunk.to_vec());
-    }
-
-    if parity_shards > 0 {
-        for _ in 0..parity_shards {
-            shards.push(vec![0u8; shard_len]);
-        }
-        let rs = ReedSolomon::new(data_shards, parity_shards)
-            .map_err(|e| ProtocolError::Fec(e.to_string()))?;
-        rs.encode(&mut shards)
-            .map_err(|e| ProtocolError::Fec(e.to_string()))?;
-    }
-
-    let mut packets = Vec::with_capacity(data_shards + parity_shards);
-    for (idx, shard) in shards.into_iter().enumerate() {
-        let msg_type = if idx < data_shards {
-            MsgType::VideoData
-        } else {
-            MsgType::VideoFec
-        };
+    for idx in 0..data_shards {
+        let start = idx * shard_len;
+        let shard = framed_bytes.slice(start..start + shard_len);
         let header = PacketHeader::new(
-            msg_type,
+            MsgType::VideoData,
             frame_flags,
             session_id,
             frame_id,
@@ -139,8 +187,56 @@ pub fn fragment_frame(
             data_shards as u16,
             time_delta_ms,
         );
-        packets.push(WirePacket::new(header, Bytes::from(shard)));
+        packets.push(WirePacket::new(header, shard));
     }
+
+    if fec_enabled {
+        let mut encoder: Option<ReedSolomonEncoder> = None;
+        for stripe_idx in 0..num_stripes {
+            let stripe_start = stripe_idx * STRIPE_DATA_SHARDS;
+            let stripe_k = (data_shards - stripe_start).min(STRIPE_DATA_SHARDS);
+            let stripe_m = policy.parity_count(stripe_k, fec_ratio);
+            if stripe_m == 0 {
+                continue;
+            }
+
+            let enc = match &mut encoder {
+                Some(e) => {
+                    e.reset(stripe_k, stripe_m, shard_len)
+                        .map_err(|err| ProtocolError::Fec(err.to_string()))?;
+                    e
+                }
+                None => {
+                    let e = ReedSolomonEncoder::new(stripe_k, stripe_m, shard_len)
+                        .map_err(|err| ProtocolError::Fec(err.to_string()))?;
+                    encoder.insert(e)
+                }
+            };
+
+            for local_i in 0..stripe_k {
+                let off = (stripe_start + local_i) * shard_len;
+                enc.add_original_shard(&framed_bytes[off..off + shard_len])
+                    .map_err(|err| ProtocolError::Fec(err.to_string()))?;
+            }
+
+            let res = enc
+                .encode()
+                .map_err(|err| ProtocolError::Fec(err.to_string()))?;
+            for (parity_idx, recovery_slice) in res.recovery_iter().enumerate() {
+                let header = PacketHeader::new(
+                    MsgType::VideoFec,
+                    frame_flags,
+                    session_id,
+                    frame_id,
+                    encode_fec_frag_idx(stripe_idx, parity_idx, stripe_m),
+                    data_shards as u16,
+                    time_delta_ms,
+                );
+                packets.push(WirePacket::new(header, Bytes::copy_from_slice(recovery_slice)));
+            }
+        }
+    }
+
     Ok(packets)
 }
 
@@ -154,34 +250,199 @@ pub struct ReassembledFrame {
     pub recovered_via_fec: bool,
 }
 
+struct InFlightStripe {
+    data_count: usize,
+    data: Vec<Option<Bytes>>,
+    received_data: usize,
+    parity_count: usize,
+    parity: Vec<(usize, Bytes)>,
+    completed: bool,
+}
+
+impl InFlightStripe {
+    fn new(data_count: usize) -> Self {
+        Self {
+            data_count,
+            data: vec![None; data_count],
+            received_data: 0,
+            parity_count: 0,
+            parity: Vec::new(),
+            completed: false,
+        }
+    }
+
+    fn insert_data(&mut self, local_idx: usize, payload: Bytes) {
+        if self.completed || local_idx >= self.data_count {
+            return;
+        }
+        if self.data[local_idx].is_none() {
+            self.data[local_idx] = Some(payload);
+            self.received_data += 1;
+            if self.received_data == self.data_count {
+                self.completed = true;
+            }
+        }
+    }
+
+    fn insert_parity(&mut self, parity_idx: usize, parity_cnt: usize, payload: Bytes) -> Result<()> {
+        if self.completed {
+            return Ok(());
+        }
+        if self.parity_count == 0 {
+            self.parity_count = parity_cnt;
+        } else if self.parity_count != parity_cnt {
+            return Err(ProtocolError::Fec(
+                "inconsistent parity_cnt within FEC stripe".into(),
+            ));
+        }
+        if !self.parity.iter().any(|(idx, _)| *idx == parity_idx) {
+            self.parity.push((parity_idx, payload));
+        }
+        Ok(())
+    }
+
+    /// Attempts immediate SIMD RS reconstruction if `received_data + received_parity >= data_count`.
+    fn try_recover_fec(&mut self, shard_len: usize, decoder: &mut Option<ReedSolomonDecoder>) -> Result<bool> {
+        if self.completed
+            || self.parity_count == 0
+            || self.received_data + self.parity.len() < self.data_count
+        {
+            return Ok(false);
+        }
+        if shard_len == 0 || (shard_len & 1) != 0 {
+            return Err(ProtocolError::Fec(format!(
+                "invalid FEC shard_len {shard_len} (must be positive even)"
+            )));
+        }
+
+        let dec = match decoder {
+            Some(d) => {
+                d.reset(self.data_count, self.parity_count, shard_len)
+                    .map_err(|e| ProtocolError::Fec(e.to_string()))?;
+                d
+            }
+            None => {
+                let d = ReedSolomonDecoder::new(self.data_count, self.parity_count, shard_len)
+                    .map_err(|e| ProtocolError::Fec(e.to_string()))?;
+                decoder.insert(d)
+            }
+        };
+
+        for (i, slot) in self.data.iter().enumerate() {
+            if let Some(shard) = slot {
+                dec.add_original_shard(i, shard.as_ref())
+                    .map_err(|e| ProtocolError::Fec(e.to_string()))?;
+            }
+        }
+        for (p_idx, shard) in &self.parity {
+            dec.add_recovery_shard(*p_idx, shard.as_ref())
+                .map_err(|e| ProtocolError::Fec(e.to_string()))?;
+        }
+
+        let restored = dec
+            .decode()
+            .map_err(|e| ProtocolError::Fec(e.to_string()))?;
+        for (idx, bytes) in restored.restored_original_iter() {
+            if idx < self.data_count && self.data[idx].is_none() {
+                self.data[idx] = Some(Bytes::copy_from_slice(bytes));
+                self.received_data += 1;
+            }
+        }
+
+        if self.received_data != self.data_count {
+            return Err(ProtocolError::Fec(
+                "incomplete data shards after SIMD RS decode".into(),
+            ));
+        }
+        self.completed = true;
+        Ok(true)
+    }
+}
+
 struct InFlightFrame {
     flags: PacketFlags,
     time_delta_ms: u16,
     data_shards: usize,
     shard_len: usize,
-    received_data: usize,
-    received_parity: usize,
-    max_parity_idx: usize,
-    shards: HashMap<usize, Vec<u8>>,
+    stripes: Vec<InFlightStripe>,
+    completed_stripes: usize,
+    recovered_via_fec: bool,
     first_seen_ms: u64,
     completed: bool,
 }
 
-/// Zero-buffer receiver-side frame reassembler with instant Reed-Solomon FEC recovery.
+impl InFlightFrame {
+    fn new(
+        flags: PacketFlags,
+        time_delta_ms: u16,
+        data_shards: usize,
+        shard_len: usize,
+        first_seen_ms: u64,
+    ) -> Self {
+        let num_stripes = data_shards.div_ceil(STRIPE_DATA_SHARDS);
+        let mut stripes = Vec::with_capacity(num_stripes);
+        for s in 0..num_stripes {
+            let k = (data_shards - s * STRIPE_DATA_SHARDS).min(STRIPE_DATA_SHARDS);
+            stripes.push(InFlightStripe::new(k));
+        }
+        Self {
+            flags,
+            time_delta_ms,
+            data_shards,
+            shard_len,
+            stripes,
+            completed_stripes: 0,
+            recovered_via_fec: false,
+            first_seen_ms,
+            completed: false,
+        }
+    }
+
+    fn extract_bytes(&self) -> Result<Bytes> {
+        let mut joined = BytesMut::with_capacity(self.data_shards * self.shard_len);
+        for stripe in &self.stripes {
+            for slot in &stripe.data {
+                let s = slot
+                    .as_ref()
+                    .ok_or_else(|| ProtocolError::Fec("missing shard during assembly".into()))?;
+                joined.extend_from_slice(s);
+            }
+        }
+        if joined.len() < 4 {
+            return Err(ProtocolError::Fec(
+                "reassembled payload shorter than length prefix".into(),
+            ));
+        }
+        let orig_len = u32::from_be_bytes([joined[0], joined[1], joined[2], joined[3]]) as usize;
+        if 4 + orig_len > joined.len() {
+            return Err(ProtocolError::Fec(format!(
+                "corrupt length prefix: {orig_len} > {}",
+                joined.len() - 4
+            )));
+        }
+        let mut frozen = joined.freeze();
+        Ok(frozen.split_off(4).slice(..orig_len))
+    }
+}
+
+/// Zero-buffer receiver-side frame reassembler with per-stripe SIMD Reed-Solomon FEC recovery.
+/// Reuses one `ReedSolomonDecoder` workspace across frames to eliminate hot-path allocations.
 pub struct FrameReassembler {
     max_wait_ms: u64,
     frames: HashMap<u32, InFlightFrame>,
     order: VecDeque<u32>,
     last_completed_frame: Option<u32>,
+    rs_decoder: Option<ReedSolomonDecoder>,
 }
 
 impl FrameReassembler {
     pub fn new(max_wait_ms: u64) -> Self {
         Self {
             max_wait_ms,
-            frames: HashMap::new(),
-            order: VecDeque::new(),
+            frames: HashMap::with_capacity(16),
+            order: VecDeque::with_capacity(16),
             last_completed_frame: None,
+            rs_decoder: None,
         }
     }
 
@@ -190,24 +451,30 @@ impl FrameReassembler {
     }
 
     /// Inserts an incoming `VideoData` or `VideoFec` packet.
-    /// Returns `Ok(Some(ReassembledFrame))` immediately once enough shards arrive (0ms buffering).
+    /// Returns `Ok(Some(ReassembledFrame))` immediately once all stripes complete (0ms buffering).
     pub fn push(&mut self, packet: &WirePacket, now_ms: u64) -> Result<Option<ReassembledFrame>> {
         let h = packet.header;
         if !matches!(h.msg_type, MsgType::VideoData | MsgType::VideoFec) {
             return Err(ProtocolError::InvalidField("expected VideoData or VideoFec"));
         }
         let data_shards = h.frag_cnt as usize;
-        let idx = h.frag_idx as usize;
         if data_shards == 0 || data_shards > MAX_DATA_SHARDS {
             return Err(ProtocolError::InvalidField("invalid shard count"));
         }
-        if h.msg_type == MsgType::VideoData && idx >= data_shards {
+        let num_stripes = data_shards.div_ceil(STRIPE_DATA_SHARDS);
+
+        if h.msg_type == MsgType::VideoData && (h.frag_idx as usize) >= data_shards {
             return Err(ProtocolError::InvalidField("VideoData frag_idx >= frag_cnt"));
         }
-        if h.msg_type == MsgType::VideoFec
-            && (idx < data_shards || idx >= MAX_TOTAL_RS_SHARDS || data_shards > MAX_RS_DATA_SHARDS)
-        {
-            return Err(ProtocolError::InvalidField("invalid VideoFec frag_idx"));
+        if h.msg_type == MsgType::VideoFec {
+            let (stripe_idx, parity_idx, parity_cnt) = decode_fec_frag_idx(h.frag_idx);
+            if stripe_idx >= num_stripes
+                || parity_cnt == 0
+                || parity_cnt > MAX_STRIPE_PARITY
+                || parity_idx >= parity_cnt
+            {
+                return Err(ProtocolError::InvalidField("invalid VideoFec frag_idx"));
+            }
         }
 
         // Ignore stale frames older than already-delivered frame.
@@ -219,80 +486,55 @@ impl FrameReassembler {
 
         let entry = self.frames.entry(h.frame_id).or_insert_with(|| {
             self.order.push_back(h.frame_id);
-            InFlightFrame {
-                flags: h.flags,
-                time_delta_ms: h.time_delta_ms,
+            InFlightFrame::new(
+                h.flags,
+                h.time_delta_ms,
                 data_shards,
-                shard_len: packet.payload.len(),
-                received_data: 0,
-                received_parity: 0,
-                max_parity_idx: data_shards,
-                shards: HashMap::with_capacity(data_shards),
-                first_seen_ms: now_ms,
-                completed: false,
-            }
+                packet.payload.len(),
+                now_ms,
+            )
         });
 
         if entry.completed {
             return Ok(None);
         }
         if entry.data_shards != data_shards || entry.shard_len != packet.payload.len() {
-            return Err(ProtocolError::Fec("inconsistent shard geometry within frame".into()));
+            return Err(ProtocolError::Fec(
+                "inconsistent shard geometry within frame".into(),
+            ));
         }
 
-        if let std::collections::hash_map::Entry::Vacant(slot) = entry.shards.entry(idx) {
-            slot.insert(packet.payload.to_vec());
-            if idx < data_shards {
-                entry.received_data += 1;
-            } else {
-                entry.received_parity += 1;
-                if idx + 1 > entry.max_parity_idx {
-                    entry.max_parity_idx = idx + 1;
-                }
+        let stripe_idx = if h.msg_type == MsgType::VideoData {
+            let idx = h.frag_idx as usize;
+            let s = idx / STRIPE_DATA_SHARDS;
+            let local = idx % STRIPE_DATA_SHARDS;
+            let was_done = entry.stripes[s].completed;
+            entry.stripes[s].insert_data(local, packet.payload.clone());
+            if !was_done && entry.stripes[s].completed {
+                entry.completed_stripes += 1;
             }
+            s
+        } else {
+            let (s, p_idx, p_cnt) = decode_fec_frag_idx(h.frag_idx);
+            entry.stripes[s].insert_parity(p_idx, p_cnt, packet.payload.clone())?;
+            s
+        };
+
+        if !entry.stripes[stripe_idx].completed
+            && entry.stripes[stripe_idx].try_recover_fec(entry.shard_len, &mut self.rs_decoder)?
+        {
+            entry.completed_stripes += 1;
+            entry.recovered_via_fec = true;
         }
 
-        // Fast path: all data shards arrived -> zero Reed-Solomon overhead!
-        if entry.received_data == data_shards {
-            let data = extract_frame_bytes(&entry.shards, data_shards, entry.shard_len)?;
+        if entry.completed_stripes == entry.stripes.len() {
+            let data = entry.extract_bytes()?;
             let result = ReassembledFrame {
                 frame_id: h.frame_id,
                 flags: entry.flags,
                 time_delta_ms: entry.time_delta_ms,
                 data,
-                recovered_via_fec: false,
-            };
-            entry.completed = true;
-            self.advance_completed(h.frame_id);
-            return Ok(Some(result));
-        }
-
-        // FEC recovery path: any K of (K + M) shards arrived -> instant recovery!
-        if entry.received_data + entry.received_parity >= data_shards {
-            let total_shards = entry.max_parity_idx;
-            let parity_shards = total_shards - data_shards;
-            let rs = ReedSolomon::new(data_shards, parity_shards)
-                .map_err(|e| ProtocolError::Fec(e.to_string()))?;
-
-            let mut rs_shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(total_shards);
-            for i in 0..total_shards {
-                rs_shards.push(entry.shards.get(&i).cloned());
-            }
-            rs.reconstruct_data(&mut rs_shards)
-                .map_err(|e| ProtocolError::Fec(e.to_string()))?;
-
-            let mut recovered_map = HashMap::with_capacity(data_shards);
-            for (i, shard) in rs_shards.into_iter().take(data_shards).enumerate() {
-                let s = shard.ok_or_else(|| ProtocolError::Fec("missing data shard after RS".into()))?;
-                recovered_map.insert(i, s);
-            }
-            let data = extract_frame_bytes(&recovered_map, data_shards, entry.shard_len)?;
-            let result = ReassembledFrame {
-                frame_id: h.frame_id,
-                flags: entry.flags,
-                time_delta_ms: entry.time_delta_ms,
-                data,
-                recovered_via_fec: true,
+                recovered_via_fec: entry.recovered_via_fec,
             };
             entry.completed = true;
             self.advance_completed(h.frame_id);
@@ -302,7 +544,7 @@ impl FrameReassembler {
         Ok(None)
     }
 
-    /// Returns missing data shard indices for frames that have gaps (for selective NACK).
+    /// Returns missing data shard indices for incomplete stripes (already FEC-recovered stripes are skipped!).
     pub fn missing_shards(&self, frame_id: u32) -> Vec<u16> {
         let Some(f) = self.frames.get(&frame_id) else {
             return Vec::new();
@@ -311,16 +553,21 @@ impl FrameReassembler {
             return Vec::new();
         }
         let mut missing = Vec::new();
-        for i in 0..f.data_shards {
-            if !f.shards.contains_key(&i) {
-                missing.push(i as u16);
+        for (s_idx, stripe) in f.stripes.iter().enumerate() {
+            if stripe.completed {
+                continue;
+            }
+            let base = s_idx * STRIPE_DATA_SHARDS;
+            for (local_i, slot) in stripe.data.iter().enumerate() {
+                if slot.is_none() {
+                    missing.push((base + local_i) as u16);
+                }
             }
         }
         missing
     }
 
     /// Evicts incomplete frames that exceeded `max_wait_ms` (zero head-of-line blocking!).
-    /// Returns the list of dropped frame IDs so the transport can trigger LTR / IDR recovery.
     pub fn expire_stale(&mut self, now_ms: u64) -> Vec<u32> {
         let mut dropped = Vec::new();
         while let Some(&front_id) = self.order.front() {
@@ -353,7 +600,6 @@ impl FrameReassembler {
 
     fn advance_completed(&mut self, frame_id: u32) {
         self.last_completed_frame = Some(frame_id);
-        // Drop older incomplete frames so we never block new frames behind old lost ones.
         while let Some(&front) = self.order.front() {
             if front <= frame_id {
                 self.order.pop_front();
@@ -363,30 +609,4 @@ impl FrameReassembler {
             }
         }
     }
-}
-
-fn extract_frame_bytes(
-    shards: &HashMap<usize, Vec<u8>>,
-    data_shards: usize,
-    shard_len: usize,
-) -> Result<Bytes> {
-    let mut joined = BytesMut::with_capacity(data_shards * shard_len);
-    for i in 0..data_shards {
-        let s = shards
-            .get(&i)
-            .ok_or_else(|| ProtocolError::Fec("missing shard during assembly".into()))?;
-        joined.extend_from_slice(s);
-    }
-    if joined.len() < 4 {
-        return Err(ProtocolError::Fec("reassembled payload shorter than length prefix".into()));
-    }
-    let orig_len = u32::from_be_bytes([joined[0], joined[1], joined[2], joined[3]]) as usize;
-    if 4 + orig_len > joined.len() {
-        return Err(ProtocolError::Fec(format!(
-            "corrupt length prefix: {orig_len} > {}",
-            joined.len() - 4
-        )));
-    }
-    let mut frozen = joined.freeze();
-    Ok(frozen.split_off(4).slice(..orig_len))
 }

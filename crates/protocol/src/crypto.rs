@@ -1,20 +1,68 @@
-use std::collections::HashSet;
-
-use bytes::{Buf, BufMut, Bytes, BytesMut};
-use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
-    ChaCha20Poly1305, Nonce,
+use aes_gcm::{
+    aead::{AeadInPlace, KeyInit, Tag},
+    Aes128Gcm,
 };
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::{rngs::OsRng, RngCore};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 
 use crate::error::{ProtocolError, Result};
+use crate::fec::{decode_fec_frag_idx, MAX_DATA_SHARDS, MAX_STRIPES, MAX_STRIPE_PARITY};
 use crate::header::{
     MsgType, PacketFlags, PacketHeader, WirePacket, AEAD_TAG_LEN, HEADER_LEN,
     MAX_PLAINTEXT_PAYLOAD_LEN, PROTOCOL_VERSION,
 };
 use crate::messages::constant_time_eq;
+
+/// Cipher preference bitmask advertised in `HandshakeInit`.
+pub mod cipher_prefs {
+    pub const AES_128_GCM: u8 = 1 << 0;
+    pub const CHACHA20_POLY1305: u8 = 1 << 1;
+    pub const ALL: u8 = AES_128_GCM | CHACHA20_POLY1305;
+}
+
+/// Active AEAD cipher suite negotiated during the 1-RTT E2EE handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CipherSuite {
+    /// Hardware-accelerated AES-128-GCM (AES-NI on x86_64, ARMv8 Crypto on Apple Silicon).
+    Aes128Gcm = 1,
+    /// Portable software-fast ChaCha20-Poly1305 fallback.
+    ChaCha20Poly1305 = 2,
+}
+
+impl CipherSuite {
+    pub fn preferred_for_prefs(prefs: u8) -> Result<Self> {
+        if (prefs & cipher_prefs::AES_128_GCM) != 0 {
+            Ok(Self::Aes128Gcm)
+        } else if (prefs & cipher_prefs::CHACHA20_POLY1305) != 0 {
+            Ok(Self::ChaCha20Poly1305)
+        } else {
+            Err(ProtocolError::Crypto("no mutually supported AEAD cipher suite"))
+        }
+    }
+
+    pub fn to_pref_bit(self) -> u8 {
+        match self {
+            Self::Aes128Gcm => cipher_prefs::AES_128_GCM,
+            Self::ChaCha20Poly1305 => cipher_prefs::CHACHA20_POLY1305,
+        }
+    }
+}
+
+impl TryFrom<u8> for CipherSuite {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self> {
+        match value {
+            1 => Ok(Self::Aes128Gcm),
+            2 => Ok(Self::ChaCha20Poly1305),
+            _ => Err(ProtocolError::InvalidField("cipher_suite")),
+        }
+    }
+}
 
 /// Persistent Ed25519 device identity stored on disk (prevents Device ID hijacking).
 #[derive(Clone)]
@@ -60,27 +108,31 @@ pub enum Role {
     Host,
 }
 
-/// Handshake Init sent by Viewer (unencrypted, 65 bytes).
+/// Handshake Init sent by Viewer (unencrypted, 66 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandshakeInit {
     pub version: u8,
+    pub cipher_prefs: u8,
     pub viewer_ephemeral_pub: [u8; 32],
     pub viewer_nonce: [u8; 32],
 }
 
 impl HandshakeInit {
+    pub const WIRE_LEN: usize = 66;
+
     pub fn encode(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(65);
+        let mut buf = BytesMut::with_capacity(Self::WIRE_LEN);
         buf.put_u8(self.version);
+        buf.put_u8(self.cipher_prefs);
         buf.put_slice(&self.viewer_ephemeral_pub);
         buf.put_slice(&self.viewer_nonce);
         buf.freeze()
     }
 
     pub fn decode(mut data: &[u8]) -> Result<Self> {
-        if data.len() < 65 {
+        if data.len() < Self::WIRE_LEN {
             return Err(ProtocolError::BufferTooShort {
-                expected: 65,
+                expected: Self::WIRE_LEN,
                 actual: data.len(),
             });
         }
@@ -88,21 +140,24 @@ impl HandshakeInit {
         if version != PROTOCOL_VERSION {
             return Err(ProtocolError::UnsupportedVersion(version));
         }
+        let cipher_prefs = data.get_u8();
         let mut viewer_ephemeral_pub = [0u8; 32];
         let mut viewer_nonce = [0u8; 32];
         data.copy_to_slice(&mut viewer_ephemeral_pub);
         data.copy_to_slice(&mut viewer_nonce);
         Ok(Self {
             version,
+            cipher_prefs,
             viewer_ephemeral_pub,
             viewer_nonce,
         })
     }
 }
 
-/// Handshake Response sent by Host (160 bytes, Ed25519-signed over full transcript).
+/// Handshake Response sent by Host (161 bytes, Ed25519-signed over full transcript).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandshakeResp {
+    pub selected_cipher: CipherSuite,
     pub host_ephemeral_pub: [u8; 32],
     pub host_identity_pub: [u8; 32],
     pub host_nonce: [u8; 32],
@@ -110,8 +165,11 @@ pub struct HandshakeResp {
 }
 
 impl HandshakeResp {
+    pub const WIRE_LEN: usize = 161;
+
     pub fn encode(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(160);
+        let mut buf = BytesMut::with_capacity(Self::WIRE_LEN);
+        buf.put_u8(self.selected_cipher as u8);
         buf.put_slice(&self.host_ephemeral_pub);
         buf.put_slice(&self.host_identity_pub);
         buf.put_slice(&self.host_nonce);
@@ -120,12 +178,13 @@ impl HandshakeResp {
     }
 
     pub fn decode(mut data: &[u8]) -> Result<Self> {
-        if data.len() < 160 {
+        if data.len() < Self::WIRE_LEN {
             return Err(ProtocolError::BufferTooShort {
-                expected: 160,
+                expected: Self::WIRE_LEN,
                 actual: data.len(),
             });
         }
+        let selected_cipher = CipherSuite::try_from(data.get_u8())?;
         let mut host_ephemeral_pub = [0u8; 32];
         let mut host_identity_pub = [0u8; 32];
         let mut host_nonce = [0u8; 32];
@@ -135,6 +194,7 @@ impl HandshakeResp {
         data.copy_to_slice(&mut host_nonce);
         data.copy_to_slice(&mut signature);
         Ok(Self {
+            selected_cipher,
             host_ephemeral_pub,
             host_identity_pub,
             host_nonce,
@@ -218,12 +278,7 @@ impl PasswordVerifier {
     }
 
     pub fn derive_verifier(password: &str, salt: &[u8; 16]) -> [u8; 32] {
-        // Key-stretched salted BLAKE3 derivation (fast on login, resistant to offline brute-force).
-        let mut state = *blake3::keyed_hash(
-            &Self::expand_salt(salt),
-            password.as_bytes(),
-        )
-        .as_bytes();
+        let mut state = *blake3::keyed_hash(&Self::expand_salt(salt), password.as_bytes()).as_bytes();
         for i in 0..Self::ITERATIONS {
             let mut h = blake3::Hasher::new();
             h.update(&state);
@@ -285,12 +340,17 @@ pub struct ViewerHandshake {
 
 impl ViewerHandshake {
     pub fn start(session_id: u32) -> (Self, HandshakeInit) {
+        Self::start_with_ciphers(session_id, cipher_prefs::ALL)
+    }
+
+    pub fn start_with_ciphers(session_id: u32, prefs: u8) -> (Self, HandshakeInit) {
         let ephemeral_secret = X25519Secret::random_from_rng(OsRng);
         let ephemeral_pub = X25519PublicKey::from(&ephemeral_secret);
         let mut viewer_nonce = [0u8; 32];
         OsRng.fill_bytes(&mut viewer_nonce);
         let init = HandshakeInit {
             version: PROTOCOL_VERSION,
+            cipher_prefs: prefs,
             viewer_ephemeral_pub: ephemeral_pub.to_bytes(),
             viewer_nonce,
         };
@@ -304,7 +364,7 @@ impl ViewerHandshake {
         )
     }
 
-    /// Completes handshake, verifying the Host's Ed25519 identity signature to prevent MITM.
+    /// Completes handshake, verifying the Host's Ed25519 identity signature and selected cipher.
     pub fn finish(
         self,
         resp: &HandshakeResp,
@@ -313,9 +373,13 @@ impl ViewerHandshake {
         if !constant_time_eq(&resp.host_identity_pub, expected_host_identity_pub) {
             return Err(ProtocolError::InvalidSignature);
         }
+        if (self.init.cipher_prefs & resp.selected_cipher.to_pref_bit()) == 0 {
+            return Err(ProtocolError::Crypto("host selected unoffered cipher suite"));
+        }
         let transcript = compute_transcript(
             self.session_id,
             &self.init,
+            resp.selected_cipher,
             &resp.host_ephemeral_pub,
             &resp.host_identity_pub,
             &resp.host_nonce,
@@ -328,6 +392,7 @@ impl ViewerHandshake {
         Ok(SessionCrypto::from_shared(
             Role::Viewer,
             self.session_id,
+            resp.selected_cipher,
             shared.as_bytes(),
             &transcript,
         ))
@@ -343,6 +408,7 @@ pub fn host_accept_handshake(
     if init.version != PROTOCOL_VERSION {
         return Err(ProtocolError::UnsupportedVersion(init.version));
     }
+    let selected_cipher = CipherSuite::preferred_for_prefs(init.cipher_prefs)?;
     let ephemeral_secret = X25519Secret::random_from_rng(OsRng);
     let host_ephemeral_pub = X25519PublicKey::from(&ephemeral_secret).to_bytes();
     let host_identity_pub = host_identity.public_key_bytes();
@@ -352,6 +418,7 @@ pub fn host_accept_handshake(
     let transcript = compute_transcript(
         session_id,
         init,
+        selected_cipher,
         &host_ephemeral_pub,
         &host_identity_pub,
         &host_nonce,
@@ -359,8 +426,15 @@ pub fn host_accept_handshake(
     let signature = host_identity.sign(&transcript);
 
     let shared = ephemeral_secret.diffie_hellman(&X25519PublicKey::from(init.viewer_ephemeral_pub));
-    let crypto = SessionCrypto::from_shared(Role::Host, session_id, shared.as_bytes(), &transcript);
+    let crypto = SessionCrypto::from_shared(
+        Role::Host,
+        session_id,
+        selected_cipher,
+        shared.as_bytes(),
+        &transcript,
+    );
     let resp = HandshakeResp {
+        selected_cipher,
         host_ephemeral_pub,
         host_identity_pub,
         host_nonce,
@@ -372,14 +446,15 @@ pub fn host_accept_handshake(
 fn compute_transcript(
     session_id: u32,
     init: &HandshakeInit,
+    selected_cipher: CipherSuite,
     host_ephemeral_pub: &[u8; 32],
     host_identity_pub: &[u8; 32],
     host_nonce: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"velodesk-handshake-v1");
+    h.update(b"velodesk-handshake-v2");
     h.update(&session_id.to_be_bytes());
-    h.update(&[init.version]);
+    h.update(&[init.version, init.cipher_prefs, selected_cipher as u8]);
     h.update(&init.viewer_ephemeral_pub);
     h.update(&init.viewer_nonce);
     h.update(host_ephemeral_pub);
@@ -389,8 +464,6 @@ fn compute_transcript(
 }
 
 /// Sliding anti-replay window with compile-time word count (`WORDS * 64` positions).
-/// For high-FPS video, 64 words = 4096 slots (~16 full 255-shard frames = ~266ms at 60fps),
-/// guaranteeing legitimate NACK retransmissions are never falsely rejected while duplicates are blocked.
 #[derive(Debug, Clone)]
 struct ReplayWindow<const WORDS: usize> {
     initialized: bool,
@@ -469,57 +542,228 @@ impl<const WORDS: usize> ReplayWindow<WORDS> {
     }
 }
 
-/// Frame-indexed anti-replay window for variable-shard streams (video frames & chunked clipboard).
-#[derive(Debug, Default)]
-struct FragmentReplayTracker {
-    highest_frame_id: u32,
-    seen: HashSet<(u32, u16)>,
+/// Zero-allocation fixed ring-bitmap anti-replay tracker for high-FPS fragmented frames.
+/// Tracks 64 concurrent frames (~533ms at 120fps / ~1.06s at 60fps), up to 4096 data shards
+/// and 2048 Striped FEC parity shards per frame in O(1) time with 0 heap allocations.
+struct ReplaySlot {
+    frame_id: u32,
+    occupied: bool,
+    data_bits: [u64; MAX_DATA_SHARDS / 64],                 // 4096 data bits
+    fec_bits: [u64; (MAX_STRIPES * MAX_STRIPE_PARITY) / 64], // 2048 FEC bits
 }
 
-impl FragmentReplayTracker {
-    const FRAME_WINDOW: u32 = 32;
-
-    fn check_and_record(&mut self, frame_id: u32, frag_idx: u16) -> bool {
-        if frame_id > self.highest_frame_id {
-            self.highest_frame_id = frame_id;
-            let cutoff = self.highest_frame_id.saturating_sub(Self::FRAME_WINDOW);
-            if self.seen.len() > 2048 {
-                self.seen.retain(|&(fid, _)| fid >= cutoff);
-            }
-        } else if self.highest_frame_id.saturating_sub(frame_id) >= Self::FRAME_WINDOW {
-            return false;
+impl Default for ReplaySlot {
+    fn default() -> Self {
+        Self {
+            frame_id: 0,
+            occupied: false,
+            data_bits: [0u64; MAX_DATA_SHARDS / 64],
+            fec_bits: [0u64; (MAX_STRIPES * MAX_STRIPE_PARITY) / 64],
         }
-        self.seen.insert((frame_id, frag_idx))
     }
 }
 
-/// Active end-to-end ChaCha20-Poly1305 session cipher with directional keys and anti-replay.
+impl ReplaySlot {
+    fn clear(&mut self, frame_id: u32) {
+        self.frame_id = frame_id;
+        self.occupied = true;
+        self.data_bits.fill(0);
+        self.fec_bits.fill(0);
+    }
+
+    fn check_and_set_data(&mut self, idx: usize) -> bool {
+        if idx >= MAX_DATA_SHARDS {
+            return false;
+        }
+        let word = idx >> 6;
+        let mask = 1u64 << (idx & 63);
+        if (self.data_bits[word] & mask) != 0 {
+            return false;
+        }
+        self.data_bits[word] |= mask;
+        true
+    }
+
+    fn check_and_set_fec(&mut self, idx: usize) -> bool {
+        if idx >= MAX_STRIPES * MAX_STRIPE_PARITY {
+            return false;
+        }
+        let word = idx >> 6;
+        let mask = 1u64 << (idx & 63);
+        if (self.fec_bits[word] & mask) != 0 {
+            return false;
+        }
+        self.fec_bits[word] |= mask;
+        true
+    }
+}
+
+struct FragmentReplayTracker {
+    initialized: bool,
+    highest_frame_id: u32,
+    slots: Box<[ReplaySlot; Self::FRAME_WINDOW]>,
+}
+
+impl Default for FragmentReplayTracker {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            highest_frame_id: 0,
+            slots: Box::new(std::array::from_fn(|_| ReplaySlot::default())),
+        }
+    }
+}
+
+impl FragmentReplayTracker {
+    const FRAME_WINDOW: usize = 64;
+
+    fn slot_for_frame(&mut self, frame_id: u32) -> Option<&mut ReplaySlot> {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest_frame_id = frame_id;
+            let slot = &mut self.slots[(frame_id as usize) % Self::FRAME_WINDOW];
+            slot.clear(frame_id);
+            return Some(slot);
+        }
+
+        if frame_id > self.highest_frame_id {
+            let gap = (frame_id - self.highest_frame_id) as usize;
+            if gap >= Self::FRAME_WINDOW {
+                for slot in self.slots.iter_mut() {
+                    slot.occupied = false;
+                }
+            } else {
+                for step in 1..=gap {
+                    let fid = self.highest_frame_id + (step as u32);
+                    self.slots[(fid as usize) % Self::FRAME_WINDOW].occupied = false;
+                }
+            }
+            self.highest_frame_id = frame_id;
+        } else if (self.highest_frame_id - frame_id) as usize >= Self::FRAME_WINDOW {
+            return None;
+        }
+
+        let slot = &mut self.slots[(frame_id as usize) % Self::FRAME_WINDOW];
+        if !slot.occupied || slot.frame_id != frame_id {
+            slot.clear(frame_id);
+        }
+        Some(slot)
+    }
+
+    fn check_and_record_data(&mut self, frame_id: u32, frag_idx: u16) -> bool {
+        let Some(slot) = self.slot_for_frame(frame_id) else {
+            return false;
+        };
+        slot.check_and_set_data(frag_idx as usize)
+    }
+
+    fn check_and_record_fec(&mut self, frame_id: u32, frag_idx: u16) -> bool {
+        let (stripe_idx, parity_idx, _parity_cnt) = decode_fec_frag_idx(frag_idx);
+        if stripe_idx >= MAX_STRIPES || parity_idx >= MAX_STRIPE_PARITY {
+            return false;
+        }
+        let Some(slot) = self.slot_for_frame(frame_id) else {
+            return false;
+        };
+        slot.check_and_set_fec(stripe_idx * MAX_STRIPE_PARITY + parity_idx)
+    }
+}
+
+enum AeadEngine {
+    Aes128Gcm(Box<Aes128Gcm>),
+    ChaCha20Poly1305(Box<ChaCha20Poly1305>),
+}
+
+impl AeadEngine {
+    fn new(suite: CipherSuite, key32: &[u8; 32]) -> Self {
+        match suite {
+            CipherSuite::Aes128Gcm => {
+                Self::Aes128Gcm(Box::new(Aes128Gcm::new_from_slice(&key32[..16]).expect("16-byte key")))
+            }
+            CipherSuite::ChaCha20Poly1305 => Self::ChaCha20Poly1305(Box::new(
+                ChaCha20Poly1305::new_from_slice(key32).expect("32-byte key"),
+            )),
+        }
+    }
+
+    #[inline]
+    fn encrypt_in_place_detached(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> Result<[u8; 16]> {
+        let tag = match self {
+            Self::Aes128Gcm(c) => c
+                .encrypt_in_place_detached(aes_gcm::Nonce::from_slice(nonce), aad, buf)
+                .map_err(|_| ProtocolError::Crypto("aes-gcm seal failed"))?,
+            Self::ChaCha20Poly1305(c) => c
+                .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, buf)
+                .map_err(|_| ProtocolError::Crypto("chacha20 seal failed"))?,
+        };
+        let mut out = [0u8; 16];
+        out.copy_from_slice(tag.as_slice());
+        Ok(out)
+    }
+
+    #[inline]
+    fn decrypt_in_place_detached(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<()> {
+        match self {
+            Self::Aes128Gcm(c) => c
+                .decrypt_in_place_detached(
+                    aes_gcm::Nonce::from_slice(nonce),
+                    aad,
+                    buf,
+                    Tag::<Aes128Gcm>::from_slice(tag),
+                )
+                .map_err(|_| ProtocolError::Crypto("aes-gcm authentication failed")),
+            Self::ChaCha20Poly1305(c) => c
+                .decrypt_in_place_detached(
+                    Nonce::from_slice(nonce),
+                    aad,
+                    buf,
+                    chacha20poly1305::Tag::from_slice(tag),
+                )
+                .map_err(|_| ProtocolError::Crypto("chacha20 authentication failed")),
+        }
+    }
+}
+
+/// Active end-to-end AEAD session cipher (hardware AES-128-GCM or ChaCha20-Poly1305)
+/// with directional keys, zero-allocation in-place operations, and O(1) anti-replay windows.
 pub struct SessionCrypto {
     role: Role,
     session_id: u32,
-    tx_cipher: ChaCha20Poly1305,
-    rx_cipher: ChaCha20Poly1305,
+    cipher_suite: CipherSuite,
+    tx_cipher: AeadEngine,
+    rx_cipher: AeadEngine,
     tx_nonce_salt: [u8; 4],
     rx_nonce_salt: [u8; 4],
     auth_key: [u8; 32],
-    // Separate replay windows per stream domain so video, audio, clipboard, and control never collide.
     video_replay: FragmentReplayTracker,
     clipboard_replay: FragmentReplayTracker,
-    audio_replay: ReplayWindow<4>,    // 256 slots (~5s of 20ms Opus packets)
-    control_replay: ReplayWindow<16>, // 1024 slots
+    audio_replay: ReplayWindow<4>,
+    control_replay: ReplayWindow<32>, // 2048 slots
 }
 
 impl SessionCrypto {
-    fn from_shared(role: Role, session_id: u32, shared_secret: &[u8; 32], transcript: &[u8; 32]) -> Self {
+    fn from_shared(
+        role: Role,
+        session_id: u32,
+        cipher_suite: CipherSuite,
+        shared_secret: &[u8; 32],
+        transcript: &[u8; 32],
+    ) -> Self {
         let mut ikm = [0u8; 64];
         ikm[..32].copy_from_slice(shared_secret);
         ikm[32..].copy_from_slice(transcript);
 
-        let v2h_key = blake3::derive_key("velodesk-v1-key-viewer-to-host", &ikm);
-        let h2v_key = blake3::derive_key("velodesk-v1-key-host-to-viewer", &ikm);
-        let v2h_salt = blake3::derive_key("velodesk-v1-salt-viewer-to-host", &ikm);
-        let h2v_salt = blake3::derive_key("velodesk-v1-salt-host-to-viewer", &ikm);
-        let auth_key = blake3::derive_key("velodesk-v1-auth-key", &ikm);
+        let v2h_key = blake3::derive_key("velodesk-v2-key-viewer-to-host", &ikm);
+        let h2v_key = blake3::derive_key("velodesk-v2-key-host-to-viewer", &ikm);
+        let v2h_salt = blake3::derive_key("velodesk-v2-salt-viewer-to-host", &ikm);
+        let h2v_salt = blake3::derive_key("velodesk-v2-salt-host-to-viewer", &ikm);
+        let auth_key = blake3::derive_key("velodesk-v2-auth-key", &ikm);
 
         let (tx_k, rx_k, tx_s, rx_s) = match role {
             Role::Viewer => (v2h_key, h2v_key, v2h_salt, h2v_salt),
@@ -534,8 +778,9 @@ impl SessionCrypto {
         Self {
             role,
             session_id,
-            tx_cipher: ChaCha20Poly1305::new_from_slice(&tx_k).expect("32-byte key"),
-            rx_cipher: ChaCha20Poly1305::new_from_slice(&rx_k).expect("32-byte key"),
+            cipher_suite,
+            tx_cipher: AeadEngine::new(cipher_suite, &tx_k),
+            rx_cipher: AeadEngine::new(cipher_suite, &rx_k),
             tx_nonce_salt,
             rx_nonce_salt,
             auth_key,
@@ -554,12 +799,41 @@ impl SessionCrypto {
         self.session_id
     }
 
+    pub fn cipher_suite(&self) -> CipherSuite {
+        self.cipher_suite
+    }
+
     pub fn auth_key(&self) -> &[u8; 32] {
         &self.auth_key
     }
 
-    /// Encrypts a packet into MTU-safe wire bytes (`16B header || ciphertext || 16B Poly1305 tag`).
-    /// The 16-byte header is authenticated as AEAD Associated Data (AAD).
+    /// Zero-allocation in-place seal into a caller-reused `Vec<u8>`.
+    /// Output layout: `[16B header (AAD)][encrypted payload][16B AEAD tag]`.
+    pub fn seal_into(&self, header: PacketHeader, plaintext: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        if plaintext.len() > MAX_PLAINTEXT_PAYLOAD_LEN {
+            return Err(ProtocolError::PayloadTooLarge {
+                actual: plaintext.len(),
+                max: MAX_PLAINTEXT_PAYLOAD_LEN,
+            });
+        }
+        let mut hdr = header;
+        hdr.session_id = self.session_id;
+        hdr.flags = hdr.flags.with(PacketFlags::ENCRYPTED);
+        let aad = hdr.to_bytes();
+        let nonce = build_nonce(&self.tx_nonce_salt, &hdr);
+
+        out.clear();
+        out.reserve(HEADER_LEN + plaintext.len() + AEAD_TAG_LEN);
+        out.extend_from_slice(&aad);
+        out.extend_from_slice(plaintext);
+        let tag = self
+            .tx_cipher
+            .encrypt_in_place_detached(&nonce, &aad, &mut out[HEADER_LEN..])?;
+        out.extend_from_slice(&tag);
+        Ok(())
+    }
+
+    /// Single-allocation seal producing an immutable `Bytes` wire datagram.
     pub fn seal(&self, packet: &WirePacket) -> Result<Bytes> {
         if packet.payload.len() > MAX_PLAINTEXT_PAYLOAD_LEN {
             return Err(ProtocolError::PayloadTooLarge {
@@ -573,21 +847,45 @@ impl SessionCrypto {
         let aad = header.to_bytes();
         let nonce = build_nonce(&self.tx_nonce_salt, &header);
 
-        let ciphertext = self
-            .tx_cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: &packet.payload,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| ProtocolError::Crypto("aead seal failed"))?;
-
-        let mut out = BytesMut::with_capacity(HEADER_LEN + ciphertext.len());
+        let mut out = BytesMut::with_capacity(HEADER_LEN + packet.payload.len() + AEAD_TAG_LEN);
         out.put_slice(&aad);
-        out.put_slice(&ciphertext);
+        out.put_slice(&packet.payload);
+        let tag = self
+            .tx_cipher
+            .encrypt_in_place_detached(&nonce, &aad, &mut out[HEADER_LEN..])?;
+        out.put_slice(&tag);
         Ok(out.freeze())
+    }
+
+    /// Zero-allocation in-place open directly inside a receive buffer.
+    /// On success returns `(header, plaintext_len)`, with decrypted bytes at `buf[HEADER_LEN..HEADER_LEN + plaintext_len]`.
+    pub fn open_in_place(&mut self, buf: &mut [u8]) -> Result<(PacketHeader, usize)> {
+        if buf.len() < HEADER_LEN + AEAD_TAG_LEN {
+            return Err(ProtocolError::BufferTooShort {
+                expected: HEADER_LEN + AEAD_TAG_LEN,
+                actual: buf.len(),
+            });
+        }
+        let header = PacketHeader::decode(buf)?;
+        if !header.flags.is_encrypted() {
+            return Err(ProtocolError::Crypto("packet missing ENCRYPTED flag"));
+        }
+        if header.session_id != self.session_id {
+            return Err(ProtocolError::Crypto("session_id mismatch"));
+        }
+
+        let mut aad = [0u8; HEADER_LEN];
+        aad.copy_from_slice(&buf[..HEADER_LEN]);
+        let ct_end = buf.len() - AEAD_TAG_LEN;
+        let mut tag = [0u8; AEAD_TAG_LEN];
+        tag.copy_from_slice(&buf[ct_end..]);
+        let nonce = build_nonce(&self.rx_nonce_salt, &header);
+
+        self.rx_cipher
+            .decrypt_in_place_detached(&nonce, &aad, &mut buf[HEADER_LEN..ct_end], &tag)?;
+
+        self.record_replay(&header)?;
+        Ok((header, ct_end - HEADER_LEN))
     }
 
     /// Verifies AEAD tag + header integrity + anti-replay window and decrypts the payload.
@@ -607,64 +905,54 @@ impl SessionCrypto {
         }
 
         let aad = &raw[..HEADER_LEN];
-        let ciphertext = &raw[HEADER_LEN..];
+        let ct_end = raw.len() - AEAD_TAG_LEN;
+        let mut tag = [0u8; AEAD_TAG_LEN];
+        tag.copy_from_slice(&raw[ct_end..]);
         let nonce = build_nonce(&self.rx_nonce_salt, &header);
 
-        let plaintext = self
-            .rx_cipher
-            .decrypt(
-                &nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad,
-                },
-            )
-            .map_err(|_| ProtocolError::Crypto("aead authentication failed"))?;
+        let mut plaintext = BytesMut::from(&raw[HEADER_LEN..ct_end]);
+        self.rx_cipher
+            .decrypt_in_place_detached(&nonce, aad, &mut plaintext, &tag)?;
 
-        // Check anti-replay AFTER AEAD succeeds so forged packets cannot shift the window.
-        let seq = replay_seq(&header);
+        self.record_replay(&header)?;
+
+        Ok(WirePacket {
+            header,
+            payload: plaintext.freeze(),
+        })
+    }
+
+    fn record_replay(&mut self, header: &PacketHeader) -> Result<()> {
         let accepted = match header.msg_type {
-            MsgType::VideoData | MsgType::VideoFec => self
+            MsgType::VideoData => self
                 .video_replay
-                .check_and_record(header.frame_id, header.frag_idx),
+                .check_and_record_data(header.frame_id, header.frag_idx),
+            MsgType::VideoFec => self
+                .video_replay
+                .check_and_record_fec(header.frame_id, header.frag_idx),
             MsgType::Clipboard => self
                 .clipboard_replay
-                .check_and_record(header.frame_id, header.frag_idx),
-            MsgType::AudioOpus => self.audio_replay.check_and_record(seq),
-            _ => self.control_replay.check_and_record(seq),
+                .check_and_record_data(header.frame_id, header.frag_idx),
+            MsgType::AudioOpus => self.audio_replay.check_and_record(header.frame_id as u64),
+            _ => self.control_replay.check_and_record(header.frame_id as u64),
         };
         if !accepted {
             return Err(ProtocolError::ReplayDetected {
                 msg_type: header.msg_type as u8,
-                seq,
+                seq: ((header.frame_id as u64) << 16) | (header.frag_idx as u64),
             });
         }
-
-        Ok(WirePacket {
-            header,
-            payload: Bytes::from(plaintext),
-        })
+        Ok(())
     }
 }
 
 /// Deterministic 96-bit nonce unique per `(direction_salt, msg_type, frame_id, frag_idx)`.
-fn build_nonce(salt: &[u8; 4], header: &PacketHeader) -> Nonce {
+fn build_nonce(salt: &[u8; 4], header: &PacketHeader) -> [u8; 12] {
     let mut n = [0u8; 12];
     n[0..4].copy_from_slice(salt);
     n[4] = header.msg_type as u8;
-    n[5] = 0; // reserved
+    n[5] = 0;
     n[6..10].copy_from_slice(&header.frame_id.to_be_bytes());
     n[10..12].copy_from_slice(&header.frag_idx.to_be_bytes());
-    *Nonce::from_slice(&n)
-}
-
-/// Monotonic sequence key for anti-replay tracking.
-fn replay_seq(header: &PacketHeader) -> u64 {
-    match header.msg_type {
-        MsgType::VideoData | MsgType::VideoFec => {
-            // Pack frame_id (upper) + frag_idx (lower 8 bits; MAX_TOTAL_RS_SHARDS = 255).
-            ((header.frame_id as u64) << 8) | ((header.frag_idx as u64) & 0xFF)
-        }
-        _ => header.frame_id as u64,
-    }
+    n
 }
