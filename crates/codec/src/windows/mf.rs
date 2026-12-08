@@ -3,34 +3,66 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use velodesk_protocol::VideoCodec;
 use windows::core::{Interface, VARIANT};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
-    CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFMediaType,
-    IMFTransform, METransformHaveOutput, METransformNeedInput, MFCreateMediaType,
+    CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager,
+    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput,
+    METransformNeedInput, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnumEx, MFT_CATEGORY_VIDEO_DECODER,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
-    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MFT_REGISTER_TYPE_INFO, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFVideoFormat_AV1,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
+    MF_EVENT_FLAG_NO_WAIT,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
 use crate::{
-    CodecError, DecodedFrame, DecodedPixelFormat, EncodedPacket, EncoderConfig, Result,
-    VideoDecoder, VideoEncoder,
+    CodecError, DecodedFrame, DecodedPixelFormat, DecodedSurface, EncodedPacket, EncoderConfig,
+    Result, VideoDecoder, VideoEncoder,
 };
+
+/// Zero-copy GPU-resident Windows D3D11VA decoded NV12 texture (`DXGI_FORMAT_NV12`,
+/// `D3D11_BIND_SHADER_RESOURCE`) ready for direct HLSL ShaderResourceView sampling on the shared
+/// DirectComposition `ID3D11Device`.
+#[derive(Debug, Clone)]
+pub struct WinDecodedD3d11Texture {
+    pub device: ID3D11Device,
+    pub texture: ID3D11Texture2D,
+    pub width: u16,
+    pub height: u16,
+}
+
+unsafe impl Send for WinDecodedD3d11Texture {}
+unsafe impl Sync for WinDecodedD3d11Texture {}
 
 fn pack_u64(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
+}
+
+fn codec_to_mf_subtype(codec: VideoCodec) -> windows::core::GUID {
+    match codec {
+        VideoCodec::Av1 => MFVideoFormat_AV1,
+        VideoCodec::H265 => MFVideoFormat_HEVC,
+        VideoCodec::H264 => MFVideoFormat_H264,
+    }
 }
 
 fn ensure_mf_init() -> Result<()> {
@@ -43,7 +75,7 @@ fn ensure_mf_init() -> Result<()> {
 }
 
 /// Scans Annex-B NALUs (`00 00 01` or `00 00 00 01`) to detect true H.264/HEVC IDR keyframes.
-fn is_annexb_keyframe(data: &[u8], codec: VideoCodec) -> bool {
+pub(crate) fn is_annexb_keyframe(data: &[u8], codec: VideoCodec) -> bool {
     let mut i = 0usize;
     while i + 3 < data.len() {
         let sc = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
@@ -142,7 +174,7 @@ fn sample_bilinear_rgb(
 
 /// Multi-threaded high-clarity BT.709 BGRA8 -> NV12 converter with 2x2 box-averaged chroma
 /// (eliminates ClearType text shimmering) and bilinear scaling when source != encoder dimensions.
-/// Splits 2K/4K frames across up to 4 CPU threads (~1.2ms on 2560x1440).
+/// Used ONLY on the CPU fallback path when GPU D3D11 zero-copy is unavailable.
 pub fn bgra_to_nv12_scaled(
     bgra: &[u8],
     src_w: usize,
@@ -317,14 +349,20 @@ pub fn nv12_to_bgra(nv12: &[u8], width: usize, height: usize) -> Vec<u8> {
 }
 
 /// Native Windows Media Foundation low-latency video encoder.
-/// Tries GPU hardware async MFTs first (NVENC / Intel QSV / AMD AMF; H.265 -> H.264) with a live
-/// 1-frame startup self-test, and falls back seamlessly (both at startup and mid-stream on error)
-/// to the universal built-in Windows synchronous H.264 MFT so black screens never occur.
+///
+/// Supports TWO paths:
+/// 1. **Zero-copy D3D11-aware Hardware Async MFT** (`new_d3d11_hw` + `encode_nv12_texture`):
+///    Attaches an `IMFDXGIDeviceManager` bound to the capturer's `ID3D11Device` and feeds VRAM
+///    NV12 textures directly via `MFCreateDXGISurfaceBuffer` (ideal for Intel QSV & universal GPU fallback).
+/// 2. **Universal CPU / System-Memory MFT** (`new` + `encode_bgra`):
+///    Tries hardware async MFTs then built-in Windows synchronous H.264 MFT so black screens never occur.
 pub struct WindowsMfEncoder {
     mft: IMFTransform,
     codec_api: Option<ICodecAPI>,
     event_gen: Option<IMFMediaEventGenerator>,
+    _dxgi_mgr: Option<IMFDXGIDeviceManager>,
     is_async_hw: bool,
+    is_d3d11_bound: bool,
     pending_input_requests: u32,
     consecutive_async_errors: u32,
     codec: VideoCodec,
@@ -343,18 +381,69 @@ pub struct WindowsMfEncoder {
 unsafe impl Send for WindowsMfEncoder {}
 
 impl WindowsMfEncoder {
+    /// Creates a D3D11-bound zero-copy hardware async Media Foundation encoder (Intel QSV / GPU MFT).
+    pub fn new_d3d11_hw(cfg: EncoderConfig, device: &ID3D11Device) -> Result<Self> {
+        ensure_mf_init()?;
+        let even_w = (cfg.width & !1).max(16);
+        let even_h = (cfg.height & !1).max(16);
+
+        let mut codec_order = Vec::with_capacity(3);
+        codec_order.push(cfg.codec);
+        if cfg.codec != VideoCodec::H265 {
+            codec_order.push(VideoCodec::H265);
+        }
+        if cfg.codec != VideoCodec::H264 {
+            codec_order.push(VideoCodec::H264);
+        }
+
+        let mut last_err = CodecError::Init("no D3D11-aware hardware MFT candidate tried".into());
+        for codec in codec_order {
+            match Self::try_init_async_hw(
+                codec,
+                cfg.width,
+                cfg.height,
+                even_w,
+                even_h,
+                cfg.bitrate_bps,
+                cfg.fps,
+                Some(device),
+            ) {
+                Ok(enc) => {
+                    tracing::info!(
+                        ?codec,
+                        d3d11_zero_copy = enc.is_d3d11_bound,
+                        enc_w = even_w,
+                        enc_h = even_h,
+                        bitrate_bps = cfg.bitrate_bps,
+                        "Windows Media Foundation D3D11 hardware encoder initialized"
+                    );
+                    return Ok(enc);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        ?codec,
+                        enc_w = even_w,
+                        enc_h = even_h,
+                        error = %e,
+                        "D3D11 hardware MFT candidate failed; trying next"
+                    );
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     pub fn new(cfg: EncoderConfig) -> Result<Self> {
         ensure_mf_init()?;
         let even_w = (cfg.width & !1).max(16);
         let even_h = (cfg.height & !1).max(16);
 
-        // Candidate order:
-        // 1. Hardware GPU Async HEVC (if requested, e.g. Mac Viewer -> ~40% better 2K clarity/Mbps)
-        // 2. Hardware GPU Async H.264 (<3ms 2K encode on NVENC/QSV/AMF, universal decode)
-        // 3. Built-in Sync H.264 at native resolution (rock-solid CPU fallback)
-        // 4. Built-in Sync H.264 at 1920x1080 bilinear scaled (legacy VM safety net)
         let mut candidates: Vec<(bool, VideoCodec, u16, u16)> = Vec::new();
-        if cfg.codec == VideoCodec::H265 {
+        if cfg.codec == VideoCodec::Av1 {
+            candidates.push((true, VideoCodec::Av1, even_w, even_h));
+        }
+        if cfg.codec == VideoCodec::H265 || cfg.codec == VideoCodec::Av1 {
             candidates.push((true, VideoCodec::H265, even_w, even_h));
         }
         candidates.push((true, VideoCodec::H264, even_w, even_h));
@@ -367,9 +456,26 @@ impl WindowsMfEncoder {
         let mut last_err = CodecError::Init("no encoder candidate tried".into());
         for (want_async_hw, codec, enc_w, enc_h) in candidates {
             let res = if want_async_hw {
-                Self::try_init_async_hw(codec, cfg.width, cfg.height, enc_w, enc_h, cfg.bitrate_bps, cfg.fps)
+                Self::try_init_async_hw(
+                    codec,
+                    cfg.width,
+                    cfg.height,
+                    enc_w,
+                    enc_h,
+                    cfg.bitrate_bps,
+                    cfg.fps,
+                    None,
+                )
             } else {
-                Self::try_init_sync(codec, cfg.width, cfg.height, enc_w, enc_h, cfg.bitrate_bps, cfg.fps)
+                Self::try_init_sync(
+                    codec,
+                    cfg.width,
+                    cfg.height,
+                    enc_w,
+                    enc_h,
+                    cfg.bitrate_bps,
+                    cfg.fps,
+                )
             };
             match res {
                 Ok(enc) => {
@@ -401,6 +507,11 @@ impl WindowsMfEncoder {
         Err(last_err)
     }
 
+    pub fn is_d3d11_bound(&self) -> bool {
+        self.is_d3d11_bound
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn try_init_async_hw(
         codec: VideoCodec,
         src_width: u16,
@@ -409,14 +520,16 @@ impl WindowsMfEncoder {
         enc_height: u16,
         bitrate_bps: u32,
         fps: u8,
+        d3d_device: Option<&ID3D11Device>,
     ) -> Result<Self> {
         let mfts = Self::enumerate_mfts(
             codec,
             MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
         )?;
-        let fps = fps.clamp(15, 60);
-        let mut last_err =
-            CodecError::Init(format!("no hardware async MFT accepted {codec:?} {enc_width}x{enc_height}"));
+        let fps = fps.clamp(15, 120);
+        let mut last_err = CodecError::Init(format!(
+            "no hardware async MFT accepted {codec:?} {enc_width}x{enc_height}"
+        ));
 
         for mft in mfts {
             match Self::configure_mft(
@@ -429,16 +542,42 @@ impl WindowsMfEncoder {
                 enc_height,
                 bitrate_bps,
                 fps,
+                d3d_device,
             ) {
-                Ok(mut enc) => match enc.probe_async_self_test() {
-                    Ok(()) => return Ok(enc),
-                    Err(e) => {
-                        tracing::warn!(?codec, enc_w = enc_width, enc_h = enc_height, error = %e, "hardware async MFT failed live self-test; skipping");
-                        last_err = e;
+                Ok(mut enc) => {
+                    // When D3D11-bound, require the MFT to have accepted IMFDXGIDeviceManager;
+                    // CPU-memory async MFTs run the live self-test to catch buggy drivers immediately.
+                    if d3d_device.is_some() {
+                        if enc.is_d3d11_bound {
+                            return Ok(enc);
+                        }
+                        last_err = CodecError::Init(
+                            "hardware async MFT did not accept D3D11 device manager".into(),
+                        );
+                    } else {
+                        match enc.probe_async_self_test() {
+                            Ok(()) => return Ok(enc),
+                            Err(e) => {
+                                tracing::warn!(
+                                    ?codec,
+                                    enc_w = enc_width,
+                                    enc_h = enc_height,
+                                    error = %e,
+                                    "hardware async MFT failed live self-test; skipping"
+                                );
+                                last_err = e;
+                            }
+                        }
                     }
-                },
+                }
                 Err(e) => {
-                    tracing::warn!(?codec, enc_w = enc_width, enc_h = enc_height, error = %e, "hardware async MFT configure attempt failed");
+                    tracing::warn!(
+                        ?codec,
+                        enc_w = enc_width,
+                        enc_h = enc_height,
+                        error = %e,
+                        "hardware async MFT configure attempt failed"
+                    );
                     last_err = e;
                 }
             }
@@ -459,8 +598,10 @@ impl WindowsMfEncoder {
             codec,
             MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
         )?;
-        let fps = fps.clamp(15, 60);
-        let mut last_err = CodecError::Init(format!("no sync MFT accepted {codec:?} {enc_width}x{enc_height}"));
+        let fps = fps.clamp(15, 120);
+        let mut last_err = CodecError::Init(format!(
+            "no sync MFT accepted {codec:?} {enc_width}x{enc_height}"
+        ));
 
         for mft in mfts {
             match Self::configure_mft(
@@ -473,10 +614,17 @@ impl WindowsMfEncoder {
                 enc_height,
                 bitrate_bps,
                 fps,
+                None,
             ) {
                 Ok(enc) => return Ok(enc),
                 Err(e) => {
-                    tracing::warn!(?codec, enc_w = enc_width, enc_h = enc_height, error = %e, "sync MFT configure attempt failed");
+                    tracing::warn!(
+                        ?codec,
+                        enc_w = enc_width,
+                        enc_h = enc_height,
+                        error = %e,
+                        "sync MFT configure attempt failed"
+                    );
                     last_err = e;
                 }
             }
@@ -495,16 +643,43 @@ impl WindowsMfEncoder {
         enc_height: u16,
         bitrate_bps: u32,
         fps: u8,
+        d3d_device: Option<&ID3D11Device>,
     ) -> Result<Self> {
         unsafe {
+            let mut dxgi_mgr: Option<IMFDXGIDeviceManager> = None;
+            let mut is_d3d11_bound = false;
+
             let event_gen = if is_async_hw {
-                // Async hardware MFTs MUST be unlocked before SetOutputType / SetInputType!
                 let attrs = mft
                     .GetAttributes()
                     .map_err(|e| CodecError::Init(format!("GetAttributes: {e}")))?;
                 attrs
                     .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
                     .map_err(|e| CodecError::Init(format!("MF_TRANSFORM_ASYNC_UNLOCK: {e}")))?;
+
+                if let Some(dev) = d3d_device {
+                    let d3d_aware = attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0;
+                    if d3d_aware {
+                        let mut reset_token = 0u32;
+                        let mut mgr_opt = None;
+                        if MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr_opt).is_ok() {
+                            if let Some(mgr) = mgr_opt {
+                                if mgr.ResetDevice(dev, reset_token).is_ok()
+                                    && mft
+                                        .ProcessMessage(
+                                            MFT_MESSAGE_SET_D3D_MANAGER,
+                                            mgr.as_raw() as usize,
+                                        )
+                                        .is_ok()
+                                {
+                                    dxgi_mgr = Some(mgr);
+                                    is_d3d11_bound = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let eg = mft
                     .cast::<IMFMediaEventGenerator>()
                     .map_err(|e| CodecError::Init(format!("cast IMFMediaEventGenerator: {e}")))?;
@@ -513,8 +688,6 @@ impl WindowsMfEncoder {
                 None
             };
 
-            // On CPU sync MFT above 1080p (e.g. 2K), use QualityVsSpeed=45 to keep encode <25ms;
-            // GPU hardware MFTs and <=1080p use QualityVsSpeed=70 for peak text sharpness.
             let quality_vs_speed: u32 = if !is_async_hw && (enc_width > 1920 || enc_height > 1080) {
                 45
             } else {
@@ -522,11 +695,9 @@ impl WindowsMfEncoder {
             };
 
             let apply_codec_tuning = |api: &ICodecAPI, bps: u32| {
-                // Peak-constrained VBR (mode 1) + CABAC + long desktop GOP (600 frames) + quality bias:
-                // avoids default 30-frame IDR storms and gives ~1.5x sharper text per bit!
                 let low_lat = VARIANT::from(true);
                 let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat);
-                let rc_mode = VARIANT::from(1u32); // eAVEncCommonRateControlMode_PeakConstrainedVBR
+                let rc_mode = VARIANT::from(1u32); // PeakConstrainedVBR
                 let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc_mode);
                 let mean_br = VARIANT::from(bps);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br);
@@ -547,11 +718,7 @@ impl WindowsMfEncoder {
                 apply_codec_tuning(api, bitrate_bps);
             }
 
-            let subtype = if codec == VideoCodec::H265 {
-                MFVideoFormat_HEVC
-            } else {
-                MFVideoFormat_H264
-            };
+            let subtype = codec_to_mf_subtype(codec);
             let build_out_type = |with_profile: Option<u32>| -> Result<IMFMediaType> {
                 let out_type: IMFMediaType = MFCreateMediaType()
                     .map_err(|e| CodecError::Init(format!("MFCreateMediaType out: {e}")))?;
@@ -559,7 +726,10 @@ impl WindowsMfEncoder {
                 out_type.SetGUID(&MF_MT_SUBTYPE, &subtype).ok();
                 out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps).ok();
                 out_type
-                    .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(enc_width as u32, enc_height as u32))
+                    .SetUINT64(
+                        &MF_MT_FRAME_SIZE,
+                        pack_u64(enc_width as u32, enc_height as u32),
+                    )
                     .ok();
                 out_type
                     .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps as u32, 1))
@@ -575,33 +745,40 @@ impl WindowsMfEncoder {
             };
 
             let out_ok = if codec == VideoCodec::H264 {
-                // Prefer High Profile (100: 8x8 transform + CABAC for sharper text), then Main (77), Baseline (66).
                 let t100 = build_out_type(Some(100))?;
                 mft.SetOutputType(0, &t100, 0)
                     .or_else(|_| {
-                        let t77 = build_out_type(Some(77)).map_err(|_| windows::core::Error::from_win32())?;
+                        let t77 = build_out_type(Some(77))
+                            .map_err(|_| windows::core::Error::from_win32())?;
                         mft.SetOutputType(0, &t77, 0)
                     })
                     .or_else(|_| {
-                        let t66 = build_out_type(Some(66)).map_err(|_| windows::core::Error::from_win32())?;
+                        let t66 = build_out_type(Some(66))
+                            .map_err(|_| windows::core::Error::from_win32())?;
                         mft.SetOutputType(0, &t66, 0)
                     })
                     .or_else(|_| {
-                        let t_none = build_out_type(None).map_err(|_| windows::core::Error::from_win32())?;
+                        let t_none = build_out_type(None)
+                            .map_err(|_| windows::core::Error::from_win32())?;
                         mft.SetOutputType(0, &t_none, 0)
                     })
             } else {
                 let t = build_out_type(None)?;
                 mft.SetOutputType(0, &t, 0)
             };
-            out_ok.map_err(|e| CodecError::Init(format!("SetOutputType({enc_width}x{enc_height}): {e}")))?;
+            out_ok.map_err(|e| {
+                CodecError::Init(format!("SetOutputType({enc_width}x{enc_height}): {e}"))
+            })?;
 
             let in_type: IMFMediaType = MFCreateMediaType()
                 .map_err(|e| CodecError::Init(format!("MFCreateMediaType in: {e}")))?;
             in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok();
             in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).ok();
             in_type
-                .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(enc_width as u32, enc_height as u32))
+                .SetUINT64(
+                    &MF_MT_FRAME_SIZE,
+                    pack_u64(enc_width as u32, enc_height as u32),
+                )
                 .ok();
             in_type
                 .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps as u32, 1))
@@ -610,8 +787,9 @@ impl WindowsMfEncoder {
             in_type.SetUINT32(&MF_MT_YUV_MATRIX, 2).ok(); // BT.709
             in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2).ok(); // BT.709
             in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, 2).ok(); // 16-235
-            mft.SetInputType(0, &in_type, 0)
-                .map_err(|e| CodecError::Init(format!("SetInputType({enc_width}x{enc_height}): {e}")))?;
+            mft.SetInputType(0, &in_type, 0).map_err(|e| {
+                CodecError::Init(format!("SetInputType({enc_width}x{enc_height}): {e}"))
+            })?;
 
             if let Some(api) = &codec_api {
                 apply_codec_tuning(api, bitrate_bps);
@@ -626,13 +804,15 @@ impl WindowsMfEncoder {
             let provide_mask = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
                 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
             let mft_provides_samples = (stream_info.dwFlags & provide_mask) != 0;
-            let min_out_buf_size = stream_info.cbSize.max(1024 * 1024);
+            let min_out_buf_size = stream_info.cbSize.max(4 * 1024 * 1024);
 
             Ok(Self {
                 mft,
                 codec_api,
                 event_gen,
+                _dxgi_mgr: dxgi_mgr,
                 is_async_hw,
+                is_d3d11_bound,
                 pending_input_requests: 0,
                 consecutive_async_errors: 0,
                 codec,
@@ -655,11 +835,7 @@ impl WindowsMfEncoder {
         flags: windows::Win32::Media::MediaFoundation::MFT_ENUM_FLAG,
     ) -> Result<Vec<IMFTransform>> {
         unsafe {
-            let subtype = if codec == VideoCodec::H265 {
-                MFVideoFormat_HEVC
-            } else {
-                MFVideoFormat_H264
-            };
+            let subtype = codec_to_mf_subtype(codec);
             let out_info = MFT_REGISTER_TYPE_INFO {
                 guidMajorType: MFMediaType_Video,
                 guidSubtype: subtype,
@@ -690,14 +866,14 @@ impl WindowsMfEncoder {
             }
             CoTaskMemFree(Some(activates as *const _));
             if out.is_empty() {
-                return Err(CodecError::Init("failed to activate any MFT encoder".into()));
+                return Err(CodecError::Init(
+                    "failed to activate any MFT encoder".into(),
+                ));
             }
             Ok(out)
         }
     }
 
-    /// Runs a live 1..4-frame probe on an async GPU MFT at startup so any buggy driver/MFT
-    /// is rejected immediately and never causes a black screen!
     fn probe_async_self_test(&mut self) -> Result<()> {
         let nv12_len = (self.enc_width as usize) * (self.enc_height as usize) * 3 / 2;
         let test_nv12 = vec![128u8; nv12_len];
@@ -707,7 +883,8 @@ impl WindowsMfEncoder {
             if rem.is_zero() {
                 break;
             }
-            match self.encode_nv12_async(&test_nv12, true, rem.min(Duration::from_millis(200))) {
+            let sample = self.build_cpu_input_sample(&test_nv12)?;
+            match self.encode_sample_async(&sample, true, rem.min(Duration::from_millis(200))) {
                 Ok(pkt) if !pkt.bitstream.is_empty() => {
                     self.start_time = Instant::now();
                     self.last_pts_hns = None;
@@ -718,7 +895,9 @@ impl WindowsMfEncoder {
                 Err(e) => return Err(CodecError::Init(format!("async self-test failed: {e}"))),
             }
         }
-        Err(CodecError::Init("async GPU MFT timed out during startup self-test".into()))
+        Err(CodecError::Init(
+            "async GPU MFT timed out during startup self-test".into(),
+        ))
     }
 
     fn pull_output_sample(&self) -> Result<EncodedPacket> {
@@ -780,7 +959,21 @@ impl WindowsMfEncoder {
         }
     }
 
-    fn build_input_sample(&mut self, nv12: &[u8]) -> Result<windows::Win32::Media::MediaFoundation::IMFSample> {
+    fn next_pts_and_dur(&mut self) -> (i64, i64) {
+        let nominal_dur = 10_000_000i64 / (self.fps as i64).max(15);
+        let raw_pts = (self.start_time.elapsed().as_nanos() / 100) as i64;
+        let (pts, dur) = match self.last_pts_hns {
+            None => (0i64, nominal_dur),
+            Some(prev) => {
+                let delta = (raw_pts - prev).clamp(nominal_dur / 2, 5_000_000);
+                (prev + delta, delta)
+            }
+        };
+        self.last_pts_hns = Some(pts);
+        (pts, dur)
+    }
+
+    fn build_cpu_input_sample(&mut self, nv12: &[u8]) -> Result<IMFSample> {
         unsafe {
             let sample = MFCreateSample()
                 .map_err(|e| CodecError::Encode(format!("MFCreateSample: {e}")))?;
@@ -795,26 +988,48 @@ impl WindowsMfEncoder {
             buffer.SetCurrentLength(nv12.len() as u32).ok();
             sample.AddBuffer(&buffer).ok();
 
-            // Real wall-clock PTS so VFR (20-30fps) allocates the FULL bitrate budget per frame.
-            let nominal_dur = 10_000_000i64 / (self.fps as i64);
-            let raw_pts = (self.start_time.elapsed().as_nanos() / 100) as i64;
-            let (pts, dur) = match self.last_pts_hns {
-                None => (0i64, nominal_dur),
-                Some(prev) => {
-                    let delta = (raw_pts - prev).clamp(nominal_dur / 2, 5_000_000);
-                    (prev + delta, delta)
-                }
-            };
-            self.last_pts_hns = Some(pts);
+            let (pts, dur) = self.next_pts_and_dur();
             sample.SetSampleTime(pts).ok();
             sample.SetSampleDuration(dur).ok();
             Ok(sample)
         }
     }
 
-    fn encode_nv12_async(
+    fn build_d3d11_input_sample(&mut self, nv12_tex: &ID3D11Texture2D) -> Result<IMFSample> {
+        unsafe {
+            let sample = MFCreateSample()
+                .map_err(|e| CodecError::Encode(format!("MFCreateSample(D3D11): {e}")))?;
+            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_tex, 0, false)
+                .map_err(|e| CodecError::Encode(format!("MFCreateDXGISurfaceBuffer: {e}")))?;
+            sample
+                .AddBuffer(&buffer)
+                .map_err(|e| CodecError::Encode(format!("AddBuffer(DXGI): {e}")))?;
+
+            let (pts, dur) = self.next_pts_and_dur();
+            sample.SetSampleTime(pts).ok();
+            sample.SetSampleDuration(dur).ok();
+            Ok(sample)
+        }
+    }
+
+    /// Zero-copy VRAM NV12 texture encode through a D3D11-bound async hardware MFT.
+    pub fn encode_nv12_texture(
         &mut self,
-        nv12: &[u8],
+        nv12_tex: &ID3D11Texture2D,
+        force_keyframe: bool,
+    ) -> Result<EncodedPacket> {
+        if !self.is_d3d11_bound {
+            return Err(CodecError::Encode(
+                "WindowsMfEncoder is not D3D11-bound".into(),
+            ));
+        }
+        let sample = self.build_d3d11_input_sample(nv12_tex)?;
+        self.encode_sample_async(&sample, force_keyframe, Duration::from_millis(90))
+    }
+
+    fn encode_sample_async(
+        &mut self,
+        sample: &IMFSample,
         force_keyframe: bool,
         timeout: Duration,
     ) -> Result<EncodedPacket> {
@@ -825,10 +1040,11 @@ impl WindowsMfEncoder {
             .clone();
         let deadline = Instant::now() + timeout;
 
-        // 1. Wait until the async GPU MFT signals METransformNeedInput (non-blocking poll).
         while self.pending_input_requests == 0 {
             if Instant::now() >= deadline {
-                return Err(CodecError::Encode("async MFT timed out waiting for NeedInput".into()));
+                return Err(CodecError::Encode(
+                    "async MFT timed out waiting for NeedInput".into(),
+                ));
             }
             match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                 Ok(ev) => {
@@ -836,7 +1052,6 @@ impl WindowsMfEncoder {
                     if ev_type == METransformNeedInput.0 as u32 {
                         self.pending_input_requests += 1;
                     } else if ev_type == METransformHaveOutput.0 as u32 {
-                        // Drain stale output packet if one was ready before our input.
                         let _ = self.pull_output_sample();
                     }
                 }
@@ -849,7 +1064,6 @@ impl WindowsMfEncoder {
             }
         }
 
-        // 2. Feed input sample.
         unsafe {
             if force_keyframe {
                 if let Some(api) = &self.codec_api {
@@ -857,25 +1071,25 @@ impl WindowsMfEncoder {
                     let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &kf);
                 }
             }
-            let sample = self.build_input_sample(nv12)?;
             self.pending_input_requests = self.pending_input_requests.saturating_sub(1);
             self.mft
-                .ProcessInput(0, &sample, 0)
+                .ProcessInput(0, sample, 0)
                 .map_err(|e| CodecError::Encode(format!("async ProcessInput: {e}")))?;
         }
 
-        // 3. Wait for METransformHaveOutput. Hardware GPUs (NVENC/QSV/AMF) frequently emit the next
-        //    METransformNeedInput right before METransformHaveOutput for the current frame, so keep
-        //    waiting briefly for HaveOutput instead of prematurely returning priming!
         let mut saw_extra_need_input_at: Option<Instant> = None;
         loop {
             let now = Instant::now();
             if now >= deadline {
-                return Err(CodecError::Encode("async MFT timed out waiting for HaveOutput".into()));
+                return Err(CodecError::Encode(
+                    "async MFT timed out waiting for HaveOutput".into(),
+                ));
             }
             if let Some(t_need) = saw_extra_need_input_at {
                 if now.duration_since(t_need) >= Duration::from_millis(25) {
-                    return Err(CodecError::Encode("async MFT priming (need more input)".into()));
+                    return Err(CodecError::Encode(
+                        "async MFT priming (need more input)".into(),
+                    ));
                 }
             }
             match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
@@ -908,7 +1122,7 @@ impl WindowsMfEncoder {
                     let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &kf);
                 }
             }
-            let sample = self.build_input_sample(nv12)?;
+            let sample = self.build_cpu_input_sample(nv12)?;
             self.mft
                 .ProcessInput(0, &sample, 0)
                 .map_err(|e| CodecError::Encode(format!("ProcessInput: {e}")))?;
@@ -916,7 +1130,6 @@ impl WindowsMfEncoder {
         self.pull_output_sample()
     }
 
-    /// Hot-swaps a failing hardware async MFT in-place to the built-in sync H.264 MFT mid-stream.
     fn fallback_to_sync_h264(&mut self) -> Result<()> {
         tracing::warn!(
             codec = ?self.codec,
@@ -975,7 +1188,8 @@ impl VideoEncoder for WindowsMfEncoder {
             self.enc_height as usize,
         );
         if self.is_async_hw {
-            match self.encode_nv12_async(&nv12, force_keyframe, Duration::from_millis(90)) {
+            let sample = self.build_cpu_input_sample(&nv12)?;
+            match self.encode_sample_async(&sample, force_keyframe, Duration::from_millis(90)) {
                 Ok(pkt) => {
                     self.consecutive_async_errors = 0;
                     Ok(pkt)
@@ -994,35 +1208,55 @@ impl VideoEncoder for WindowsMfEncoder {
     }
 }
 
-/// Native Windows Media Foundation synchronous H.265/H.264 decoder.
+/// Native Windows Media Foundation H.265/H.264/AV1 decoder with optional D3D11VA zero-copy VRAM
+/// output (`IMFDXGIDeviceManager` + GPU-to-GPU 3-slot SRV texture ring so D3D11VA DPB never stalls).
 pub struct WindowsMfDecoder {
     mft: IMFTransform,
     codec: VideoCodec,
     width: u16,
     height: u16,
     mft_provides_samples: bool,
+    _dxgi_mgr: Option<IMFDXGIDeviceManager>,
+    d3d_device: Option<ID3D11Device>,
+    d3d_context: Option<ID3D11DeviceContext>,
+    /// 3-slot GPU NV12 texture ring (`D3D11_BIND_SHADER_RESOURCE`) decoupled from D3D11VA DPB.
+    gpu_out_ring: Vec<ID3D11Texture2D>,
+    ring_idx: usize,
 }
 
 unsafe impl Send for WindowsMfDecoder {}
 
 impl WindowsMfDecoder {
     pub fn new(codec: VideoCodec, width: u16, height: u16) -> Result<Self> {
+        Self::new_with_d3d11(codec, width, height, None)
+    }
+
+    pub fn new_with_d3d11(
+        codec: VideoCodec,
+        width: u16,
+        height: u16,
+        d3d_device: Option<ID3D11Device>,
+    ) -> Result<Self> {
         ensure_mf_init()?;
         unsafe {
-            let subtype = if codec == VideoCodec::H265 {
-                MFVideoFormat_HEVC
-            } else {
-                MFVideoFormat_H264
-            };
+            let subtype = codec_to_mf_subtype(codec);
             let in_info = MFT_REGISTER_TYPE_INFO {
                 guidMajorType: MFMediaType_Video,
                 guidSubtype: subtype,
+            };
+            let flags = if d3d_device.is_some() {
+                MFT_ENUM_FLAG_HARDWARE
+                    | MFT_ENUM_FLAG_SYNCMFT
+                    | MFT_ENUM_FLAG_LOCALMFT
+                    | MFT_ENUM_FLAG_SORTANDFILTER
+            } else {
+                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER
             };
             let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
             let mut count = 0u32;
             MFTEnumEx(
                 MFT_CATEGORY_VIDEO_DECODER,
-                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                flags,
                 Some(&in_info),
                 None,
                 &mut activates,
@@ -1030,9 +1264,9 @@ impl WindowsMfDecoder {
             )
             .map_err(|e| CodecError::Init(format!("MFTEnumEx decoder failed: {e}")))?;
             if count == 0 || activates.is_null() {
-                return Err(CodecError::Init(
-                    "no Media Foundation sync video decoder found".into(),
-                ));
+                return Err(CodecError::Init(format!(
+                    "no Media Foundation video decoder found for {codec:?}"
+                )));
             }
             let slice = std::slice::from_raw_parts(activates, count as usize);
             let mut found = None;
@@ -1043,8 +1277,58 @@ impl WindowsMfDecoder {
                 }
             }
             CoTaskMemFree(Some(activates as *const _));
-            let mft =
-                found.ok_or_else(|| CodecError::Init("failed to activate MFT decoder".into()))?;
+            let mft = found
+                .ok_or_else(|| CodecError::Init("failed to activate MFT decoder".into()))?;
+
+            // Enable 0-frame low-latency decode before setting media types.
+            if let Ok(attrs) = mft.GetAttributes() {
+                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            }
+            if let Ok(api) = mft.cast::<ICodecAPI>() {
+                let low_lat = VARIANT::from(true);
+                let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat);
+            }
+
+            // Bind shared D3D11Device for zero-copy D3D11VA hardware decoding when available.
+            let mut dxgi_mgr: Option<IMFDXGIDeviceManager> = None;
+            let mut bound_dev: Option<ID3D11Device> = None;
+            let mut bound_ctx: Option<ID3D11DeviceContext> = None;
+            if let Some(dev) = d3d_device {
+                let d3d_aware = mft
+                    .GetAttributes()
+                    .ok()
+                    .and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE).ok())
+                    .unwrap_or(0)
+                    != 0;
+                if d3d_aware {
+                    let mut reset_token = 0u32;
+                    let mut mgr_opt = None;
+                    if MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr_opt).is_ok() {
+                        if let Some(mgr) = mgr_opt {
+                            if mgr.ResetDevice(&dev, reset_token).is_ok()
+                                && mft
+                                    .ProcessMessage(
+                                        MFT_MESSAGE_SET_D3D_MANAGER,
+                                        mgr.as_raw() as usize,
+                                    )
+                                    .is_ok()
+                            {
+                                if let Ok(ctx) = dev.GetImmediateContext() {
+                                    tracing::info!(
+                                        ?codec,
+                                        width,
+                                        height,
+                                        "Windows D3D11VA zero-copy hardware video decoder enabled"
+                                    );
+                                    dxgi_mgr = Some(mgr);
+                                    bound_dev = Some(dev);
+                                    bound_ctx = Some(ctx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             let in_type = MFCreateMediaType()
                 .map_err(|e| CodecError::Init(format!("MFCreateMediaType dec in: {e}")))?;
@@ -1056,7 +1340,7 @@ impl WindowsMfDecoder {
             mft.SetInputType(0, &in_type, 0)
                 .map_err(|e| CodecError::Init(format!("dec SetInputType: {e}")))?;
 
-            Self::configure_nv12_output(&mft, width, height);
+            Self::configure_output_format(&mft, width, height, bound_dev.is_some());
             mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0).ok();
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
                 .ok();
@@ -1074,38 +1358,117 @@ impl WindowsMfDecoder {
                 width,
                 height,
                 mft_provides_samples,
+                _dxgi_mgr: dxgi_mgr,
+                d3d_device: bound_dev,
+                d3d_context: bound_ctx,
+                gpu_out_ring: Vec::new(),
+                ring_idx: 0,
             })
         }
     }
 
-    unsafe fn configure_nv12_output(mft: &IMFTransform, width: u16, height: u16) {
-        let mut idx = 0u32;
-        while let Ok(avail) = mft.GetOutputAvailableType(0, idx) {
-            if let Ok(sub) = avail.GetGUID(&MF_MT_SUBTYPE) {
-                if sub == MFVideoFormat_NV12 {
-                    let _ = mft.SetOutputType(0, &avail, 0);
-                    return;
+    unsafe fn ensure_gpu_out_ring(
+        &mut self,
+        w: u32,
+        h: u32,
+        dxgi_fmt: DXGI_FORMAT,
+    ) -> Option<ID3D11Texture2D> {
+        let dev = self.d3d_device.as_ref()?;
+        let need_alloc = self.gpu_out_ring.is_empty() || {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            self.gpu_out_ring[0].GetDesc(&mut d);
+            d.Width != w || d.Height != h || d.Format != dxgi_fmt
+        };
+        if need_alloc {
+            self.gpu_out_ring.clear();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: dxgi_fmt,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            for _ in 0..3 {
+                let mut tex = None;
+                if dev.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() {
+                    self.gpu_out_ring.clear();
+                    return None;
                 }
+                self.gpu_out_ring.push(tex?);
             }
-            idx += 1;
+            self.ring_idx = 0;
         }
-        if let Ok(out_type) = MFCreateMediaType() {
-            out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok();
-            out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).ok();
-            out_type
-                .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width as u32, height as u32))
-                .ok();
-            let _ = mft.SetOutputType(0, &out_type, 0);
-        }
-    }
-}
-
-impl VideoDecoder for WindowsMfDecoder {
-    fn codec(&self) -> VideoCodec {
-        self.codec
+        let slot = self.ring_idx % self.gpu_out_ring.len();
+        self.ring_idx = self.ring_idx.wrapping_add(1);
+        Some(self.gpu_out_ring[slot].clone())
     }
 
-    fn decode(&mut self, annexb_bitstream: &[u8]) -> Result<DecodedFrame> {
+    unsafe fn try_extract_d3d11_frame(&mut self, produced: &IMFSample) -> Option<DecodedFrame> {
+        let dev = self.d3d_device.clone()?;
+        let ctx = self.d3d_context.clone()?;
+        let buf = produced.GetBufferByIndex(0).ok()?;
+        let dxgi_buf: IMFDXGIBuffer = buf.cast().ok()?;
+        let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
+        dxgi_buf
+            .GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
+            .ok()?;
+        if raw_tex.is_null() {
+            return None;
+        }
+        let src_tex = ID3D11Texture2D::from_raw(raw_tex);
+        let subresource = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        src_tex.GetDesc(&mut src_desc);
+        let is_p010 = src_desc.Format == DXGI_FORMAT_P010;
+        let dxgi_fmt = if is_p010 {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        };
+
+        let w = (self.width as u32 & !1).max(2);
+        let h = (self.height as u32 & !1).max(2);
+        let dst_tex = self.ensure_gpu_out_ring(w, h, dxgi_fmt)?;
+
+        let src_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: w,
+            bottom: h,
+            back: 1,
+        };
+        // GPU-to-GPU VRAM copy (<0.08ms) decouples downstream rendering from D3D11VA DPB pool!
+        ctx.CopySubresourceRegion(&dst_tex, 0, 0, 0, 0, &src_tex, subresource, Some(&src_box));
+
+        Some(DecodedFrame {
+            width: w as u16,
+            height: h as u16,
+            stride: w,
+            format: if is_p010 {
+                DecodedPixelFormat::P010
+            } else {
+                DecodedPixelFormat::Nv12
+            },
+            data: Bytes::new(),
+            surface: DecodedSurface::WinD3d11(WinDecodedD3d11Texture {
+                device: dev,
+                texture: dst_tex,
+                width: w as u16,
+                height: h as u16,
+            }),
+        })
+    }
+
+    fn decode_inner(&mut self, annexb_bitstream: &[u8], prefer_zero_copy: bool) -> Result<DecodedFrame> {
         unsafe {
             let sample = MFCreateSample()
                 .map_err(|e| CodecError::Decode(format!("MFCreateSample: {e}")))?;
@@ -1125,7 +1488,7 @@ impl VideoDecoder for WindowsMfDecoder {
                 .map_err(|e| CodecError::Decode(format!("dec ProcessInput: {e}")))?;
 
             for _attempt in 0..2 {
-                let provided = if self.mft_provides_samples {
+                let provided = if self.mft_provides_samples || self.d3d_device.is_some() {
                     None
                 } else {
                     let out_sample = MFCreateSample()
@@ -1148,6 +1511,14 @@ impl VideoDecoder for WindowsMfDecoder {
                     Ok(()) => {
                         let produced = std::mem::ManuallyDrop::take(&mut out_data[0].pSample)
                             .ok_or_else(|| CodecError::Decode("null decoded sample".into()))?;
+
+                        // Fast path: 0-copy D3D11VA VRAM NV12 texture handoff to DirectComposition!
+                        if prefer_zero_copy && self.d3d_device.is_some() {
+                            if let Some(gpu_frame) = self.try_extract_d3d11_frame(&produced) {
+                                return Ok(gpu_frame);
+                            }
+                        }
+
                         let media_buf = produced.ConvertToContiguousBuffer().map_err(|e| {
                             CodecError::Decode(format!("ConvertToContiguousBuffer: {e}"))
                         })?;
@@ -1211,13 +1582,23 @@ impl VideoDecoder for WindowsMfDecoder {
                             height: self.height,
                             stride: self.width as u32,
                             format: DecodedPixelFormat::Nv12,
+                            surface: DecodedSurface::Cpu(packed.clone()),
                             data: packed,
                         });
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                         let _ = std::mem::ManuallyDrop::take(&mut out_data[0].pSample);
-                        Self::configure_nv12_output(&self.mft, self.width, self.height);
+                        Self::configure_output_format(
+                            &self.mft,
+                            self.width,
+                            self.height,
+                            self.d3d_device.is_some(),
+                        );
                         continue;
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        let _ = std::mem::ManuallyDrop::take(&mut out_data[0].pSample);
+                        return Err(CodecError::Decode("decoder priming (need more input)".into()));
                     }
                     Err(e) => {
                         let _ = std::mem::ManuallyDrop::take(&mut out_data[0].pSample);
@@ -1225,7 +1606,65 @@ impl VideoDecoder for WindowsMfDecoder {
                     }
                 }
             }
-            Err(CodecError::Decode("decoder stream change retry exhausted".into()))
+            Err(CodecError::Decode(
+                "decoder stream change retry exhausted".into(),
+            ))
         }
+    }
+
+    unsafe fn configure_output_format(
+        mft: &IMFTransform,
+        width: u16,
+        height: u16,
+        allow_p010: bool,
+    ) {
+        let mut idx = 0u32;
+        let mut p010_cand: Option<(u32, IMFMediaType)> = None;
+        let mut nv12_cand: Option<(u32, IMFMediaType)> = None;
+        while let Ok(avail) = mft.GetOutputAvailableType(0, idx) {
+            if let Ok(sub) = avail.GetGUID(&MF_MT_SUBTYPE) {
+                if allow_p010 && sub == MFVideoFormat_P010 && p010_cand.is_none() {
+                    p010_cand = Some((idx, avail));
+                } else if sub == MFVideoFormat_NV12 && nv12_cand.is_none() {
+                    nv12_cand = Some((idx, avail));
+                }
+            }
+            idx += 1;
+        }
+        // Media Foundation exposes the bitstream's native surface format first (P010 for 10-bit Main10,
+        // NV12 for 8-bit). Preserve native 10-bit P010 end-to-end when D3D11VA zero-copy is active.
+        if let Some((p_idx, p_mt)) = p010_cand {
+            let prefer_p010 = nv12_cand.as_ref().map(|(n_idx, _)| p_idx < *n_idx).unwrap_or(true);
+            if prefer_p010 && mft.SetOutputType(0, &p_mt, 0).is_ok() {
+                return;
+            }
+        }
+        if let Some((_, n_mt)) = nv12_cand {
+            if mft.SetOutputType(0, &n_mt, 0).is_ok() {
+                return;
+            }
+        }
+        if let Ok(out_type) = MFCreateMediaType() {
+            out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok();
+            out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).ok();
+            out_type
+                .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width as u32, height as u32))
+                .ok();
+            let _ = mft.SetOutputType(0, &out_type, 0);
+        }
+    }
+}
+
+impl VideoDecoder for WindowsMfDecoder {
+    fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    fn decode(&mut self, annexb_bitstream: &[u8]) -> Result<DecodedFrame> {
+        self.decode_inner(annexb_bitstream, false)
+    }
+
+    fn decode_zero_copy(&mut self, annexb_bitstream: &[u8]) -> Result<DecodedFrame> {
+        self.decode_inner(annexb_bitstream, true)
     }
 }

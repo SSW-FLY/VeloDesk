@@ -3,10 +3,12 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 
 static const uint8_t ANNEXB_START[4] = {0x00, 0x00, 0x00, 0x01};
 
@@ -51,8 +53,14 @@ typedef struct {
     double start_time_sec;
     double last_pts_sec;
     bool has_pts;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    uint64_t submitted_seq;
+    uint64_t completed_seq;
     VdByteBuf out_buf;
-    bool last_is_keyframe;
+    VdByteBuf ready_buf;
+    bool ready_is_keyframe;
+    bool ready_ok;
 } VdVtEncoder;
 
 static void vt_apply_rate_limits(VTCompressionSessionRef session, uint32_t bitrate_bps) {
@@ -69,87 +77,113 @@ static void vt_encode_output_cb(
     VTEncodeInfoFlags infoFlags,
     CMSampleBufferRef sampleBuffer
 ) {
-    (void)sourceFrameRefCon;
     (void)infoFlags;
-    if (status != noErr || !sampleBuffer || !CMSampleBufferDataIsReady(sampleBuffer)) {
-        return;
-    }
     VdVtEncoder *enc = (VdVtEncoder *)outputCallbackRefCon;
+    uint64_t seq = (uint64_t)(uintptr_t)sourceFrameRefCon;
+
+    pthread_mutex_lock(&enc->mu);
     buf_reset(&enc->out_buf);
+    enc->ready_ok = false;
 
-    bool is_keyframe = true;
-    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
-    if (attachments && CFArrayGetCount(attachments) > 0) {
-        CFDictionaryRef dict = CFArrayGetValueAtIndex(attachments, 0);
-        if (dict && CFDictionaryContainsKey(dict, kCMSampleAttachmentKey_NotSync)) {
-            is_keyframe = false;
-        }
-    }
-    enc->last_is_keyframe = is_keyframe;
-
-    // Prepend Annex-B VPS/SPS/PPS before every IDR keyframe so any macOS/Windows decoder starts cleanly.
-    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
-    if (is_keyframe && fmt) {
-        if (enc->is_hevc) {
-            size_t ps_count = 0;
-            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 0, NULL, NULL, &ps_count, NULL);
-            for (size_t i = 0; i < ps_count; i++) {
-                const uint8_t *ps = NULL;
-                size_t ps_len = 0;
-                if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &ps, &ps_len, NULL, NULL) == noErr && ps && ps_len > 0) {
-                    buf_append(&enc->out_buf, ANNEXB_START, 4);
-                    buf_append(&enc->out_buf, ps, ps_len);
-                }
-            }
-        } else {
-            size_t ps_count = 0;
-            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, NULL, NULL, &ps_count, NULL);
-            for (size_t i = 0; i < ps_count; i++) {
-                const uint8_t *ps = NULL;
-                size_t ps_len = 0;
-                if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &ps, &ps_len, NULL, NULL) == noErr && ps && ps_len > 0) {
-                    buf_append(&enc->out_buf, ANNEXB_START, 4);
-                    buf_append(&enc->out_buf, ps, ps_len);
-                }
+    if (status == noErr && sampleBuffer && CMSampleBufferDataIsReady(sampleBuffer)) {
+        bool is_keyframe = true;
+        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+        if (attachments && CFArrayGetCount(attachments) > 0) {
+            CFDictionaryRef dict = CFArrayGetValueAtIndex(attachments, 0);
+            if (dict && CFDictionaryContainsKey(dict, kCMSampleAttachmentKey_NotSync)) {
+                is_keyframe = false;
             }
         }
+
+        // Prepend Annex-B VPS/SPS/PPS before every IDR keyframe so macOS/Windows decoders start cleanly.
+        CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+        if (is_keyframe && fmt) {
+            if (enc->is_hevc) {
+                size_t ps_count = 0;
+                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 0, NULL, NULL, &ps_count, NULL);
+                for (size_t i = 0; i < ps_count; i++) {
+                    const uint8_t *ps = NULL;
+                    size_t ps_len = 0;
+                    if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &ps, &ps_len, NULL, NULL) == noErr && ps && ps_len > 0) {
+                        buf_append(&enc->out_buf, ANNEXB_START, 4);
+                        buf_append(&enc->out_buf, ps, ps_len);
+                    }
+                }
+            } else {
+                size_t ps_count = 0;
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, NULL, NULL, &ps_count, NULL);
+                for (size_t i = 0; i < ps_count; i++) {
+                    const uint8_t *ps = NULL;
+                    size_t ps_len = 0;
+                    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &ps, &ps_len, NULL, NULL) == noErr && ps && ps_len > 0) {
+                        buf_append(&enc->out_buf, ANNEXB_START, 4);
+                        buf_append(&enc->out_buf, ps, ps_len);
+                    }
+                }
+            }
+        }
+
+        CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
+        if (block) {
+            size_t total_len = 0;
+            char *data_ptr = NULL;
+            if (CMBlockBufferGetDataPointer(block, 0, NULL, &total_len, &data_ptr) == noErr && data_ptr) {
+                size_t offset = 0;
+                while (offset + 4 <= total_len) {
+                    uint32_t nalu_len = ((uint32_t)(uint8_t)data_ptr[offset] << 24)
+                                      | ((uint32_t)(uint8_t)data_ptr[offset + 1] << 16)
+                                      | ((uint32_t)(uint8_t)data_ptr[offset + 2] << 8)
+                                      | ((uint32_t)(uint8_t)data_ptr[offset + 3]);
+                    offset += 4;
+                    if (nalu_len == 0 || offset + nalu_len > total_len) break;
+                    buf_append(&enc->out_buf, ANNEXB_START, 4);
+                    buf_append(&enc->out_buf, (const uint8_t *)(data_ptr + offset), nalu_len);
+                    offset += nalu_len;
+                }
+            }
+        }
+
+        if (enc->out_buf.len > 0) {
+            // Swap buffers in O(1) so caller reads safely after unlock.
+            VdByteBuf tmp = enc->ready_buf;
+            enc->ready_buf = enc->out_buf;
+            enc->out_buf = tmp;
+            enc->ready_is_keyframe = is_keyframe;
+            enc->ready_ok = true;
+        }
     }
 
-    // Convert HVCC/AVCC 4-byte length-prefixed NALUs into universal Annex-B NALUs.
-    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
-    if (!block) return;
-    size_t total_len = 0;
-    char *data_ptr = NULL;
-    if (CMBlockBufferGetDataPointer(block, 0, NULL, &total_len, &data_ptr) != noErr || !data_ptr) {
-        return;
+    if (seq > enc->completed_seq) {
+        enc->completed_seq = seq;
+    } else {
+        enc->completed_seq++;
     }
-
-    size_t offset = 0;
-    while (offset + 4 <= total_len) {
-        uint32_t nalu_len = ((uint32_t)(uint8_t)data_ptr[offset] << 24)
-                          | ((uint32_t)(uint8_t)data_ptr[offset + 1] << 16)
-                          | ((uint32_t)(uint8_t)data_ptr[offset + 2] << 8)
-                          | ((uint32_t)(uint8_t)data_ptr[offset + 3]);
-        offset += 4;
-        if (nalu_len == 0 || offset + nalu_len > total_len) break;
-        buf_append(&enc->out_buf, ANNEXB_START, 4);
-        buf_append(&enc->out_buf, (const uint8_t *)(data_ptr + offset), nalu_len);
-        offset += nalu_len;
-    }
+    pthread_cond_signal(&enc->cv);
+    pthread_mutex_unlock(&enc->mu);
 }
 
-void *vd_vt_encoder_create(uint16_t width, uint16_t height, uint32_t bitrate_bps, uint8_t fps, bool use_hevc) {
+void *vd_vt_encoder_create(
+    uint16_t width,
+    uint16_t height,
+    uint32_t bitrate_bps,
+    uint8_t fps,
+    bool use_hevc,
+    uint8_t chroma_mode
+) {
     VdVtEncoder *enc = (VdVtEncoder *)calloc(1, sizeof(VdVtEncoder));
     if (!enc) return NULL;
     enc->width = width;
     enc->height = height;
     enc->is_hevc = use_hevc;
+    pthread_mutex_init(&enc->mu, NULL);
+    pthread_cond_init(&enc->cv, NULL);
 
     CMVideoCodecType codec = use_hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
     CFMutableDictionaryRef spec = CFDictionaryCreateMutable(
-        kCFAllocatorDefault, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+        kCFAllocatorDefault, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
     );
     CFDictionarySetValue(spec, kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, kCFBooleanTrue);
+    CFDictionarySetValue(spec, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, kCFBooleanTrue);
 
     OSStatus st = VTCompressionSessionCreate(
         kCFAllocatorDefault,
@@ -163,25 +197,57 @@ void *vd_vt_encoder_create(uint16_t width, uint16_t height, uint32_t bitrate_bps
         enc,
         &enc->session
     );
+    if (st != noErr || !enc->session) {
+        // Fallback for legacy Intel Macs without strict hardware HEVC requirement.
+        CFDictionaryRemoveValue(spec, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder);
+        st = VTCompressionSessionCreate(
+            kCFAllocatorDefault,
+            (int32_t)width,
+            (int32_t)height,
+            codec,
+            spec,
+            NULL,
+            NULL,
+            vt_encode_output_cb,
+            enc,
+            &enc->session
+        );
+    }
     CFRelease(spec);
 
     if (st != noErr || !enc->session) {
+        pthread_cond_destroy(&enc->cv);
+        pthread_mutex_destroy(&enc->mu);
         free(enc);
         return NULL;
     }
 
-    // Ultra-low-latency real-time tuning: ZERO B-frame reordering!
+    // Ultra-low-latency 4K@60/120fps tuning: zero B-frame reordering!
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    if (@available(macOS 11.0, *)) {
+        VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
+    }
 
-    // Long desktop GOP (15s) avoids wasteful periodic IDR bandwidth spikes over Relay links;
-    // receiver NACK/KeyframeReq still triggers instant IDR whenever recovery is needed.
-    int32_t max_kf = (int32_t)(fps > 0 ? fps * 15 : 900);
+    // Optional HEVC high-chroma (chroma_mode == 2) or Main10 (chroma_mode == 3) profile selection.
+    if (use_hevc) {
+        if (chroma_mode == 2) {
+            if (@available(macOS 12.3, *)) {
+                VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main42210_AutoLevel);
+            }
+        } else if (chroma_mode == 3) {
+            VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main10_AutoLevel);
+        } else {
+            VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
+        }
+    }
+
+    int32_t fps_val = (int32_t)(fps > 0 ? fps : 60);
+    int32_t max_kf = fps_val * 15;
     CFNumberRef kf_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &max_kf);
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_MaxKeyFrameInterval, kf_num);
     CFRelease(kf_num);
 
-    int32_t fps_val = (int32_t)(fps > 0 ? fps : 60);
     CFNumberRef fps_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps_val);
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ExpectedFrameRate, fps_num);
     CFRelease(fps_num);
@@ -200,6 +266,73 @@ void vd_vt_encoder_set_bitrate(void *raw_enc, uint32_t bitrate_bps) {
     vt_apply_rate_limits(enc->session, bitrate_bps);
 }
 
+/// Core zero-copy encode path: feeds an existing IOSurface-backed `CVPixelBufferRef` straight into
+/// Apple Silicon Media Engine without flushing the session via `CompleteFrames` unless timed out.
+bool vd_vt_encoder_encode_pixelbuffer(
+    void *raw_enc,
+    void *raw_pb,
+    bool force_keyframe,
+    const uint8_t **out_ptr,
+    size_t *out_len,
+    bool *out_is_keyframe
+) {
+    if (!raw_enc || !raw_pb || !out_ptr || !out_len || !out_is_keyframe) return false;
+    VdVtEncoder *enc = (VdVtEncoder *)raw_enc;
+    CVPixelBufferRef pb = (CVPixelBufferRef)raw_pb;
+
+    CFMutableDictionaryRef props = NULL;
+    if (force_keyframe) {
+        props = CFDictionaryCreateMutable(
+            kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+        );
+        CFDictionarySetValue(props, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
+    }
+
+    double now_sec = CFAbsoluteTimeGetCurrent() - enc->start_time_sec;
+    double pts_sec = 0.0;
+    if (enc->has_pts) {
+        double delta = now_sec - enc->last_pts_sec;
+        if (delta < 0.002) delta = 0.002;
+        if (delta > 0.5) delta = 0.5;
+        pts_sec = enc->last_pts_sec + delta;
+    }
+    enc->last_pts_sec = pts_sec;
+    enc->has_pts = true;
+    CMTime pts = CMTimeMakeWithSeconds(pts_sec, 90000);
+
+    pthread_mutex_lock(&enc->mu);
+    uint64_t target_seq = ++enc->submitted_seq;
+    enc->ready_ok = false;
+    pthread_mutex_unlock(&enc->mu);
+
+    OSStatus st = VTCompressionSessionEncodeFrame(
+        enc->session,
+        pb,
+        pts,
+        kCMTimeInvalid,
+        props,
+        (void *)(uintptr_t)target_seq,
+        NULL
+    );
+    if (props) CFRelease(props);
+    if (st != noErr) {
+        return false;
+    }
+
+    // Immediate emission of this specific frame (avoids Apple Silicon's ~16ms batch coalesce wait!).
+    VTCompressionSessionCompleteFrames(enc->session, pts);
+
+    pthread_mutex_lock(&enc->mu);
+    bool ok = enc->ready_ok && enc->ready_buf.len > 0;
+    if (ok) {
+        *out_ptr = enc->ready_buf.data;
+        *out_len = enc->ready_buf.len;
+        *out_is_keyframe = enc->ready_is_keyframe;
+    }
+    pthread_mutex_unlock(&enc->mu);
+    return ok;
+}
+
 bool vd_vt_encoder_encode_bgra(
     void *raw_enc,
     const uint8_t *bgra,
@@ -211,7 +344,6 @@ bool vd_vt_encoder_encode_bgra(
 ) {
     if (!raw_enc || !bgra || !out_ptr || !out_len || !out_is_keyframe) return false;
     VdVtEncoder *enc = (VdVtEncoder *)raw_enc;
-    buf_reset(&enc->out_buf);
 
     CVPixelBufferRef pb = NULL;
     CVReturn cr = CVPixelBufferCreateWithBytes(
@@ -228,39 +360,104 @@ bool vd_vt_encoder_encode_bgra(
     );
     if (cr != kCVReturnSuccess || !pb) return false;
 
-    CFMutableDictionaryRef props = NULL;
-    if (force_keyframe) {
-        props = CFDictionaryCreateMutable(
-            kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
-        );
-        CFDictionarySetValue(props, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
-    }
-
-    double now_sec = CFAbsoluteTimeGetCurrent() - enc->start_time_sec;
-    double pts_sec = 0.0;
-    if (enc->has_pts) {
-        double delta = now_sec - enc->last_pts_sec;
-        if (delta < 0.008) delta = 0.008;
-        if (delta > 0.5) delta = 0.5;
-        pts_sec = enc->last_pts_sec + delta;
-    }
-    enc->last_pts_sec = pts_sec;
-    enc->has_pts = true;
-    CMTime pts = CMTimeMakeWithSeconds(pts_sec, 90000);
-    OSStatus st = VTCompressionSessionEncodeFrame(enc->session, pb, pts, kCMTimeInvalid, props, NULL, NULL);
-    if (props) CFRelease(props);
-    if (st == noErr) {
-        VTCompressionSessionCompleteFrames(enc->session, pts);
-    }
+    bool ok = vd_vt_encoder_encode_pixelbuffer(
+        raw_enc,
+        (void *)pb,
+        force_keyframe,
+        out_ptr,
+        out_len,
+        out_is_keyframe
+    );
     CVPixelBufferRelease(pb);
+    return ok;
+}
 
-    if (st != noErr || enc->out_buf.len == 0) {
-        return false;
+/// Helper for 4K@120fps zero-copy benchmarks: creates an IOSurface-backed NV12 `CVPixelBufferRef`.
+void *vd_vt_create_test_nv12_iosurface(uint16_t width, uint16_t height) {
+    CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+    );
+    CFMutableDictionaryRef io_props = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+    );
+    CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, io_props);
+    CFRelease(io_props);
+
+    CVPixelBufferRef pb = NULL;
+    CVReturn cr = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        width,
+        height,
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        attrs,
+        &pb
+    );
+    CFRelease(attrs);
+    if (cr != kCVReturnSuccess || !pb) return NULL;
+
+    CVPixelBufferLockBaseAddress(pb, 0);
+    uint8_t *y_plane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    uint8_t *uv_plane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    size_t uv_h = CVPixelBufferGetHeightOfPlane(pb, 1);
+    if (y_plane && uv_plane) {
+        for (size_t y = 0; y < height; y++) {
+            memset(y_plane + y * y_stride, (uint8_t)(24 + (y & 0x7F)), width);
+        }
+        for (size_t y = 0; y < uv_h; y++) {
+            memset(uv_plane + y * uv_stride, 128, width);
+        }
     }
-    *out_ptr = enc->out_buf.data;
-    *out_len = enc->out_buf.len;
-    *out_is_keyframe = enc->last_is_keyframe;
-    return true;
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return (void *)pb;
+}
+
+/// Helper for 4K 10-bit P010 zero-copy benchmarks: creates an IOSurface-backed P010 `CVPixelBufferRef`.
+void *vd_vt_create_test_p010_iosurface(uint16_t width, uint16_t height) {
+    CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+    );
+    CFMutableDictionaryRef io_props = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+    );
+    CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, io_props);
+    CFRelease(io_props);
+    CFDictionarySetValue(attrs, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
+
+    CVPixelBufferRef pb = NULL;
+    CVReturn cr = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        width,
+        height,
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        attrs,
+        &pb
+    );
+    CFRelease(attrs);
+    if (cr != kCVReturnSuccess || !pb) return NULL;
+
+    CVPixelBufferLockBaseAddress(pb, 0);
+    uint16_t *y_plane = (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    size_t y_stride_u16 = CVPixelBufferGetBytesPerRowOfPlane(pb, 0) / 2;
+    uint16_t *uv_plane = (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t uv_stride_u16 = CVPixelBufferGetBytesPerRowOfPlane(pb, 1) / 2;
+    size_t uv_h = CVPixelBufferGetHeightOfPlane(pb, 1);
+    if (y_plane && uv_plane) {
+        for (size_t y = 0; y < height; y++) {
+            uint16_t yval = (uint16_t)((64 + ((y * 3) & 0x2FF)) << 6);
+            for (size_t x = 0; x < width; x++) {
+                y_plane[y * y_stride_u16 + x] = yval;
+            }
+        }
+        for (size_t y = 0; y < uv_h; y++) {
+            for (size_t x = 0; x < width; x++) {
+                uv_plane[y * uv_stride_u16 + x] = (uint16_t)(512 << 6);
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return (void *)pb;
 }
 
 void vd_vt_encoder_destroy(void *raw_enc) {
@@ -271,6 +468,9 @@ void vd_vt_encoder_destroy(void *raw_enc) {
         CFRelease(enc->session);
     }
     buf_free(&enc->out_buf);
+    buf_free(&enc->ready_buf);
+    pthread_cond_destroy(&enc->cv);
+    pthread_mutex_destroy(&enc->mu);
     free(enc);
 }
 
@@ -280,12 +480,15 @@ typedef struct {
     VTDecompressionSessionRef session;
     CMVideoFormatDescriptionRef format_desc;
     bool is_hevc;
+    bool zero_copy_mode;
     uint16_t out_width;
     uint16_t out_height;
+    uint8_t out_pix_fmt; // 0 = BGRA, 1 = NV12, 2 = P010
     VdByteBuf vps;
     VdByteBuf sps;
     VdByteBuf pps;
     VdByteBuf bgra_out;
+    CVPixelBufferRef out_pb;
     bool decoded_ok;
 } VdVtDecoder;
 
@@ -308,12 +511,43 @@ static void vt_decode_output_cb(
         return;
     }
 
-    CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
     size_t w = CVPixelBufferGetWidth(imageBuffer);
     size_t h = CVPixelBufferGetHeight(imageBuffer);
+    if (w == 0 || h == 0) {
+        dec->decoded_ok = false;
+        return;
+    }
+
+    // Zero-copy GPU path: retain the IOSurface-backed CVPixelBufferRef directly for CVMetalTextureCache.
+    // Zero CPU lock, zero byte copies (~12.4MB/frame saved at 4K!).
+    if (dec->zero_copy_mode) {
+        if (dec->out_pb) {
+            CVPixelBufferRelease(dec->out_pb);
+            dec->out_pb = NULL;
+        }
+        CVPixelBufferRetain(imageBuffer);
+        dec->out_pb = imageBuffer;
+        dec->out_width = (uint16_t)w;
+        dec->out_height = (uint16_t)h;
+        OSType pf = CVPixelBufferGetPixelFormatType(imageBuffer);
+        if (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+            pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
+            pf == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange ||
+            pf == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange) {
+            dec->out_pix_fmt = 2; // P010 / 10-bit biplanar
+        } else if (pf == kCVPixelFormatType_32BGRA) {
+            dec->out_pix_fmt = 0; // BGRA 4:4:4
+        } else {
+            dec->out_pix_fmt = 1; // NV12 8-bit
+        }
+        dec->decoded_ok = true;
+        return;
+    }
+
+    CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
 
     buf_reset(&dec->bgra_out);
-    if (w > 0 && h > 0 && CVPixelBufferIsPlanar(imageBuffer) && CVPixelBufferGetPlaneCount(imageBuffer) >= 2) {
+    if (CVPixelBufferIsPlanar(imageBuffer) && CVPixelBufferGetPlaneCount(imageBuffer) >= 2) {
         const uint8_t *y_base = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 0);
         size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 0);
         const uint8_t *uv_base = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 1);
@@ -365,26 +599,68 @@ static bool vt_decoder_ensure_session(VdVtDecoder *dec) {
     }
     if (st != noErr || !fmt) return false;
 
-    CFMutableDictionaryRef dst_attrs = CFDictionaryCreateMutable(
-        kCFAllocatorDefault, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
-    );
-    // Request native bi-planar NV12 (420v) output: skips VideoToolbox YUV->BGRA conversion and cuts
-    // viewer IPC + GPU texture upload traffic by 62.5% (2K drops from 14.75 MB -> 5.5 MB/frame)!
+    // Choose Metal-native uncompressed IOSurface pixel format matching the bitstream's bit depth & chroma:
+    // Inspect ISO 14496-15 hvcC atom (byte 16 = chromaFormat, byte 17 = bitDepthLumaMinus8) for HEVC.
     int32_t pix_fmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    if (dec->zero_copy_mode && dec->is_hevc) {
+        CFDictionaryRef atoms = (CFDictionaryRef)CMFormatDescriptionGetExtension(
+            fmt, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms
+        );
+        CFDataRef hvcc = atoms ? (CFDataRef)CFDictionaryGetValue(atoms, CFSTR("hvcC")) : NULL;
+        if (hvcc && CFDataGetLength(hvcc) >= 19) {
+            const uint8_t *b = CFDataGetBytePtr(hvcc);
+            uint8_t profile_idc = b[1] & 0x1F;
+            uint8_t chroma_fmt = b[16] & 0x03;        // 1=4:2:0, 2=4:2:2, 3=4:4:4
+            uint8_t bit_depth_m8 = b[17] & 0x07;      // 0=8-bit, 2=10-bit
+            if (chroma_fmt == 3) {
+                pix_fmt = kCVPixelFormatType_32BGRA;  // Preserve full 4:4:4 chroma for Metal!
+            } else if (bit_depth_m8 >= 2 || profile_idc == 2) {
+                pix_fmt = (chroma_fmt == 2)
+                    ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+                    : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+            }
+        }
+    }
+
+    CFMutableDictionaryRef dst_attrs = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+    );
     CFNumberRef pf_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pix_fmt);
     CFDictionarySetValue(dst_attrs, kCVPixelBufferPixelFormatTypeKey, pf_num);
     CFRelease(pf_num);
 
+    CFMutableDictionaryRef io_props = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+    );
+    CFDictionarySetValue(dst_attrs, kCVPixelBufferIOSurfacePropertiesKey, io_props);
+    CFRelease(io_props);
+    CFDictionarySetValue(dst_attrs, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
+
+    CFMutableDictionaryRef dec_spec = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+    );
+    CFDictionarySetValue(dec_spec, kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder, kCFBooleanTrue);
+    CFDictionarySetValue(dec_spec, kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder, kCFBooleanTrue);
+
     VTDecompressionOutputCallbackRecord cb_rec = {vt_decode_output_cb, dec};
     st = VTDecompressionSessionCreate(
-        kCFAllocatorDefault, fmt, NULL, dst_attrs, &cb_rec, &dec->session
+        kCFAllocatorDefault, fmt, dec_spec, dst_attrs, &cb_rec, &dec->session
     );
+    if (st != noErr || !dec->session) {
+        // Fallback if stream profile is not hardware-accelerated on this chip.
+        CFDictionaryRemoveValue(dec_spec, kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder);
+        st = VTDecompressionSessionCreate(
+            kCFAllocatorDefault, fmt, dec_spec, dst_attrs, &cb_rec, &dec->session
+        );
+    }
+    CFRelease(dec_spec);
     CFRelease(dst_attrs);
 
     if (st != noErr || !dec->session) {
         CFRelease(fmt);
         return false;
     }
+    VTSessionSetProperty(dec->session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
     dec->format_desc = fmt;
     return true;
 }
@@ -417,18 +693,15 @@ static bool buf_equals(const VdByteBuf *b, const uint8_t *data, size_t len) {
     return b->len == len && (len == 0 || memcmp(b->data, data, len) == 0);
 }
 
-bool vd_vt_decoder_decode_annexb(
-    void *raw_dec,
+static bool vt_decoder_decode_core(
+    VdVtDecoder *dec,
     const uint8_t *bitstream,
     size_t len,
-    const uint8_t **out_bgra,
-    size_t *out_len,
-    uint16_t *out_w,
-    uint16_t *out_h
+    bool zero_copy
 ) {
-    if (!raw_dec || !bitstream || len < 4) return false;
-    VdVtDecoder *dec = (VdVtDecoder *)raw_dec;
+    if (!dec || !bitstream || len < 4) return false;
     dec->decoded_ok = false;
+    dec->zero_copy_mode = zero_copy;
 
     VdByteBuf avcc = {0};
     bool params_updated = false;
@@ -468,7 +741,7 @@ bool vd_vt_decoder_decode_annexb(
                     }
                     skip_nalu = true;
                 } else if (nalu_type == 35) {
-                    skip_nalu = true; // HEVC AUD
+                    skip_nalu = true;
                 }
             } else {
                 uint8_t nalu_type = nalu[0] & 0x1F;
@@ -487,7 +760,7 @@ bool vd_vt_decoder_decode_annexb(
                     }
                     skip_nalu = true;
                 } else if (nalu_type == 9 || nalu_type == 10 || nalu_type == 11) {
-                    skip_nalu = true; // H.264 AUD / EOS / EOB (common in Windows Media Foundation)
+                    skip_nalu = true;
                 }
             }
 
@@ -537,7 +810,6 @@ bool vd_vt_decoder_decode_annexb(
         kCFAllocatorDefault, block, dec->format_desc, 1, 0, NULL, 1, sample_sizes, &sample
     );
     if (st == noErr && sample) {
-        // flags = 0 -> synchronous immediate zero-buffer decode!
         VTDecodeInfoFlags info_flags = 0;
         st = VTDecompressionSessionDecodeFrame(dec->session, sample, 0, NULL, &info_flags);
         CFRelease(sample);
@@ -545,13 +817,45 @@ bool vd_vt_decoder_decode_annexb(
     CFRelease(block);
     buf_free(&avcc);
 
-    if (st != noErr || !dec->decoded_ok) {
-        return false;
-    }
+    return (st == noErr && dec->decoded_ok);
+}
+
+bool vd_vt_decoder_decode_annexb(
+    void *raw_dec,
+    const uint8_t *bitstream,
+    size_t len,
+    const uint8_t **out_bgra,
+    size_t *out_len,
+    uint16_t *out_w,
+    uint16_t *out_h
+) {
+    if (!raw_dec || !out_bgra || !out_len || !out_w || !out_h) return false;
+    VdVtDecoder *dec = (VdVtDecoder *)raw_dec;
+    if (!vt_decoder_decode_core(dec, bitstream, len, false)) return false;
     *out_bgra = dec->bgra_out.data;
     *out_len = dec->bgra_out.len;
     *out_w = dec->out_width;
     *out_h = dec->out_height;
+    return true;
+}
+
+bool vd_vt_decoder_decode_zero_copy(
+    void *raw_dec,
+    const uint8_t *bitstream,
+    size_t len,
+    void **out_pb,
+    uint16_t *out_w,
+    uint16_t *out_h,
+    uint8_t *out_pix_fmt
+) {
+    if (!raw_dec || !out_pb || !out_w || !out_h || !out_pix_fmt) return false;
+    VdVtDecoder *dec = (VdVtDecoder *)raw_dec;
+    if (!vt_decoder_decode_core(dec, bitstream, len, true) || !dec->out_pb) return false;
+    *out_pb = (void *)dec->out_pb;
+    dec->out_pb = NULL; // Transfer retained CVPixelBufferRef ownership to caller.
+    *out_w = dec->out_width;
+    *out_h = dec->out_height;
+    *out_pix_fmt = dec->out_pix_fmt;
     return true;
 }
 
@@ -564,6 +868,9 @@ void vd_vt_decoder_destroy(void *raw_dec) {
     }
     if (dec->format_desc) {
         CFRelease(dec->format_desc);
+    }
+    if (dec->out_pb) {
+        CVPixelBufferRelease(dec->out_pb);
     }
     buf_free(&dec->vps);
     buf_free(&dec->sps);

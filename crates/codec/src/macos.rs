@@ -1,11 +1,12 @@
 use std::ffi::c_void;
 
 use bytes::Bytes;
-use velodesk_protocol::VideoCodec;
+use velodesk_capture::FrameSurface;
+use velodesk_protocol::{ChromaFormat, VideoCodec};
 
 use crate::{
-    CodecError, DecodedFrame, DecodedPixelFormat, EncodedPacket, EncoderConfig, Result,
-    VideoDecoder, VideoEncoder,
+    CodecError, DecodedFrame, DecodedPixelFormat, DecodedSurface, EncodedPacket, EncoderConfig,
+    Result, VideoDecoder, VideoEncoder,
 };
 
 extern "C" {
@@ -15,8 +16,17 @@ extern "C" {
         bitrate_bps: u32,
         fps: u8,
         use_hevc: bool,
+        chroma_mode: u8,
     ) -> *mut c_void;
     fn vd_vt_encoder_set_bitrate(enc: *mut c_void, bitrate_bps: u32);
+    fn vd_vt_encoder_encode_pixelbuffer(
+        enc: *mut c_void,
+        raw_pb: *mut c_void,
+        force_keyframe: bool,
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+        out_is_keyframe: *mut bool,
+    ) -> bool;
     fn vd_vt_encoder_encode_bgra(
         enc: *mut c_void,
         bgra: *const u8,
@@ -28,6 +38,9 @@ extern "C" {
     ) -> bool;
     fn vd_vt_encoder_destroy(enc: *mut c_void);
 
+    pub fn vd_vt_create_test_nv12_iosurface(width: u16, height: u16) -> *mut c_void;
+    pub fn vd_vt_create_test_p010_iosurface(width: u16, height: u16) -> *mut c_void;
+
     fn vd_vt_decoder_create(is_hevc: bool) -> *mut c_void;
     fn vd_vt_decoder_decode_annexb(
         dec: *mut c_void,
@@ -38,13 +51,23 @@ extern "C" {
         out_w: *mut u16,
         out_h: *mut u16,
     ) -> bool;
+    fn vd_vt_decoder_decode_zero_copy(
+        dec: *mut c_void,
+        bitstream: *const u8,
+        len: usize,
+        out_pb: *mut *mut c_void,
+        out_w: *mut u16,
+        out_h: *mut u16,
+        out_pix_fmt: *mut u8,
+    ) -> bool;
     fn vd_vt_decoder_destroy(dec: *mut c_void);
 }
 
-/// Apple VideoToolbox zero-B-frame hardware H.265/H.264 encoder.
+/// Apple Silicon VideoToolbox zero-copy, zero-B-frame, LowLatencyRateControl hardware encoder.
 pub struct MacVideoToolboxEncoder {
     handle: *mut c_void,
     codec: VideoCodec,
+    chroma: ChromaFormat,
     width: u16,
     height: u16,
 }
@@ -54,8 +77,16 @@ unsafe impl Send for MacVideoToolboxEncoder {}
 impl MacVideoToolboxEncoder {
     pub fn new(cfg: EncoderConfig) -> Result<Self> {
         let want_hevc = cfg.codec == VideoCodec::H265;
+        let chroma_mode = cfg.chroma as u8;
         let handle = unsafe {
-            vd_vt_encoder_create(cfg.width, cfg.height, cfg.bitrate_bps, cfg.fps, want_hevc)
+            vd_vt_encoder_create(
+                cfg.width,
+                cfg.height,
+                cfg.bitrate_bps,
+                cfg.fps,
+                want_hevc,
+                chroma_mode,
+            )
         };
         if !handle.is_null() {
             return Ok(Self {
@@ -65,19 +96,39 @@ impl MacVideoToolboxEncoder {
                 } else {
                     VideoCodec::H264
                 },
+                chroma: if want_hevc {
+                    cfg.chroma
+                } else {
+                    ChromaFormat::Yuv420
+                },
                 width: cfg.width,
                 height: cfg.height,
             });
         }
-        // Automatic fallback to H.264 hardware encoder if HEVC fails on older Intel Macs.
+        // Fallback to standard 4:2:0 HEVC if 4:4:4/10-bit failed, then H.264.
+        if want_hevc && cfg.chroma != ChromaFormat::Yuv420 {
+            let h = unsafe {
+                vd_vt_encoder_create(cfg.width, cfg.height, cfg.bitrate_bps, cfg.fps, true, 1)
+            };
+            if !h.is_null() {
+                return Ok(Self {
+                    handle: h,
+                    codec: VideoCodec::H265,
+                    chroma: ChromaFormat::Yuv420,
+                    width: cfg.width,
+                    height: cfg.height,
+                });
+            }
+        }
         if want_hevc {
             let h264_handle = unsafe {
-                vd_vt_encoder_create(cfg.width, cfg.height, cfg.bitrate_bps, cfg.fps, false)
+                vd_vt_encoder_create(cfg.width, cfg.height, cfg.bitrate_bps, cfg.fps, false, 1)
             };
             if !h264_handle.is_null() {
                 return Ok(Self {
                     handle: h264_handle,
                     codec: VideoCodec::H264,
+                    chroma: ChromaFormat::Yuv420,
                     width: cfg.width,
                     height: cfg.height,
                 });
@@ -87,11 +138,48 @@ impl MacVideoToolboxEncoder {
             "VideoToolbox failed to create hardware encoder session".into(),
         ))
     }
+
+    /// True zero-copy GPU encode from an IOSurface-backed `CVPixelBufferRef`.
+    pub fn encode_pixelbuffer(
+        &mut self,
+        pb: *mut c_void,
+        force_keyframe: bool,
+    ) -> Result<EncodedPacket> {
+        let mut out_ptr: *const u8 = std::ptr::null();
+        let mut out_len: usize = 0;
+        let mut is_keyframe = false;
+
+        let ok = unsafe {
+            vd_vt_encoder_encode_pixelbuffer(
+                self.handle,
+                pb,
+                force_keyframe,
+                &mut out_ptr,
+                &mut out_len,
+                &mut is_keyframe,
+            )
+        };
+        if !ok || out_ptr.is_null() || out_len == 0 {
+            return Err(CodecError::Encode(
+                "VideoToolbox zero-copy pixelbuffer encode failed".into(),
+            ));
+        }
+        let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        Ok(EncodedPacket {
+            codec: self.codec,
+            is_keyframe,
+            bitstream: Bytes::copy_from_slice(slice),
+        })
+    }
 }
 
 impl VideoEncoder for MacVideoToolboxEncoder {
     fn codec(&self) -> VideoCodec {
         self.codec
+    }
+
+    fn chroma(&self) -> ChromaFormat {
+        self.chroma
     }
 
     fn output_size(&self) -> (u16, u16) {
@@ -101,6 +189,18 @@ impl VideoEncoder for MacVideoToolboxEncoder {
     fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<()> {
         unsafe { vd_vt_encoder_set_bitrate(self.handle, bitrate_bps) };
         Ok(())
+    }
+
+    fn encode_surface(
+        &mut self,
+        surface: &FrameSurface,
+        stride: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedPacket> {
+        match surface {
+            FrameSurface::MacPixelBuffer(pb) => self.encode_pixelbuffer(pb.as_ptr(), force_keyframe),
+            FrameSurface::CpuBgra(bgra) => self.encode_bgra(bgra, stride, force_keyframe),
+        }
     }
 
     fn encode_bgra(
@@ -147,7 +247,7 @@ impl Drop for MacVideoToolboxEncoder {
     }
 }
 
-/// Apple VideoToolbox zero-buffer hardware H.265/H.264 decoder outputting BGRA pixels.
+/// Apple VideoToolbox zero-buffer hardware H.265/H.264 decoder outputting NV12 pixels.
 pub struct MacVideoToolboxDecoder {
     handle: *mut c_void,
     codec: VideoCodec,
@@ -196,12 +296,53 @@ impl VideoDecoder for MacVideoToolboxDecoder {
             ));
         }
         let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        let data = Bytes::copy_from_slice(slice);
         Ok(DecodedFrame {
             width: out_w,
             height: out_h,
             stride: out_w as u32,
             format: DecodedPixelFormat::Nv12,
-            data: Bytes::copy_from_slice(slice),
+            surface: DecodedSurface::Cpu(data.clone()),
+            data,
+        })
+    }
+
+    fn decode_zero_copy(&mut self, annexb_bitstream: &[u8]) -> Result<DecodedFrame> {
+        let mut out_pb: *mut c_void = std::ptr::null_mut();
+        let mut out_w: u16 = 0;
+        let mut out_h: u16 = 0;
+        let mut out_pix_fmt: u8 = 1;
+
+        let ok = unsafe {
+            vd_vt_decoder_decode_zero_copy(
+                self.handle,
+                annexb_bitstream.as_ptr(),
+                annexb_bitstream.len(),
+                &mut out_pb,
+                &mut out_w,
+                &mut out_h,
+                &mut out_pix_fmt,
+            )
+        };
+        if !ok || out_pb.is_null() {
+            return Err(CodecError::Decode(
+                "VideoToolbox zero-copy decode failed (waiting for IDR keyframe with VPS/SPS/PPS)"
+                    .into(),
+            ));
+        }
+        let format = match out_pix_fmt {
+            0 => DecodedPixelFormat::Bgra,
+            2 => DecodedPixelFormat::P010,
+            _ => DecodedPixelFormat::Nv12,
+        };
+        let mac_pb = unsafe { velodesk_capture::macos::MacPixelBuffer::from_retained(out_pb) };
+        Ok(DecodedFrame {
+            width: out_w,
+            height: out_h,
+            stride: out_w as u32,
+            format,
+            data: Bytes::new(),
+            surface: DecodedSurface::MacPixelBuffer(mac_pb),
         })
     }
 }

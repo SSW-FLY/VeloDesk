@@ -24,8 +24,11 @@ typedef struct {
     uint16_t height;
 } VdDirtyRect;
 
-typedef void (*VdFrameCallback)(
-    const uint8_t *bgra_data,
+// Zero-copy callback: transfers a `CFRetain`ed `CVPixelBufferRef` directly to Rust/VideoToolbox!
+// `is_nv12`: true for kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, false for 32BGRA.
+typedef void (*VdPixelBufferCallback)(
+    void *retained_pixel_buffer,
+    bool is_nv12,
     uint32_t stride,
     uint16_t width,
     uint16_t height,
@@ -34,6 +37,18 @@ typedef void (*VdFrameCallback)(
     uint32_t dirty_count,
     void *user_ctx
 );
+
+void vd_mac_pixelbuffer_retain(void *pb) {
+    if (pb) {
+        CFRetain((CVPixelBufferRef)pb);
+    }
+}
+
+void vd_mac_pixelbuffer_release(void *pb) {
+    if (pb) {
+        CFRelease((CVPixelBufferRef)pb);
+    }
+}
 
 bool vd_mac_has_screen_permission(void) {
     return CGPreflightScreenCaptureAccess();
@@ -81,7 +96,7 @@ uint32_t vd_mac_enumerate_displays(VdDisplayInfo *out_list, uint32_t max_count) 
 }
 
 @interface VdStreamDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
-@property (nonatomic, assign) VdFrameCallback callback;
+@property (nonatomic, assign) VdPixelBufferCallback callback;
 @property (nonatomic, assign) void *userCtx;
 @end
 
@@ -90,14 +105,20 @@ uint32_t vd_mac_enumerate_displays(VdDisplayInfo *out_list, uint32_t max_count) 
 - (void)stream:(SCStream *)stream
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         ofType:(SCStreamOutputType)type {
+    (void)stream;
     if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sampleBuffer)) {
         return;
     }
 
-    // Check SCFrameStatus: skip idle frames for true zero-idle bitrate savings!
+    VdDirtyRect rects[64];
+    uint32_t dirty_count = 0;
+    float content_scale = 1.0f;
+
+    // 1. Check SCFrameStatus (true zero-idle!) and extract real SCStreamFrameInfoDirtyRects!
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    CFDictionaryRef dict = NULL;
     if (attachments && CFArrayGetCount(attachments) > 0) {
-        CFDictionaryRef dict = CFArrayGetValueAtIndex(attachments, 0);
+        dict = CFArrayGetValueAtIndex(attachments, 0);
         if (dict) {
             CFNumberRef statusNum = CFDictionaryGetValue(dict, (__bridge const void *)SCStreamFrameInfoStatus);
             if (statusNum) {
@@ -107,40 +128,96 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                     return;
                 }
             }
+            CFNumberRef scaleNum = CFDictionaryGetValue(dict, (__bridge const void *)SCStreamFrameInfoContentScale);
+            if (scaleNum) {
+                CFNumberGetValue(scaleNum, kCFNumberFloatType, &content_scale);
+                if (content_scale <= 0.0f) content_scale = 1.0f;
+            }
         }
     }
 
     CVImageBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-    if (!pixelBuffer) {
+    if (!pixelBuffer || !self.callback) {
         return;
     }
 
-    CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-    const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pixelBuffer);
-    size_t stride = CVPixelBufferGetBytesPerRow(pixelBuffer);
     size_t width = CVPixelBufferGetWidth(pixelBuffer);
     size_t height = CVPixelBufferGetHeight(pixelBuffer);
-
-    if (base && width > 0 && height > 0 && self.callback) {
-        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-        uint64_t ts_ms = 0;
-        if (CMTIME_IS_VALID(pts) && pts.timescale > 0) {
-            ts_ms = (uint64_t)(CMTimeGetSeconds(pts) * 1000.0);
-        }
-        VdDirtyRect full_rect = {0, 0, (uint16_t)width, (uint16_t)height};
-        self.callback(
-            base,
-            (uint32_t)stride,
-            (uint16_t)width,
-            (uint16_t)height,
-            ts_ms,
-            &full_rect,
-            1,
-            self.userCtx
-        );
+    if (width == 0 || height == 0) {
+        return;
     }
 
-    CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+    // Parse real dirty rectangles from ScreenCaptureKit so VFR drops cleanly on tiny edits (typing/cursor)!
+    if (dict) {
+        CFArrayRef dirtyArr = CFDictionaryGetValue(dict, (__bridge const void *)SCStreamFrameInfoDirtyRects);
+        if (dirtyArr && CFGetTypeID(dirtyArr) == CFArrayGetTypeID()) {
+            CFIndex cnt = CFArrayGetCount(dirtyArr);
+            for (CFIndex i = 0; i < cnt && dirty_count < 64; i++) {
+                CFDictionaryRef rDict = CFArrayGetValueAtIndex(dirtyArr, i);
+                CGRect r = CGRectZero;
+                if (rDict && CFGetTypeID(rDict) == CFDictionaryGetTypeID() &&
+                    CGRectMakeWithDictionaryRepresentation(rDict, &r)) {
+                    if (r.size.width <= 0.0 || r.size.height <= 0.0) {
+                        continue;
+                    }
+                    double rx = r.origin.x < 0.0 ? 0.0 : r.origin.x;
+                    double ry = r.origin.y < 0.0 ? 0.0 : r.origin.y;
+                    double rw = r.size.width;
+                    double rh = r.size.height;
+                    if (rx >= (double)width || ry >= (double)height) {
+                        continue;
+                    }
+                    if (rx + rw > (double)width) rw = (double)width - rx;
+                    if (ry + rh > (double)height) rh = (double)height - ry;
+                    rects[dirty_count].x = (uint16_t)rx;
+                    rects[dirty_count].y = (uint16_t)ry;
+                    rects[dirty_count].width = (uint16_t)rw;
+                    rects[dirty_count].height = (uint16_t)rh;
+                    dirty_count++;
+                }
+            }
+        }
+    }
+    if (dirty_count == 0) {
+        rects[0].x = 0;
+        rects[0].y = 0;
+        rects[0].width = (uint16_t)width;
+        rects[0].height = (uint16_t)height;
+        dirty_count = 1;
+    }
+
+    OSType pixFmt = CVPixelBufferGetPixelFormatType(pixelBuffer);
+    uint8_t fmt_code = 0; // 0 = BGRA8, 1 = NV12, 2 = P010
+    if (pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+        pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
+        fmt_code = 2;
+    } else if (pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+               pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+        fmt_code = 1;
+    }
+    size_t stride = (fmt_code != 0)
+        ? CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        : CVPixelBufferGetBytesPerRow(pixelBuffer);
+
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    uint64_t ts_ms = 0;
+    if (CMTIME_IS_VALID(pts) && pts.timescale > 0) {
+        ts_ms = (uint64_t)(CMTimeGetSeconds(pts) * 1000.0);
+    }
+
+    // Zero-copy handoff: CFRetain the IOSurface-backed CVPixelBuffer; Rust owns matching CFRelease!
+    CFRetain(pixelBuffer);
+    self.callback(
+        (void *)pixelBuffer,
+        fmt_code,
+        (uint32_t)stride,
+        (uint16_t)width,
+        (uint16_t)height,
+        ts_ms,
+        rects,
+        dirty_count,
+        self.userCtx
+    );
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
@@ -152,6 +229,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 typedef struct {
     SCStream *stream;
+    SCStreamConfiguration *config;
     VdStreamDelegate *delegate;
     dispatch_queue_t queue;
 } VdCaptureHandle;
@@ -160,7 +238,10 @@ void *vd_mac_capture_start(
     uint32_t display_id,
     uint8_t target_fps,
     bool show_cursor,
-    VdFrameCallback callback,
+    uint8_t pixel_format_mode,
+    uint16_t max_width,
+    uint16_t max_height,
+    VdPixelBufferCallback callback,
     void *user_ctx
 ) {
     if (!callback) {
@@ -192,7 +273,7 @@ void *vd_mac_capture_start(
         return NULL;
     }
 
-    // Physical pixel dimensions for crisp Retina capture (avoid blurry logical downscaling).
+    // Physical pixel dimensions for razor-sharp Retina/4K capture.
     CGDisplayModeRef mode = CGDisplayCopyDisplayMode(targetDisplay.displayID);
     size_t width = (size_t)targetDisplay.width;
     size_t height = (size_t)targetDisplay.height;
@@ -206,13 +287,34 @@ void *vd_mac_capture_start(
         CGDisplayModeRelease(mode);
     }
 
+    // Respect optional negotiated ceiling (e.g. cap 6K Retina to 4K on GPU without CPU scaling).
+    if (max_width > 0 && max_height > 0 && (width > max_width || height > max_height)) {
+        double sx = (double)max_width / (double)width;
+        double sy = (double)max_height / (double)height;
+        double s = sx < sy ? sx : sy;
+        width = ((size_t)(width * s)) & ~(size_t)1;
+        height = ((size_t)(height * s)) & ~(size_t)1;
+    }
+    width = (width & ~(size_t)1);
+    height = (height & ~(size_t)1);
+    if (width < 16) width = 16;
+    if (height < 16) height = 16;
+
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay excludingWindows:@[]];
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
     cfg.width = width;
     cfg.height = height;
-    cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+    // Native hardware NV12 / 10-bit P010 / BGRA8 IOSurface skips GPU->CPU readback!
+    if (pixel_format_mode == 2) {
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    } else if (pixel_format_mode == 1) {
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    } else {
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+    }
+    cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
     cfg.showsCursor = show_cursor ? YES : NO;
-    cfg.queueDepth = 2; // Minimal latency
+    cfg.queueDepth = 3; // Headroom for 120Hz ProMotion without stalling display pipeline
     uint8_t fps = target_fps > 0 ? target_fps : 60;
     cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
 
@@ -240,9 +342,37 @@ void *vd_mac_capture_start(
 
     VdCaptureHandle *handle = (VdCaptureHandle *)calloc(1, sizeof(VdCaptureHandle));
     handle->stream = stream;
+    handle->config = cfg;
     handle->delegate = delegate;
     handle->queue = queue;
     return handle;
+}
+
+bool vd_mac_capture_update_config(
+    void *raw_handle,
+    uint16_t width,
+    uint16_t height,
+    uint8_t target_fps
+) {
+    if (!raw_handle) return false;
+    VdCaptureHandle *handle = (VdCaptureHandle *)raw_handle;
+    if (!handle->stream || !handle->config) return false;
+
+    if (width >= 16 && height >= 16) {
+        handle->config.width = (size_t)(width & ~(uint16_t)1);
+        handle->config.height = (size_t)(height & ~(uint16_t)1);
+    }
+    if (target_fps > 0) {
+        handle->config.minimumFrameInterval = CMTimeMake(1, (int32_t)target_fps);
+    }
+
+    __block NSError *updErr = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [handle->stream updateConfiguration:handle->config completionHandler:^(NSError *err) {
+        updErr = err;
+        dispatch_semaphore_signal(sem);
+    }];
+    return dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC)) == 0 && !updErr;
 }
 
 void vd_mac_capture_stop(void *raw_handle) {
@@ -259,6 +389,7 @@ void vd_mac_capture_stop(void *raw_handle) {
         dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
     }
     handle->stream = nil;
+    handle->config = nil;
     handle->delegate = nil;
     handle->queue = nil;
     free(handle);
