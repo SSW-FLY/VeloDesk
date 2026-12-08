@@ -799,6 +799,8 @@ async fn handle_host_udp_session(
                                 };
                                 if let Err(e) = session.send_video_slice(&slice_payload, flags, now_ms) {
                                     warn!(session_id, slice = idx, error = %e, "send_video_slice failed");
+                                    // The picture went out incomplete: restart the chain with an IDR.
+                                    hs_state.idr_generation = hs_state.idr_generation.wrapping_add(1);
                                     break;
                                 }
                             }
@@ -815,6 +817,8 @@ async fn handle_host_udp_session(
                             };
                             if let Err(e) = session.send_video_frame(&payload, flags, now_ms) {
                                 warn!(session_id, error = %e, "send_video_frame failed");
+                                // Later P-frames would reference the unsent frame: force an IDR.
+                                hs_state.idr_generation = hs_state.idr_generation.wrapping_add(1);
                             }
                         }
                     }
@@ -1442,12 +1446,11 @@ fn run_capture_encode_worker(
                         dirty_rects: frame.dirty_rects.clone(),
                         bitstream: encoded.bitstream,
                     };
-                    if msg.is_keyframe {
-                        if encoded_tx.blocking_send(WorkerMsg::Video(msg)).is_err() {
-                            break;
-                        }
-                    } else {
-                        let _ = encoded_tx.try_send(WorkerMsg::Video(msg));
+                    // Never drop an encoded frame here: every later P-frame references it, and the
+                    // viewer could not even detect the gap (frame IDs are assigned at send time).
+                    // Blocking applies back-pressure to capture/encode instead.
+                    if encoded_tx.blocking_send(WorkerMsg::Video(msg)).is_err() {
+                        break;
                     }
                 }
                 Err(e) => {

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use bytes::{Bytes, BytesMut};
 use reed_solomon_simd::{ReedSolomonDecoder, ReedSolomonEncoder};
@@ -368,6 +368,9 @@ struct InFlightFrame {
     completed_stripes: usize,
     recovered_via_fec: bool,
     first_seen_ms: u64,
+    last_packet_ms: u64,
+    /// Completed frames stay as lightweight tombstones (stripe buffers released) so late duplicate
+    /// shards / NACK retransmits can never re-complete and re-deliver the same frame.
     completed: bool,
 }
 
@@ -394,6 +397,7 @@ impl InFlightFrame {
             completed_stripes: 0,
             recovered_via_fec: false,
             first_seen_ms,
+            last_packet_ms: first_seen_ms,
             completed: false,
         }
     }
@@ -425,23 +429,28 @@ impl InFlightFrame {
     }
 }
 
-/// Zero-buffer receiver-side frame reassembler with per-stripe SIMD Reed-Solomon FEC recovery.
-/// Reuses one `ReedSolomonDecoder` workspace across frames to eliminate hot-path allocations.
+/// Receiver-side frame reassembler with per-stripe SIMD Reed-Solomon FEC recovery.
+///
+/// Frames complete independently and may complete out of order: completing frame `N+1` never
+/// discards an incomplete frame `N` (it may still be finished by FEC or a NACK retransmit).
+/// Deciding which completed frames are decodable is the caller's job; the caller advances the
+/// `floor` once frames are delivered or abandoned, and packets below the floor are ignored.
 pub struct FrameReassembler {
     max_wait_ms: u64,
     frames: HashMap<u32, InFlightFrame>,
-    order: VecDeque<u32>,
-    last_completed_frame: Option<u32>,
+    floor: u32,
     rs_decoder: Option<ReedSolomonDecoder>,
 }
 
 impl FrameReassembler {
+    /// Completed-frame tombstones older than this are dropped even if the floor has not passed them.
+    const TOMBSTONE_TTL_MS: u64 = 2_000;
+
     pub fn new(max_wait_ms: u64) -> Self {
         Self {
             max_wait_ms,
             frames: HashMap::with_capacity(16),
-            order: VecDeque::with_capacity(16),
-            last_completed_frame: None,
+            floor: 0,
             rs_decoder: None,
         }
     }
@@ -450,8 +459,42 @@ impl FrameReassembler {
         self.max_wait_ms = max_wait_ms.max(40);
     }
 
+    pub fn max_wait_ms(&self) -> u64 {
+        self.max_wait_ms
+    }
+
+    /// Frames with an ID below `floor` are finished (delivered or abandoned): their state is
+    /// released and any later packet for them is ignored. The floor never moves backwards.
+    pub fn set_floor(&mut self, floor: u32) {
+        if floor <= self.floor {
+            return;
+        }
+        self.floor = floor;
+        self.frames.retain(|&id, _| id >= floor);
+    }
+
+    pub fn floor(&self) -> u32 {
+        self.floor
+    }
+
+    /// True if any packet of `frame_id` has been seen and the frame is still tracked
+    /// (incomplete, or completed and not yet below the floor).
+    pub fn contains(&self, frame_id: u32) -> bool {
+        self.frames.contains_key(&frame_id)
+    }
+
+    /// Header flags of a tracked frame (taken from its first received packet).
+    pub fn frame_flags(&self, frame_id: u32) -> Option<PacketFlags> {
+        self.frames.get(&frame_id).map(|f| f.flags)
+    }
+
+    /// Local time of the most recent packet received for a tracked frame.
+    pub fn last_packet_ms(&self, frame_id: u32) -> Option<u64> {
+        self.frames.get(&frame_id).map(|f| f.last_packet_ms)
+    }
+
     /// Inserts an incoming `VideoData` or `VideoFec` packet.
-    /// Returns `Ok(Some(ReassembledFrame))` immediately once all stripes complete (0ms buffering).
+    /// Returns `Ok(Some(ReassembledFrame))` the moment all stripes complete (0ms buffering).
     pub fn push(&mut self, packet: &WirePacket, now_ms: u64) -> Result<Option<ReassembledFrame>> {
         let h = packet.header;
         if !matches!(h.msg_type, MsgType::VideoData | MsgType::VideoFec) {
@@ -477,15 +520,12 @@ impl FrameReassembler {
             }
         }
 
-        // Ignore stale frames older than already-delivered frame.
-        if let Some(last) = self.last_completed_frame {
-            if h.frame_id <= last {
-                return Ok(None);
-            }
+        // Frames below the floor were already delivered or abandoned by the caller.
+        if h.frame_id < self.floor {
+            return Ok(None);
         }
 
         let entry = self.frames.entry(h.frame_id).or_insert_with(|| {
-            self.order.push_back(h.frame_id);
             InFlightFrame::new(
                 h.flags,
                 h.time_delta_ms,
@@ -503,6 +543,7 @@ impl FrameReassembler {
                 "inconsistent shard geometry within frame".into(),
             ));
         }
+        entry.last_packet_ms = now_ms;
 
         let stripe_idx = if h.msg_type == MsgType::VideoData {
             let idx = h.frag_idx as usize;
@@ -536,8 +577,9 @@ impl FrameReassembler {
                 data,
                 recovered_via_fec: entry.recovered_via_fec,
             };
+            // Keep a tombstone only: release all shard buffers immediately.
             entry.completed = true;
-            self.advance_completed(h.frame_id);
+            entry.stripes = Vec::new();
             return Ok(Some(result));
         }
 
@@ -567,46 +609,35 @@ impl FrameReassembler {
         missing
     }
 
-    /// Evicts incomplete frames that exceeded `max_wait_ms` (zero head-of-line blocking!).
+    /// Evicts incomplete frames that exceeded `max_wait_ms` since their first packet and returns
+    /// their IDs (ascending). Also prunes old completed-frame tombstones.
     pub fn expire_stale(&mut self, now_ms: u64) -> Vec<u32> {
+        let max_wait = self.max_wait_ms;
         let mut dropped = Vec::new();
-        while let Some(&front_id) = self.order.front() {
-            let should_drop = match self.frames.get(&front_id) {
-                None => true,
-                Some(f) if f.completed => true,
-                Some(f) => now_ms.saturating_sub(f.first_seen_ms) >= self.max_wait_ms,
-            };
-            if should_drop {
-                self.order.pop_front();
-                if let Some(f) = self.frames.remove(&front_id) {
-                    if !f.completed {
-                        dropped.push(front_id);
-                    }
-                }
+        self.frames.retain(|&id, f| {
+            let age = now_ms.saturating_sub(f.first_seen_ms);
+            if f.completed {
+                age < Self::TOMBSTONE_TTL_MS
+            } else if age >= max_wait {
+                dropped.push(id);
+                false
             } else {
-                break;
+                true
             }
-        }
+        });
+        dropped.sort_unstable();
         dropped
     }
 
+    /// IDs of tracked frames that are still incomplete, ascending.
     pub fn in_flight_frame_ids(&self) -> Vec<u32> {
-        self.order
+        let mut ids: Vec<u32> = self
+            .frames
             .iter()
-            .copied()
-            .filter(|id| self.frames.get(id).is_some_and(|f| !f.completed))
-            .collect()
-    }
-
-    fn advance_completed(&mut self, frame_id: u32) {
-        self.last_completed_frame = Some(frame_id);
-        while let Some(&front) = self.order.front() {
-            if front <= frame_id {
-                self.order.pop_front();
-                self.frames.remove(&front);
-            } else {
-                break;
-            }
-        }
+            .filter(|(_, f)| !f.completed)
+            .map(|(&id, _)| id)
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 }

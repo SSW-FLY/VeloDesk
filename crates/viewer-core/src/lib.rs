@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -214,6 +215,92 @@ fn local_viewer_capabilities() -> SessionCapabilities {
 }
 
 /// Establishes an end-to-end encrypted, UDP-first VeloDesk viewer session (CPU pixel output).
+/// One compressed frame queued for the decoder thread.
+struct DecodeJob {
+    is_keyframe: bool,
+    frame: VideoFramePayload,
+}
+
+/// Capacity of the network -> decoder queue. Large enough to absorb the burst of held frames
+/// released at once when a NACK retransmit fills a gap (~250ms at 120fps); hardware decoders
+/// drain such a burst far faster than real time.
+const DECODE_QUEUE_DEPTH: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeedResult {
+    Sent,
+    /// Dropped on purpose: waiting for a keyframe after an earlier overflow.
+    Skipped,
+    /// Queue full: this frame was dropped, so a keyframe must be requested.
+    Overflow,
+}
+
+/// Network-side handoff to the decoder thread. A compressed frame is never dropped silently:
+/// once one is dropped, every following frame is held back until a keyframe restarts the chain.
+struct DecodeFeed {
+    tx: SyncSender<DecodeJob>,
+    waiting_for_keyframe: bool,
+}
+
+impl DecodeFeed {
+    fn new(tx: SyncSender<DecodeJob>) -> Self {
+        Self {
+            tx,
+            waiting_for_keyframe: false,
+        }
+    }
+
+    fn push(&mut self, is_keyframe: bool, frame: VideoFramePayload) -> FeedResult {
+        if self.waiting_for_keyframe && !is_keyframe {
+            return FeedResult::Skipped;
+        }
+        match self.tx.try_send(DecodeJob { is_keyframe, frame }) {
+            Ok(()) => {
+                if is_keyframe {
+                    self.waiting_for_keyframe = false;
+                }
+                FeedResult::Sent
+            }
+            Err(TrySendError::Full(_)) => {
+                self.waiting_for_keyframe = true;
+                FeedResult::Overflow
+            }
+            Err(TrySendError::Disconnected(_)) => FeedResult::Skipped,
+        }
+    }
+}
+
+/// Decoder-thread gate: after a decode error (or a fresh decoder) only a keyframe may be decoded,
+/// otherwise the decoder would run on missing references and show corrupted output.
+struct DecoderGate {
+    waiting_for_keyframe: bool,
+}
+
+impl DecoderGate {
+    fn new() -> Self {
+        Self {
+            waiting_for_keyframe: true,
+        }
+    }
+
+    fn admit(&mut self, is_keyframe: bool) -> bool {
+        if is_keyframe {
+            self.waiting_for_keyframe = false;
+            true
+        } else {
+            !self.waiting_for_keyframe
+        }
+    }
+
+    fn on_decode_error(&mut self) {
+        self.waiting_for_keyframe = true;
+    }
+
+    fn on_decoder_recreated(&mut self) {
+        self.waiting_for_keyframe = true;
+    }
+}
+
 pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
     connect_viewer_with_device(params, DecoderDeviceTarget::default(), false).await
 }
@@ -504,16 +591,27 @@ pub async fn connect_viewer_with_device(
 
     // Spawn dedicated OS decoder thread so hardware/software decode NEVER stalls UDP socket receive,
     // NACK generation, or P0 mouse/keyboard forwarding at 4K@60~120fps!
-    let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<VideoFramePayload>(3);
+    let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(DECODE_QUEUE_DEPTH);
     let dec_metrics = Arc::new(DecodeTelemetryAtomic::default());
     let dec_metrics_worker = dec_metrics.clone();
+    // Raised by the decoder thread when it needs a keyframe (decode error / waiting after one).
+    let need_keyframe = Arc::new(AtomicBool::new(false));
+    let need_keyframe_worker = need_keyframe.clone();
 
     let _dec_thread = std::thread::Builder::new()
         .name(format!("velodesk-dec-{session_id}"))
         .spawn(move || {
             let mut decoder: Option<(VideoCodec, ChromaFormat, u16, u16, Box<dyn VideoDecoder>)> =
                 None;
-            while let Ok(frame) = dec_rx.recv() {
+            let mut gate = DecoderGate::new();
+            let mut last_kf_raise: Option<Instant> = None;
+            let raise_keyframe = |last: &mut Option<Instant>| {
+                if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+                    *last = Some(Instant::now());
+                    need_keyframe_worker.store(true, Ordering::Release);
+                }
+            };
+            while let Ok(DecodeJob { is_keyframe, frame }) = dec_rx.recv() {
                 // Rebuild decoder cleanly on codec, chroma/bit-depth, OR dynamic resolution (DRS) changes!
                 let need_dec = decoder.as_ref().is_none_or(|(c, ch, w, h, _)| {
                     *c != frame.codec
@@ -539,6 +637,7 @@ pub async fn connect_viewer_with_device(
                             );
                             decoder =
                                 Some((frame.codec, frame.chroma, frame.width, frame.height, d));
+                            gate.on_decoder_recreated();
                             dec_metrics_worker
                                 .codec_wire
                                 .store(frame.codec as u8, Ordering::Relaxed);
@@ -551,6 +650,11 @@ pub async fn connect_viewer_with_device(
                             continue;
                         }
                     }
+                }
+                if !gate.admit(is_keyframe) {
+                    // References are missing: decoding this P-frame would only produce garbage.
+                    raise_keyframe(&mut last_kf_raise);
+                    continue;
                 }
                 if let Some((_, _, _, _, dec)) = &mut decoder {
                     let dec_res = if zero_copy_gpu {
@@ -575,7 +679,10 @@ pub async fn connect_viewer_with_device(
                             let _ = frame_tx.try_send(decoded);
                         }
                         Err(e) => {
-                            warn!(error = %e, "decoder waiting for next IDR");
+                            warn!(error = %e, "decode failed; requesting keyframe");
+                            gate.on_decode_error();
+                            last_kf_raise = None;
+                            raise_keyframe(&mut last_kf_raise);
                         }
                     }
                 }
@@ -592,6 +699,7 @@ pub async fn connect_viewer_with_device(
         let mut fps_bytes = 0u64;
         let mut last_hud = Instant::now();
         let mut buf = [0u8; 2048];
+        let mut feed = DecodeFeed::new(dec_tx);
 
         // Announce Viewer hardware/display capabilities + probe LAN MTU immediately.
         let _ = session.send_display_config(&DisplayConfigMsg::Capabilities(viewer_caps), 0);
@@ -696,7 +804,7 @@ pub async fn connect_viewer_with_device(
                             &mut buf[..n],
                             now_ms,
                             &mut session,
-                            &dec_tx,
+                            &mut feed,
                             &cursor_tx,
                             &displays_tx,
                             &mut clipboard,
@@ -712,7 +820,7 @@ pub async fn connect_viewer_with_device(
                                         &mut buf[..m],
                                         ts,
                                         &mut session,
-                                        &dec_tx,
+                                        &mut feed,
                                         &cursor_tx,
                                         &displays_tx,
                                         &mut clipboard,
@@ -735,7 +843,21 @@ pub async fn connect_viewer_with_device(
                 }
                 _ = tick.tick() => {
                     let now_ms = start.elapsed().as_millis() as u64;
-                    let _ = session.tick(now_ms);
+                    if need_keyframe.swap(false, Ordering::AcqRel) {
+                        let _ = session.request_keyframe(now_ms);
+                    }
+                    if let Ok(events) = session.tick(now_ms) {
+                        dispatch_viewer_events(
+                            events,
+                            now_ms,
+                            &mut session,
+                            &mut feed,
+                            &cursor_tx,
+                            &displays_tx,
+                            &mut clipboard,
+                            session_id,
+                        );
+                    }
 
                     if last_clipboard_poll.elapsed() >= Duration::from_millis(120) {
                         last_clipboard_poll = Instant::now();
@@ -790,8 +912,8 @@ pub async fn connect_viewer_with_device(
                 }
             }
         }
-        // Dropping `dec_tx` cleanly terminates the dedicated OS decoder thread.
-        drop(dec_tx);
+        // Dropping the feed (and its `dec_tx`) cleanly terminates the dedicated OS decoder thread.
+        drop(feed);
     });
 
     Ok(ViewerHandle {
@@ -811,56 +933,129 @@ fn handle_viewer_datagram(
     buf: &mut [u8],
     now_ms: u64,
     session: &mut VeloSession,
-    dec_tx: &std::sync::mpsc::SyncSender<VideoFramePayload>,
+    feed: &mut DecodeFeed,
     cursor_tx: &mpsc::Sender<CursorUpdate>,
     displays_tx: &watch::Sender<RemoteDisplayState>,
     clipboard: &mut ClipboardSync,
     session_id: u32,
 ) {
     if let Ok(events) = session.on_datagram_in_place(buf, now_ms) {
-        for ev in events {
-            match ev {
-                SessionEvent::VideoFrame { frame, .. } => {
-                    let _ = dec_tx.try_send(frame);
+        dispatch_viewer_events(
+            events,
+            now_ms,
+            session,
+            feed,
+            cursor_tx,
+            displays_tx,
+            clipboard,
+            session_id,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_viewer_events(
+    events: Vec<SessionEvent>,
+    now_ms: u64,
+    session: &mut VeloSession,
+    feed: &mut DecodeFeed,
+    cursor_tx: &mpsc::Sender<CursorUpdate>,
+    displays_tx: &watch::Sender<RemoteDisplayState>,
+    clipboard: &mut ClipboardSync,
+    session_id: u32,
+) {
+    for ev in events {
+        match ev {
+            SessionEvent::VideoFrame { frame, flags, .. } => {
+                let result = feed.push(flags.is_keyframe(), frame);
+                if result == FeedResult::Overflow {
+                    warn!(session_id, "decoder queue full; dropping until next keyframe");
+                    let _ = session.request_keyframe(now_ms);
                 }
-                SessionEvent::Cursor(cursor) => {
-                    let _ = cursor_tx.try_send(cursor);
-                }
-                SessionEvent::DisplayConfig(DisplayConfigMsg::DisplayList {
+            }
+            SessionEvent::Cursor(cursor) => {
+                let _ = cursor_tx.try_send(cursor);
+            }
+            SessionEvent::DisplayConfig(DisplayConfigMsg::DisplayList {
+                active_display_id,
+                displays,
+            }) => {
+                info!(
+                    session_id,
+                    active_display_id,
+                    count = displays.len(),
+                    "received remote host display list"
+                );
+                let _ = displays_tx.send(RemoteDisplayState {
                     active_display_id,
                     displays,
-                }) => {
-                    info!(
-                        session_id,
-                        active_display_id,
-                        count = displays.len(),
-                        "received remote host display list"
-                    );
-                    let _ = displays_tx.send(RemoteDisplayState {
-                        active_display_id,
-                        displays,
-                    });
-                }
-                SessionEvent::Clipboard(clip) => match clip.decode_utf8_text() {
-                    Ok(Some(text)) => {
-                        if clipboard.apply_remote_text(&text) {
-                            info!(session_id, bytes = text.len(), "applied remote clipboard text on viewer");
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => warn!(session_id, error = %e, "failed to decode remote clipboard"),
-                },
-                SessionEvent::MtuUpdated(mtu) => {
-                    info!(session_id, mtu, "PMTUD upgraded viewer session MTU");
-                }
-                _ => {}
+                });
             }
+            SessionEvent::Clipboard(clip) => match clip.decode_utf8_text() {
+                Ok(Some(text)) => {
+                    if clipboard.apply_remote_text(&text) {
+                        info!(session_id, bytes = text.len(), "applied remote clipboard text on viewer");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warn!(session_id, error = %e, "failed to decode remote clipboard"),
+            },
+            SessionEvent::MtuUpdated(mtu) => {
+                info!(session_id, mtu, "PMTUD upgraded viewer session MTU");
+            }
+            _ => {}
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{DecodeFeed, DecodeJob, DecoderGate, FeedResult};
+
+    fn job_frame(tag: u8) -> velodesk_protocol::VideoFramePayload {
+        velodesk_protocol::VideoFramePayload {
+            codec: velodesk_protocol::VideoCodec::H265,
+            chroma: velodesk_protocol::ChromaFormat::Yuv420,
+            width: 64,
+            height: 64,
+            ltr_mark_id: 0,
+            ltr_ref_id: 0,
+            dirty_rects: vec![],
+            bitstream: bytes::Bytes::from(vec![tag]),
+        }
+    }
+
+    #[test]
+    fn decode_feed_never_leaves_a_silent_reference_gap() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DecodeJob>(1);
+        let mut feed = DecodeFeed::new(tx);
+        assert_eq!(feed.push(true, job_frame(1)), FeedResult::Sent);
+        // Queue full: the frame is dropped, which must be reported so a keyframe gets requested.
+        assert_eq!(feed.push(false, job_frame(2)), FeedResult::Overflow);
+        assert_eq!(rx.recv().unwrap().frame.bitstream[0], 1);
+        // Frames after the dropped one reference it: hold them back until a keyframe.
+        assert_eq!(feed.push(false, job_frame(3)), FeedResult::Skipped);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(feed.push(true, job_frame(4)), FeedResult::Sent);
+        assert!(rx.recv().unwrap().is_keyframe);
+        assert_eq!(feed.push(false, job_frame(5)), FeedResult::Sent);
+        assert_eq!(rx.recv().unwrap().frame.bitstream[0], 5);
+    }
+
+    #[test]
+    fn decoder_gate_waits_for_keyframe_after_start_and_after_errors() {
+        let mut gate = DecoderGate::new();
+        assert!(!gate.admit(false), "a fresh decoder cannot start from a P-frame");
+        assert!(gate.admit(true));
+        assert!(gate.admit(false));
+        gate.on_decode_error();
+        assert!(!gate.admit(false), "after an error P-frames lack valid references");
+        assert!(gate.admit(true));
+        assert!(gate.admit(false));
+        gate.on_decoder_recreated();
+        assert!(!gate.admit(false));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn full_pipeline_apple_videotoolbox_over_encrypted_lossy_udp_session() {

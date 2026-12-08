@@ -444,4 +444,44 @@ mod tests {
         let rejoined: Vec<u8> = slices.iter().flat_map(|s| s.iter().copied()).collect();
         assert_eq!(rejoined, hevc_multi);
     }
+
+    #[test]
+    fn reassembler_keeps_older_incomplete_frame_when_newer_frame_completes() {
+        let f1: Vec<u8> = (0..9_000).map(|i| (i % 253) as u8).collect();
+        let f2: Vec<u8> = (0..9_000).map(|i| (i % 241) as u8).collect();
+        let p1 = fragment_frame(1, 1, PacketFlags::NONE, 0, &f1, 0.0).unwrap();
+        let p2 = fragment_frame(1, 2, PacketFlags::NONE, 8, &f2, 0.0).unwrap();
+
+        let mut r = FrameReassembler::new(100);
+        for pkt in p1.iter().skip(1) {
+            assert!(r.push(pkt, 1).unwrap().is_none());
+        }
+        let mut done2 = None;
+        for pkt in &p2 {
+            if let Some(f) = r.push(pkt, 9).unwrap() {
+                done2 = Some(f);
+            }
+        }
+        assert_eq!(done2.unwrap().frame_id, 2);
+
+        // Frame 1 is still tracked: its missing shard is NACKable and completes it when it arrives.
+        assert_eq!(r.in_flight_frame_ids(), vec![1]);
+        assert_eq!(r.missing_shards(1), vec![0]);
+        let late = r.push(&p1[0], 30).unwrap().expect("late shard must complete frame 1");
+        assert_eq!(late.frame_id, 1);
+        assert_eq!(late.data.as_ref(), f1.as_slice());
+
+        // Completed frames never complete twice, and nothing is reported stale.
+        assert!(r.push(&p1[0], 31).unwrap().is_none());
+        assert!(r.push(&p2[0], 31).unwrap().is_none());
+        assert!(r.expire_stale(500).is_empty());
+
+        // Below the floor everything is ignored.
+        r.set_floor(3);
+        assert!(!r.contains(1) && !r.contains(2));
+        let p_old = fragment_frame(1, 2, PacketFlags::NONE, 8, &f2, 0.0).unwrap();
+        for pkt in &p_old {
+            assert!(r.push(pkt, 40).unwrap().is_none());
+        }
+    }
 }

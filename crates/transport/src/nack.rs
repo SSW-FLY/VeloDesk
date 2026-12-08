@@ -3,35 +3,71 @@ use std::collections::{HashMap, VecDeque};
 use bytes::Bytes;
 use velodesk_protocol::NackPacket;
 
-/// Sender-side 200ms ring cache storing **already-sealed** encrypted video/FEC datagrams.
-/// Retransmitting cached ciphertext costs zero CPU and guarantees zero ChaCha20 nonce reuse.
+/// Sender-side ring cache storing **already-sealed** encrypted `VideoData` shards per frame.
+/// Retransmitting cached ciphertext costs zero CPU and guarantees zero AEAD nonce reuse.
+///
+/// Only data shards are cached: receivers NACK data shard indices, never FEC parity (whose
+/// encoded `frag_idx` space overlaps data indices and previously overwrote cached data shards).
 pub struct RetransmitCache {
     ttl_ms: u64,
-    entries: HashMap<(u32, u16), Bytes>,
-    expiry_order: VecDeque<(u64, u32, u16)>,
+    frames: HashMap<u32, CachedFrame>,
+    expiry_order: VecDeque<(u64, u32)>,
+}
+
+struct CachedFrame {
+    data: Vec<Option<Bytes>>,
 }
 
 impl RetransmitCache {
+    /// Upper bound of data shards re-sent for a whole-frame NACK (a frame the receiver never saw).
+    /// Larger frames are left to keyframe recovery instead of flooding the P0 queue.
+    pub const MAX_WHOLE_FRAME_SHARDS: usize = 64;
+
     pub fn new(ttl_ms: u64) -> Self {
         Self {
             ttl_ms,
-            entries: HashMap::with_capacity(4096),
-            expiry_order: VecDeque::with_capacity(4096),
+            frames: HashMap::with_capacity(256),
+            expiry_order: VecDeque::with_capacity(256),
         }
     }
 
-    pub fn insert(&mut self, frame_id: u32, frag_idx: u16, sealed: Bytes, now_ms: u64) {
+    /// Caches one sealed `VideoData` shard `frag_idx` of a frame made of `data_shards` shards.
+    pub fn insert_data_shard(
+        &mut self,
+        frame_id: u32,
+        frag_idx: u16,
+        data_shards: u16,
+        sealed: Bytes,
+        now_ms: u64,
+    ) {
         self.evict_expired(now_ms);
-        self.entries.insert((frame_id, frag_idx), sealed);
-        self.expiry_order.push_back((now_ms, frame_id, frag_idx));
+        let entry = self.frames.entry(frame_id).or_insert_with(|| {
+            self.expiry_order.push_back((now_ms, frame_id));
+            CachedFrame {
+                data: vec![None; data_shards as usize],
+            }
+        });
+        if let Some(slot) = entry.data.get_mut(frag_idx as usize) {
+            *slot = Some(sealed);
+        }
     }
 
     /// Looks up all still-cached encrypted shards requested by a receiver NACK.
+    /// An empty `missing_indices` list asks for the whole frame (the receiver saw none of it).
     pub fn lookup_nack(&mut self, nack: &NackPacket, now_ms: u64) -> Vec<Bytes> {
         self.evict_expired(now_ms);
+        let Some(frame) = self.frames.get(&nack.frame_id) else {
+            return Vec::new();
+        };
+        if nack.missing_indices.is_empty() {
+            if frame.data.len() > Self::MAX_WHOLE_FRAME_SHARDS {
+                return Vec::new();
+            }
+            return frame.data.iter().flatten().cloned().collect();
+        }
         let mut found = Vec::with_capacity(nack.missing_indices.len());
         for &idx in &nack.missing_indices {
-            if let Some(pkt) = self.entries.get(&(nack.frame_id, idx)) {
+            if let Some(Some(pkt)) = frame.data.get(idx as usize) {
                 found.push(pkt.clone());
             }
         }
@@ -39,22 +75,23 @@ impl RetransmitCache {
     }
 
     pub fn evict_expired(&mut self, now_ms: u64) {
-        while let Some(&(ts, frame_id, frag_idx)) = self.expiry_order.front() {
+        while let Some(&(ts, frame_id)) = self.expiry_order.front() {
             if now_ms.saturating_sub(ts) > self.ttl_ms {
                 self.expiry_order.pop_front();
-                self.entries.remove(&(frame_id, frag_idx));
+                self.frames.remove(&frame_id);
             } else {
                 break;
             }
         }
     }
 
+    /// Number of cached frames.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.frames.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.frames.is_empty()
     }
 }
 

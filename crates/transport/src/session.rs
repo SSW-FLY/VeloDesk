@@ -3,16 +3,17 @@ use std::collections::HashMap;
 use bytes::{Bytes, BytesMut};
 use velodesk_protocol::{
     fragment_frame_with_mtu, CipherSuite, ClipboardAckPacket, ClipboardPayload, CursorUpdate,
-    DisplayConfigMsg, FeedbackPacket, FrameReassembler, InputEvent, KeepalivePacket, KeyframeReq,
-    MsgType, MtuProbePacket, NackPacket, PacketFlags, PacketHeader, ProtocolError,
-    ReassembledFrame, SessionCrypto, VideoFramePayload, VideoSlicePayload, WirePacket,
-    AEAD_TAG_LEN, DEFAULT_UDP_PACKET_LEN, HEADER_LEN, MAX_UDP_PACKET_LEN,
+    DisplayConfigMsg, FeedbackPacket, InputEvent, KeepalivePacket, KeyframeReq, MsgType,
+    MtuProbePacket, NackPacket, PacketFlags, PacketHeader, ProtocolError, SessionCrypto,
+    VideoFramePayload, VideoSlicePayload, WirePacket, AEAD_TAG_LEN, DEFAULT_UDP_PACKET_LEN,
+    HEADER_LEN, MAX_UDP_PACKET_LEN,
 };
 
 use crate::abr::{AbrConfig, AbrController};
 use crate::error::Result;
 use crate::nack::{LossTracker, RetransmitCache};
 use crate::scheduler::{OutboundItem, Priority, PriorityScheduler};
+use crate::video_rx::{DeliveredFrame, VideoReceiver};
 
 const MAX_CLIPBOARD_CHUNK_LEN: usize = 1024;
 const MAX_CLIPBOARD_CHUNKS: usize = 2048;
@@ -53,22 +54,13 @@ pub enum SessionEvent {
     DisplayConfig(DisplayConfigMsg),
     /// Path MTU Discovery verified a larger non-fragmented UDP datagram size (e.g. 1440B on LAN).
     MtuUpdated(usize),
-    /// Receiver dropped an unrecoverable frame (> 80ms) and asks sender for LTR delta or IDR recovery.
+    /// Receiver lost a frame it could not recover in time (or its decoder failed) and asks the
+    /// sender for a keyframe (or LTR-based recovery frame).
     KeyframeRequested(KeyframeReq),
     /// Periodic congestion telemetry received from peer (already fed into `AbrController`).
     FeedbackReceived(FeedbackPacket),
     /// RTT measurement refreshed from Keepalive Pong.
     RttUpdated(u16),
-}
-
-struct PendingSlicePicture {
-    slice_count: usize,
-    slices: Vec<Option<Bytes>>,
-    received: usize,
-    meta: VideoFramePayload,
-    flags: PacketFlags,
-    recovered_via_fec: bool,
-    first_seen_ms: u64,
 }
 
 /// Session-level counters for live UI HUD & stress testing.
@@ -79,7 +71,11 @@ pub struct SessionStats {
     pub video_slices_sent: u64,
     pub video_slices_received: u64,
     pub video_frames_fec_recovered: u64,
+    /// Frames declared lost (missed the reassembly deadline or never arrived) while in sync.
     pub video_frames_dropped_timeout: u64,
+    /// Complete frames thrown away because a frame they reference was lost.
+    pub video_frames_discarded: u64,
+    pub keyframe_requests_sent: u64,
     pub nack_packets_sent: u64,
     pub nack_retransmits_sent: u64,
     pub input_events_sent: u64,
@@ -94,7 +90,7 @@ pub struct VeloSession {
     crypto: SessionCrypto,
     scheduler: PriorityScheduler,
     retransmit_cache: RetransmitCache,
-    reassembler: FrameReassembler,
+    video_rx: VideoReceiver,
     loss_tracker: LossTracker,
     abr: AbrController,
     next_video_frame_id: u32,
@@ -105,7 +101,7 @@ pub struct VeloSession {
     video_mtu: usize,
     outbound_clipboard: Option<OutboundClipboard>,
     inbound_clipboard: Option<InboundClipboard>,
-    pending_slices: HashMap<u32, PendingSlicePicture>,
+    last_keyframe_req_ms: Option<u64>,
     last_completed_clipboard_id: u32,
     last_feedback_sent_ms: u64,
     last_keepalive_sent_ms: u64,
@@ -118,7 +114,7 @@ impl VeloSession {
             crypto,
             scheduler: PriorityScheduler::default(),
             retransmit_cache: RetransmitCache::new(350),
-            reassembler: FrameReassembler::new(100),
+            video_rx: VideoReceiver::new(100),
             loss_tracker: LossTracker::new(),
             abr: AbrController::new(abr_cfg),
             next_video_frame_id: 1,
@@ -129,7 +125,7 @@ impl VeloSession {
             video_mtu: DEFAULT_UDP_PACKET_LEN,
             outbound_clipboard: None,
             inbound_clipboard: None,
-            pending_slices: HashMap::with_capacity(8),
+            last_keyframe_req_ms: None,
             last_completed_clipboard_id: 0,
             last_feedback_sent_ms: 0,
             last_keepalive_sent_ms: 0,
@@ -225,10 +221,16 @@ impl VeloSession {
 
         let is_kf = flags.is_keyframe();
         for pkt in shards {
-            let frag_idx = pkt.header.frag_idx;
             let sealed = self.crypto.seal(&pkt)?;
-            self.retransmit_cache
-                .insert(frame_id, frag_idx, sealed.clone(), now_ms);
+            if pkt.header.msg_type == MsgType::VideoData {
+                self.retransmit_cache.insert_data_shard(
+                    frame_id,
+                    pkt.header.frag_idx,
+                    pkt.header.frag_cnt,
+                    sealed.clone(),
+                    now_ms,
+                );
+            }
             self.scheduler.push_p1_video(frame_id, is_kf, sealed);
         }
         self.stats.video_slices_sent += 1;
@@ -265,10 +267,16 @@ impl VeloSession {
 
         let is_kf = flags.is_keyframe();
         for pkt in shards {
-            let frag_idx = pkt.header.frag_idx;
             let sealed = self.crypto.seal(&pkt)?;
-            self.retransmit_cache
-                .insert(frame_id, frag_idx, sealed.clone(), now_ms);
+            if pkt.header.msg_type == MsgType::VideoData {
+                self.retransmit_cache.insert_data_shard(
+                    frame_id,
+                    pkt.header.frag_idx,
+                    pkt.header.frag_cnt,
+                    sealed.clone(),
+                    now_ms,
+                );
+            }
             self.scheduler.push_p1_video(frame_id, is_kf, sealed);
         }
         self.stats.video_frames_sent += 1;
@@ -392,98 +400,9 @@ impl VeloSession {
             MsgType::VideoData | MsgType::VideoFec => {
                 self.loss_tracker
                     .record_received_packet(raw_len, h.time_delta_ms, now_ms);
-                if let Some(ReassembledFrame {
-                    frame_id,
-                    flags,
-                    data,
-                    recovered_via_fec,
-                    ..
-                }) = self.reassembler.push(&pkt, now_ms)?
-                {
-                    if flags.has(PacketFlags::SLICE_MODE) {
-                        let slice = VideoSlicePayload::decode(data)?;
-                        self.stats.video_slices_received += 1;
-                        let pic_id = slice.picture_id;
-                        let sc = slice.slice_count as usize;
-                        let sidx = slice.slice_idx as usize;
-
-                        // Evict stale incomplete slice pictures (>140ms) to keep latency & memory tight.
-                        self.pending_slices
-                            .retain(|_, p| now_ms.saturating_sub(p.first_seen_ms) <= 140);
-
-                        let entry = self.pending_slices.entry(pic_id).or_insert_with(|| {
-                            PendingSlicePicture {
-                                slice_count: sc,
-                                slices: vec![None; sc],
-                                received: 0,
-                                meta: VideoFramePayload {
-                                    bitstream: Bytes::new(),
-                                    ..slice.frame.clone()
-                                },
-                                flags,
-                                recovered_via_fec,
-                                first_seen_ms: now_ms,
-                            }
-                        });
-                        if sidx < entry.slice_count && entry.slices[sidx].is_none() {
-                            entry.slices[sidx] = Some(slice.frame.bitstream);
-                            entry.received += 1;
-                            entry.recovered_via_fec |= recovered_via_fec;
-                            if sidx == 0 {
-                                entry.meta.dirty_rects = slice.frame.dirty_rects;
-                                entry.meta.ltr_mark_id = slice.frame.ltr_mark_id;
-                                entry.meta.ltr_ref_id = slice.frame.ltr_ref_id;
-                            }
-                        }
-
-                        if entry.received == entry.slice_count {
-                            if let Some(done) = self.pending_slices.remove(&pic_id) {
-                                let total_len: usize = done
-                                    .slices
-                                    .iter()
-                                    .flatten()
-                                    .map(|b| b.len())
-                                    .sum();
-                                let mut combined = BytesMut::with_capacity(total_len);
-                                for part in done.slices.into_iter().flatten() {
-                                    combined.extend_from_slice(&part);
-                                }
-                                let mut vf = done.meta;
-                                vf.bitstream = combined.freeze();
-                                self.stats.video_frames_received += 1;
-                                if done.recovered_via_fec {
-                                    self.stats.video_frames_fec_recovered += 1;
-                                }
-                                self.loss_tracker.last_acked_frame_id = frame_id;
-                                if vf.ltr_mark_id != 0 {
-                                    self.loss_tracker.confirmed_ltr_id = vf.ltr_mark_id;
-                                }
-                                events.push(SessionEvent::VideoFrame {
-                                    frame_id,
-                                    flags: done.flags,
-                                    recovered_via_fec: done.recovered_via_fec,
-                                    frame: vf,
-                                });
-                            }
-                        }
-                    } else {
-                        let vf = VideoFramePayload::decode(data)?;
-                        self.stats.video_frames_received += 1;
-                        if recovered_via_fec {
-                            self.stats.video_frames_fec_recovered += 1;
-                        }
-                        self.loss_tracker.last_acked_frame_id = frame_id;
-                        if vf.ltr_mark_id != 0 {
-                            self.loss_tracker.confirmed_ltr_id = vf.ltr_mark_id;
-                        }
-                        events.push(SessionEvent::VideoFrame {
-                            frame_id,
-                            flags,
-                            recovered_via_fec,
-                            frame: vf,
-                        });
-                    }
-                }
+                let delivered = self.video_rx.on_packet(&pkt, now_ms)?;
+                self.emit_video(delivered, &mut events);
+                self.flush_video_rx_state(now_ms)?;
             }
             MsgType::InputEvent => {
                 let ev = InputEvent::decode(&pkt.payload)?;
@@ -659,7 +578,7 @@ impl VeloSession {
                     self.loss_tracker.update_rtt(rtt);
                     // Adapt frame reassembly deadline to real RTT so NACK retransmits arrive in time on Relay!
                     let adaptive_wait = ((self.loss_tracker.rtt_ms as u64) * 5).clamp(100, 260);
-                    self.reassembler.set_max_wait_ms(adaptive_wait);
+                    self.video_rx.set_max_wait_ms(adaptive_wait);
                     events.push(SessionEvent::RttUpdated(self.loss_tracker.rtt_ms));
                 } else {
                     let pong = KeepalivePacket {
@@ -678,47 +597,44 @@ impl VeloSession {
     }
 
     /// Periodic maintenance tick (call every ~10ms):
-    /// 1. Expires incomplete video frames > 80ms and emits lightweight LTR recovery request;
-    /// 2. Emits RTT-paced selective NACKs for incomplete frames with missing shards;
+    /// 1. Declares frames lost once they miss the reassembly deadline (or never arrive), drops the
+    ///    frames depending on them and requests a keyframe (retried until one is delivered);
+    /// 2. Emits RTT-paced selective NACKs (whole-frame NACKs for frames never seen);
     /// 3. Emits periodic 50ms congestion Feedback packets;
     /// 4. Emits 15s NAT Keepalive probes.
-    pub fn tick(&mut self, now_ms: u64) -> Result<()> {
+    ///
+    /// Frames that become decodable during the tick (a keyframe queued behind a lost frame) are
+    /// returned as `SessionEvent::VideoFrame`.
+    pub fn tick(&mut self, now_ms: u64) -> Result<Vec<SessionEvent>> {
         self.retransmit_cache.evict_expired(now_ms);
+        let mut events = Vec::new();
 
-        // 1. Zero head-of-line blocking: drop timed-out incomplete frames & request LTR delta recovery.
-        let dropped = self.reassembler.expire_stale(now_ms);
-        if !dropped.is_empty() {
-            self.stats.video_frames_dropped_timeout += dropped.len() as u64;
-            self.loss_tracker
-                .record_missing_shards((dropped.len() * 4) as u32, now_ms);
-            let req = KeyframeReq {
-                preferred_ltr_id: self.loss_tracker.confirmed_ltr_id,
-            };
-            let sealed =
-                self.seal_control(MsgType::KeyframeReq, PacketFlags::NONE, req.encode(), now_ms)?;
-            self.scheduler.push_p0_sealed(sealed);
+        // 1. Zero head-of-line blocking: give up on frames past the deadline and resync on a keyframe.
+        let delivered = self.video_rx.poll(now_ms);
+        self.emit_video(delivered, &mut events);
+        self.flush_video_rx_state(now_ms)?;
+        if let Some(since) = self.video_rx.awaiting_keyframe_since() {
+            let retry_ms = ((self.loss_tracker.rtt_ms as u64) * 3).max(400);
+            let last = self.last_keyframe_req_ms.unwrap_or(0).max(since);
+            if now_ms.saturating_sub(last) >= retry_ms {
+                self.send_keyframe_req(now_ms)?;
+            }
         }
 
-        // 2. Selective NACK for in-flight incomplete frames (chunked <= 512 indices/packet so giant 4K NACKs stay MTU-safe).
-        for frame_id in self.reassembler.in_flight_frame_ids() {
-            let missing = self.reassembler.missing_shards(frame_id);
-            if !missing.is_empty() && self.loss_tracker.should_send_nack(frame_id, now_ms) {
-                self.loss_tracker
-                    .record_missing_shards(missing.len() as u32, now_ms);
-                for chunk in missing.chunks(512) {
-                    let nack = NackPacket {
-                        frame_id,
-                        missing_indices: chunk.to_vec(),
-                    };
-                    let sealed = self.seal_control(
-                        MsgType::Nack,
-                        PacketFlags::NONE,
-                        nack.encode(),
-                        now_ms,
-                    )?;
-                    self.scheduler.push_p0_sealed(sealed);
-                    self.stats.nack_packets_sent += 1;
-                }
+        // 2. Selective NACK (chunked <= 512 indices/packet so giant 4K NACKs stay MTU-safe).
+        for (frame_id, missing) in self.video_rx.nack_candidates(now_ms) {
+            if !self.loss_tracker.should_send_nack(frame_id, now_ms) {
+                continue;
+            }
+            if missing.is_empty() {
+                // Whole-frame request: not a single packet of this frame arrived.
+                self.push_nack(frame_id, Vec::new(), now_ms)?;
+                continue;
+            }
+            self.loss_tracker
+                .record_missing_shards(missing.len() as u32, now_ms);
+            for chunk in missing.chunks(512) {
+                self.push_nack(frame_id, chunk.to_vec(), now_ms)?;
             }
         }
 
@@ -807,6 +723,79 @@ impl VeloSession {
             }
         }
 
+        Ok(events)
+    }
+
+    /// Asks the sender for a keyframe and drops every frame until one arrives. Call this when the
+    /// local decoder failed or a compressed frame could not be handed to it.
+    pub fn request_keyframe(&mut self, now_ms: u64) -> Result<()> {
+        self.video_rx.force_resync(now_ms);
+        let _ = self.video_rx.take_loss_pending();
+        self.stats.video_frames_discarded = self.video_rx.counters.frames_discarded;
+        let recently = self
+            .last_keyframe_req_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < 100);
+        if !recently {
+            self.send_keyframe_req(now_ms)?;
+        }
+        Ok(())
+    }
+
+    fn emit_video(&mut self, delivered: Vec<DeliveredFrame>, events: &mut Vec<SessionEvent>) {
+        for d in delivered {
+            self.stats.video_frames_received += 1;
+            if d.flags.has(PacketFlags::SLICE_MODE) {
+                self.stats.video_slices_received += d.slice_count as u64;
+            }
+            if d.recovered_via_fec {
+                self.stats.video_frames_fec_recovered += 1;
+            }
+            self.loss_tracker.last_acked_frame_id = d.frame_id;
+            if d.frame.ltr_mark_id != 0 {
+                self.loss_tracker.confirmed_ltr_id = d.frame.ltr_mark_id;
+            }
+            events.push(SessionEvent::VideoFrame {
+                frame_id: d.frame_id,
+                flags: d.flags,
+                recovered_via_fec: d.recovered_via_fec,
+                frame: d.frame,
+            });
+        }
+    }
+
+    /// Syncs receiver counters into stats and sends a keyframe request right away if the decode
+    /// chain just broke.
+    fn flush_video_rx_state(&mut self, now_ms: u64) -> Result<()> {
+        self.stats.video_frames_dropped_timeout = self.video_rx.counters.frames_lost;
+        self.stats.video_frames_discarded = self.video_rx.counters.frames_discarded;
+        if self.video_rx.take_loss_pending() {
+            // Feed the unrecovered loss into the congestion signal (FEC / bitrate adaptation).
+            self.loss_tracker.record_missing_shards(4, now_ms);
+            self.send_keyframe_req(now_ms)?;
+        }
+        Ok(())
+    }
+
+    fn send_keyframe_req(&mut self, now_ms: u64) -> Result<()> {
+        let req = KeyframeReq {
+            preferred_ltr_id: self.loss_tracker.confirmed_ltr_id,
+        };
+        let sealed =
+            self.seal_control(MsgType::KeyframeReq, PacketFlags::NONE, req.encode(), now_ms)?;
+        self.scheduler.push_p0_sealed(sealed);
+        self.last_keyframe_req_ms = Some(now_ms);
+        self.stats.keyframe_requests_sent += 1;
+        Ok(())
+    }
+
+    fn push_nack(&mut self, frame_id: u32, missing_indices: Vec<u16>, now_ms: u64) -> Result<()> {
+        let nack = NackPacket {
+            frame_id,
+            missing_indices,
+        };
+        let sealed = self.seal_control(MsgType::Nack, PacketFlags::NONE, nack.encode(), now_ms)?;
+        self.scheduler.push_p0_sealed(sealed);
+        self.stats.nack_packets_sent += 1;
         Ok(())
     }
 

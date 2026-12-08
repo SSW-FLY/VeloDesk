@@ -5,6 +5,10 @@ pub mod nat;
 pub mod scheduler;
 pub mod session;
 pub mod socket;
+mod video_rx;
+
+#[cfg(test)]
+mod loss_recovery_tests;
 
 pub use abr::{AbrConfig, AbrController, FrameAction};
 pub use error::{Result, TransportError};
@@ -132,7 +136,13 @@ mod tests {
         let mut t = 200u64;
         for i in 1..=10u16 {
             let vf = dummy_video_frame(20_000, i);
-            host.send_video_frame(&vf, PacketFlags::NONE, t).unwrap();
+            // The stream starts with a keyframe: receivers only deliver frames from a resync point.
+            let flags = if i == 1 {
+                PacketFlags::NONE.with(PacketFlags::KEYFRAME)
+            } else {
+                PacketFlags::NONE
+            };
+            host.send_video_frame(&vf, flags, t).unwrap();
             let packets = host.drain_outbound(200, t).unwrap();
             let mut got_frame = false;
             for (idx, (_, wire)) in packets.into_iter().enumerate() {
