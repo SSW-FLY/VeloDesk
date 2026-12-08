@@ -63,8 +63,10 @@ pub struct LossTracker {
     /// Sliding window samples: (recv_ms, bytes_received, expected_in_window, lost_in_window)
     recv_samples: VecDeque<(u64, usize)>,
     loss_events: VecDeque<(u64, u32, u32)>, // (ts_ms, received_cnt, lost_cnt)
-    /// Last (sender_time_delta_ms, local_recv_ms) to compute one-way delay gradient.
+    /// Last (sender_time_delta_ms, local_recv_ms) of the first shard of a frame
+    /// to compute true inter-frame one-way delay gradient without intra-frame shard noise.
     prev_timing: Option<(u16, u64)>,
+    last_packet_ms: u64,
     smoothed_gradient_ms: f32,
     /// Per-frame last NACK send timestamp to avoid flooding duplicate NACKs within 1 RTT.
     last_nack_sent: HashMap<u32, u64>,
@@ -90,6 +92,7 @@ impl LossTracker {
             recv_samples: VecDeque::with_capacity(256),
             loss_events: VecDeque::with_capacity(128),
             prev_timing: None,
+            last_packet_ms: 0,
             smoothed_gradient_ms: 0.0,
             last_nack_sent: HashMap::new(),
             confirmed_ltr_id: 0,
@@ -101,18 +104,38 @@ impl LossTracker {
     pub fn record_received_packet(&mut self, bytes: usize, sender_delta_ms: u16, now_ms: u64) {
         self.recv_samples.push_back((now_ms, bytes));
         self.loss_events.push_back((now_ms, 1, 0));
+        self.last_packet_ms = now_ms;
 
-        // Compute inter-arrival one-way delay gradient (GCC-style congestion signal).
-        if let Some((prev_tx, prev_rx)) = self.prev_timing {
-            let tx_diff = sender_delta_ms.wrapping_sub(prev_tx) as i16 as i64;
-            let rx_diff = now_ms.saturating_sub(prev_rx) as i64;
-            if (0..1000).contains(&tx_diff) && rx_diff < 1000 {
-                let instant_grad = (rx_diff - tx_diff).clamp(-200, 200) as f32;
-                self.smoothed_gradient_ms = self.smoothed_gradient_ms * 0.8 + instant_grad * 0.2;
+        // Compute inter-frame one-way delay gradient ONLY when sender_delta_ms advances.
+        // Multiple shards of the same frame share `sender_delta_ms` (`tx_diff == 0`), so comparing
+        // intra-frame shards previously caused false positive queueing signals on Relay links!
+        match self.prev_timing {
+            Some((prev_tx, prev_rx)) if sender_delta_ms != prev_tx => {
+                let tx_diff = sender_delta_ms.wrapping_sub(prev_tx) as i16 as i64;
+                let rx_diff = now_ms.saturating_sub(prev_rx) as i64;
+                if (1..1000).contains(&tx_diff) && rx_diff < 1000 {
+                    let instant_grad = (rx_diff - tx_diff).clamp(-100, 100) as f32;
+                    self.smoothed_gradient_ms =
+                        self.smoothed_gradient_ms * 0.85 + instant_grad * 0.15;
+                }
+                self.prev_timing = Some((sender_delta_ms, now_ms));
+            }
+            None => {
+                self.prev_timing = Some((sender_delta_ms, now_ms));
+            }
+            Some(_) => {}
+        }
+        self.prune(now_ms);
+    }
+
+    /// Smoothly decays delay gradient back toward 0 during static/idle periods.
+    pub fn decay_idle(&mut self, now_ms: u64) {
+        if now_ms.saturating_sub(self.last_packet_ms) >= 120 {
+            self.smoothed_gradient_ms *= 0.6;
+            if self.smoothed_gradient_ms.abs() < 0.5 {
+                self.smoothed_gradient_ms = 0.0;
             }
         }
-        self.prev_timing = Some((sender_delta_ms, now_ms));
-        self.prune(now_ms);
     }
 
     pub fn record_missing_shards(&mut self, lost_count: u32, now_ms: u64) {

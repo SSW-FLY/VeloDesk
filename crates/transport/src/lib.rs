@@ -422,4 +422,47 @@ mod tests {
         }
         assert_eq!(got_text.as_deref(), Some("你好 VeloDesk Mac <-> Windows!"));
     }
+
+    #[test]
+    fn intra_frame_shards_do_not_trigger_false_delay_gradient() {
+        let mut tracker = LossTracker::new();
+        // 30 shards of the SAME frame share sender_delta_ms=100, arriving spread across 30ms on Relay.
+        for i in 0..30u64 {
+            tracker.record_received_packet(1200, 100, 1000 + i);
+        }
+        assert_eq!(
+            tracker.delay_gradient_ms(),
+            0,
+            "intra-frame shard arrival spread must never look like queueing congestion"
+        );
+
+        // Next frame sent 33ms later and arriving 33ms later -> still 0ms gradient.
+        tracker.record_received_packet(1200, 133, 1033);
+        assert_eq!(tracker.delay_gradient_ms(), 0);
+    }
+
+    #[test]
+    fn abr_decrease_cooldown_prevents_snowball_crash_and_steps_fps() {
+        let mut abr = AbrController::new(AbrConfig {
+            min_bps: 1_200_000,
+            max_bps: 12_000_000,
+            initial_bps: 5_000_000,
+            max_fps: 60,
+            idle_refinement_delay_ms: 200,
+        });
+        let fb = FeedbackPacket {
+            rtt_ms: 20,
+            delay_gradient_ms: 20,
+            loss_permille: 40,
+            recv_bps: 3_000_000,
+            acked_ltr_id: 0,
+            acked_frame_id: 0,
+        };
+        // Five rapid 50ms feedbacks within 250ms must only trigger ONE decrease step!
+        for t in [100u64, 150, 200, 250, 300] {
+            abr.on_feedback(&fb, t);
+        }
+        assert_eq!(abr.current_bps(), 4_000_000, "cooldown must prevent 50ms snowball crash");
+        assert_eq!(abr.current_fps(), 30, "4 Mbps should run at 30fps for 2x bits per frame");
+    }
 }

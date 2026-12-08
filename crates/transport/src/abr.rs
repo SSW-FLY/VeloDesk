@@ -30,9 +30,9 @@ pub struct AbrConfig {
 impl Default for AbrConfig {
     fn default() -> Self {
         Self {
-            min_bps: 500_000,         // 0.5 Mbps floor (keeps text readable even on terrible links)
+            min_bps: 1_200_000,       // 1.2 Mbps floor (keeps 1080p desktop text readable)
             max_bps: 25_000_000,      // 25 Mbps ceiling (2K/4K 60fps crisp quality)
-            initial_bps: 5_000_000,   // 5 Mbps fast start
+            initial_bps: 6_000_000,   // 6 Mbps crisp start
             max_fps: 60,
             idle_refinement_delay_ms: 200,
         }
@@ -55,6 +55,7 @@ pub struct AbrController {
     current_fps: u8,
     idle_phase: IdlePhase,
     last_feedback_ms: u64,
+    last_decrease_ms: u64,
     last_confirmed_ltr_id: u16,
 }
 
@@ -66,6 +67,7 @@ impl AbrController {
             current_fps: cfg.max_fps,
             idle_phase: IdlePhase::Active,
             last_feedback_ms: 0,
+            last_decrease_ms: 0,
             last_confirmed_ltr_id: 0,
             fec_policy: AdaptiveFecPolicy::default(),
             cfg,
@@ -98,25 +100,36 @@ impl AbrController {
         // 1. Adapt FEC ratio directly to measured loss (0% loss -> 0% FEC waste!).
         self.current_fec_ratio = self.fec_policy.ratio_for_loss_permille(fb.loss_permille);
 
-        // 2. AIMD bitrate control: fast drop on queuing delay rise OR loss >= 2%, slow ramp when clean.
-        let severe_congestion = fb.delay_gradient_ms >= 8 || fb.loss_permille >= 20;
-        let mild_signal = fb.delay_gradient_ms >= 3 || fb.loss_permille > 0;
+        // 2. AIMD bitrate control with 300ms decrease cooldown so brief Relay jitter never collapses
+        //    bitrate to the floor within a few 50ms feedback ticks!
+        let severe_congestion = fb.delay_gradient_ms >= 15 || fb.loss_permille >= 30;
+        let mild_signal = fb.delay_gradient_ms >= 6 || fb.loss_permille >= 10;
 
         if severe_congestion {
-            // Fast multiplicative decrease (-25%) to drain router queue immediately.
-            let reduced = ((self.current_bps as f64) * 0.75) as u32;
-            self.current_bps = reduced.max(self.cfg.min_bps);
-            // Smoothly step FPS down under severe congestion to protect frame clarity & latency.
-            if self.current_bps <= 1_500_000 {
-                self.current_fps = (self.cfg.max_fps / 2).max(20);
+            if self.last_decrease_ms == 0 || now_ms.saturating_sub(self.last_decrease_ms) >= 300 {
+                self.last_decrease_ms = now_ms;
+                let reduced = ((self.current_bps as f64) * 0.80) as u32;
+                self.current_bps = reduced.max(self.cfg.min_bps);
             }
         } else if !mild_signal {
-            // Slow additive/proportional ramp-up (+8% or +400 kbps, whichever is larger).
-            let bump = ((self.current_bps as f64) * 0.08) as u32;
-            let next = self.current_bps.saturating_add(bump.max(400_000));
+            // Smooth additive/proportional ramp-up (+6% or +350 kbps).
+            let bump = ((self.current_bps as f64) * 0.06) as u32;
+            let next = self.current_bps.saturating_add(bump.max(350_000));
             self.current_bps = next.min(self.cfg.max_bps);
-            self.current_fps = self.cfg.max_fps;
         }
+
+        // Trade excess FPS for 2x-2.5x more bits per frame when bandwidth is in single-digit Mbps!
+        self.current_fps = if self.current_bps <= 2_000_000 {
+            self.cfg.max_fps.min(20)
+        } else if self.current_bps <= 3_500_000 {
+            self.cfg.max_fps.min(25)
+        } else if self.current_bps <= 6_500_000 {
+            self.cfg.max_fps.min(30)
+        } else if self.current_bps <= 10_000_000 {
+            self.cfg.max_fps.min(45)
+        } else {
+            self.cfg.max_fps
+        };
     }
 
     /// Evaluates what the screen capturer/encoder should do on the current tick:
@@ -157,8 +170,8 @@ impl AbrController {
             IdlePhase::WaitingForRefinement { last_dirty_ms } => {
                 if now_ms.saturating_sub(last_dirty_ms) >= self.cfg.idle_refinement_delay_ms {
                     self.idle_phase = IdlePhase::IdleZeroBitrate;
-                    // Give the single static refinement frame extra bitrate headroom for razor-sharp text.
-                    let refinement_bps = ((self.current_bps as f64) * 1.5) as u32;
+                    // Give the single static refinement frame generous bitrate headroom for razor-sharp text.
+                    let refinement_bps = ((self.current_bps as f64) * 1.8).max(6_000_000.0) as u32;
                     FrameAction::EncodeRefinement {
                         refinement_bps: refinement_bps.min(self.cfg.max_bps),
                         fec_ratio_permille: fec_permille,

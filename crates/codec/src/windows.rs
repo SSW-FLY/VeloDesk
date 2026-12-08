@@ -1,18 +1,24 @@
+use std::time::Instant;
+
 use bytes::Bytes;
 use velodesk_protocol::VideoCodec;
 use windows::core::{Interface, VARIANT};
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
-    ICodecAPI, IMFActivate, IMFMediaType, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFStartup, MFTEnumEx, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_VERSION,
+    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
+    CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFMediaType, IMFTransform,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnumEx,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_LOCALMFT,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFMediaType_Video,
+    MFSTARTUP_NOSOCKET, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_YUV_MATRIX, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
@@ -70,7 +76,69 @@ fn is_annexb_keyframe(data: &[u8], codec: VideoCodec) -> bool {
     false
 }
 
-/// Fast BGRA8 -> NV12 converter with optional nearest scaling when source != encoder dimensions.
+#[inline]
+fn rgb_to_y709(r: i32, g: i32, b: i32) -> u8 {
+    (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8
+}
+
+#[inline]
+fn rgb_to_uv709(r: i32, g: i32, b: i32) -> (u8, u8) {
+    let u = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+    let v = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+    (u, v)
+}
+
+#[inline]
+fn sample_bilinear_rgb(
+    bgra: &[u8],
+    src_w: usize,
+    src_h: usize,
+    stride: usize,
+    fx: usize,
+    fy: usize,
+) -> (i32, i32, i32) {
+    let x0 = (fx >> 8).min(src_w - 1);
+    let y0 = (fy >> 8).min(src_h - 1);
+    let x1 = (x0 + 1).min(src_w - 1);
+    let y1 = (y0 + 1).min(src_h - 1);
+    let wx = (fx & 0xFF) as i32;
+    let wy = (fy & 0xFF) as i32;
+    let inv_x = 256 - wx;
+    let inv_y = 256 - wy;
+
+    let r0 = &bgra[y0 * stride..y0 * stride + src_w * 4];
+    let r1 = &bgra[y1 * stride..y1 * stride + src_w * 4];
+    let p00 = x0 * 4;
+    let p01 = x1 * 4;
+
+    let w00 = inv_x * inv_y;
+    let w01 = wx * inv_y;
+    let w10 = inv_x * wy;
+    let w11 = wx * wy;
+
+    let b = (r0[p00] as i32 * w00
+        + r0[p01] as i32 * w01
+        + r1[p00] as i32 * w10
+        + r1[p01] as i32 * w11
+        + 32768)
+        >> 16;
+    let g = (r0[p00 + 1] as i32 * w00
+        + r0[p01 + 1] as i32 * w01
+        + r1[p00 + 1] as i32 * w10
+        + r1[p01 + 1] as i32 * w11
+        + 32768)
+        >> 16;
+    let r = (r0[p00 + 2] as i32 * w00
+        + r0[p01 + 2] as i32 * w01
+        + r1[p00 + 2] as i32 * w10
+        + r1[p01 + 2] as i32 * w11
+        + 32768)
+        >> 16;
+    (r, g, b)
+}
+
+/// High-clarity BT.709 BGRA8 -> NV12 converter with 2x2 box-averaged chroma (eliminates
+/// ClearType text shimmering) and bilinear scaling when source != encoder dimensions.
 pub fn bgra_to_nv12_scaled(
     bgra: &[u8],
     src_w: usize,
@@ -83,29 +151,79 @@ pub fn bgra_to_nv12_scaled(
     let mut nv12 = vec![0u8; y_size + y_size / 2];
     let (y_plane, uv_plane) = nv12.split_at_mut(y_size);
 
-    for row in 0..dst_h {
-        let sy = (row * src_h / dst_h).min(src_h - 1);
-        let src_row = &bgra[sy * stride..sy * stride + src_w * 4];
-        for col in 0..dst_w {
-            let sx = (col * src_w / dst_w).min(src_w - 1);
-            let b = src_row[sx * 4] as i32;
-            let g = src_row[sx * 4 + 1] as i32;
-            let r = src_row[sx * 4 + 2] as i32;
-            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            y_plane[row * dst_w + col] = y.clamp(0, 255) as u8;
-            if (row & 1) == 0 && (col & 1) == 0 {
-                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                let uv_off = (row / 2) * dst_w + col;
-                uv_plane[uv_off] = u.clamp(0, 255) as u8;
-                uv_plane[uv_off + 1] = v.clamp(0, 255) as u8;
+    if src_w == dst_w && src_h == dst_h {
+        for row in (0..dst_h).step_by(2) {
+            let row1 = (row + 1).min(dst_h - 1);
+            let s0 = &bgra[row * stride..row * stride + src_w * 4];
+            let s1 = &bgra[row1 * stride..row1 * stride + src_w * 4];
+            let y0_off = row * dst_w;
+            let y1_off = row1 * dst_w;
+            let uv_row_off = (row / 2) * dst_w;
+
+            for col in (0..dst_w).step_by(2) {
+                let col1 = (col + 1).min(dst_w - 1);
+                let i0 = col * 4;
+                let i1 = col1 * 4;
+
+                let (b00, g00, r00) = (s0[i0] as i32, s0[i0 + 1] as i32, s0[i0 + 2] as i32);
+                let (b01, g01, r01) = (s0[i1] as i32, s0[i1 + 1] as i32, s0[i1 + 2] as i32);
+                let (b10, g10, r10) = (s1[i0] as i32, s1[i0 + 1] as i32, s1[i0 + 2] as i32);
+                let (b11, g11, r11) = (s1[i1] as i32, s1[i1 + 1] as i32, s1[i1 + 2] as i32);
+
+                y_plane[y0_off + col] = rgb_to_y709(r00, g00, b00);
+                y_plane[y0_off + col1] = rgb_to_y709(r01, g01, b01);
+                y_plane[y1_off + col] = rgb_to_y709(r10, g10, b10);
+                y_plane[y1_off + col1] = rgb_to_y709(r11, g11, b11);
+
+                let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+                let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+                let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+                let (u, v) = rgb_to_uv709(r_avg, g_avg, b_avg);
+                uv_plane[uv_row_off + col] = u;
+                uv_plane[uv_row_off + col + 1] = v;
             }
+        }
+        return nv12;
+    }
+
+    let step_x = ((src_w.saturating_sub(1)) << 8) / dst_w.saturating_sub(1).max(1);
+    let step_y = ((src_h.saturating_sub(1)) << 8) / dst_h.saturating_sub(1).max(1);
+
+    for row in (0..dst_h).step_by(2) {
+        let row1 = (row + 1).min(dst_h - 1);
+        let fy0 = row * step_y;
+        let fy1 = row1 * step_y;
+        let y0_off = row * dst_w;
+        let y1_off = row1 * dst_w;
+        let uv_row_off = (row / 2) * dst_w;
+
+        for col in (0..dst_w).step_by(2) {
+            let col1 = (col + 1).min(dst_w - 1);
+            let fx0 = col * step_x;
+            let fx1 = col1 * step_x;
+
+            let (r00, g00, b00) = sample_bilinear_rgb(bgra, src_w, src_h, stride, fx0, fy0);
+            let (r01, g01, b01) = sample_bilinear_rgb(bgra, src_w, src_h, stride, fx1, fy0);
+            let (r10, g10, b10) = sample_bilinear_rgb(bgra, src_w, src_h, stride, fx0, fy1);
+            let (r11, g11, b11) = sample_bilinear_rgb(bgra, src_w, src_h, stride, fx1, fy1);
+
+            y_plane[y0_off + col] = rgb_to_y709(r00, g00, b00);
+            y_plane[y0_off + col1] = rgb_to_y709(r01, g01, b01);
+            y_plane[y1_off + col] = rgb_to_y709(r10, g10, b10);
+            y_plane[y1_off + col1] = rgb_to_y709(r11, g11, b11);
+
+            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+            let (u, v) = rgb_to_uv709(r_avg, g_avg, b_avg);
+            uv_plane[uv_row_off + col] = u;
+            uv_plane[uv_row_off + col + 1] = v;
         }
     }
     nv12
 }
 
-/// Fast NV12 -> BGRA8 converter for Windows Media Foundation decoder output.
+/// Fast BT.709 NV12 -> BGRA8 converter for Windows Media Foundation decoder output.
 pub fn nv12_to_bgra(nv12: &[u8], width: usize, height: usize) -> Vec<u8> {
     let y_size = width * height;
     let mut bgra = vec![255u8; y_size * 4];
@@ -120,9 +238,9 @@ pub fn nv12_to_bgra(nv12: &[u8], width: usize, height: usize) -> Vec<u8> {
             let uv_off = (row / 2) * width + (col & !1);
             let u = uv_plane[uv_off] as i32 - 128;
             let v = uv_plane[uv_off + 1] as i32 - 128;
-            let r = (298 * y + 409 * v + 128) >> 8;
-            let g = (298 * y - 100 * u - 208 * v + 128) >> 8;
-            let b = (298 * y + 516 * u + 128) >> 8;
+            let r = (298 * y + 459 * v + 128) >> 8;
+            let g = (298 * y - 55 * u - 136 * v + 128) >> 8;
+            let b = (298 * y + 541 * u + 128) >> 8;
             let dst = (row * width + col) * 4;
             bgra[dst] = b.clamp(0, 255) as u8;
             bgra[dst + 1] = g.clamp(0, 255) as u8;
@@ -144,7 +262,8 @@ pub struct WindowsMfEncoder {
     src_height: u16,
     enc_width: u16,
     enc_height: u16,
-    frame_idx: i64,
+    start_time: Instant,
+    last_pts_hns: Option<i64>,
     fps: u8,
     mft_provides_samples: bool,
     min_out_buf_size: u32,
@@ -242,13 +361,31 @@ impl WindowsMfEncoder {
         fps: u8,
     ) -> Result<Self> {
         unsafe {
-            // Configure low-latency mode BEFORE SetOutputType so mfh264enc disables B-frame reordering!
-            let codec_api = mft.cast::<ICodecAPI>().ok();
-            if let Some(api) = &codec_api {
+            let apply_codec_tuning = |api: &ICodecAPI, bps: u32| {
+                // Peak-constrained VBR (mode 1) + CABAC + long desktop GOP (600 frames) + quality bias:
+                // avoids mfh264enc's default 30-frame IDR storms and gives ~1.5x sharper text per bit!
                 let low_lat = VARIANT::from(true);
                 let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat);
-                let br = VARIANT::from(bitrate_bps);
-                let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &br);
+                let rc_mode = VARIANT::from(1u32); // eAVEncCommonRateControlMode_PeakConstrainedVBR
+                let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc_mode);
+                let mean_br = VARIANT::from(bps);
+                let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br);
+                let max_br = VARIANT::from(((bps as f64) * 1.35) as u32);
+                let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br);
+                let qvs = VARIANT::from(70u32);
+                let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs);
+                let gop = VARIANT::from(600u32);
+                let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop);
+                if codec == VideoCodec::H264 {
+                    let cabac = VARIANT::from(true);
+                    let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &cabac);
+                }
+            };
+
+            // Configure low-latency & compression properties BEFORE SetOutputType so mfh264enc disables B-frames.
+            let codec_api = mft.cast::<ICodecAPI>().ok();
+            if let Some(api) = &codec_api {
+                apply_codec_tuning(api, bitrate_bps);
             }
 
             let subtype = if codec == VideoCodec::H265 {
@@ -269,6 +406,9 @@ impl WindowsMfEncoder {
                     .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps as u32, 1))
                     .ok();
                 out_type.SetUINT32(&MF_MT_INTERLACE_MODE, 2).ok(); // Progressive
+                out_type.SetUINT32(&MF_MT_YUV_MATRIX, 2).ok(); // BT.709
+                out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2).ok(); // BT.709
+                out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, 2).ok(); // 16-235
                 if let Some(prof) = with_profile {
                     out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, prof).ok();
                 }
@@ -276,9 +416,13 @@ impl WindowsMfEncoder {
             };
 
             let out_ok = if codec == VideoCodec::H264 {
-                // Try Main (77), then Baseline (66), then unconstrained profile.
-                let t77 = build_out_type(Some(77))?;
-                mft.SetOutputType(0, &t77, 0)
+                // Prefer High Profile (100: 8x8 transform + CABAC for sharper text), then Main (77), Baseline (66).
+                let t100 = build_out_type(Some(100))?;
+                mft.SetOutputType(0, &t100, 0)
+                    .or_else(|_| {
+                        let t77 = build_out_type(Some(77)).map_err(|_| windows::core::Error::from_win32())?;
+                        mft.SetOutputType(0, &t77, 0)
+                    })
                     .or_else(|_| {
                         let t66 = build_out_type(Some(66)).map_err(|_| windows::core::Error::from_win32())?;
                         mft.SetOutputType(0, &t66, 0)
@@ -304,15 +448,15 @@ impl WindowsMfEncoder {
                 .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps as u32, 1))
                 .ok();
             in_type.SetUINT32(&MF_MT_INTERLACE_MODE, 2).ok();
+            in_type.SetUINT32(&MF_MT_YUV_MATRIX, 2).ok(); // BT.709
+            in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2).ok(); // BT.709
+            in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, 2).ok(); // 16-235
             mft.SetInputType(0, &in_type, 0)
                 .map_err(|e| CodecError::Init(format!("SetInputType({enc_width}x{enc_height}): {e}")))?;
 
-            // Re-apply low-latency & bitrate after media types are set (some MFTs only accept post-config).
+            // Re-apply tuning after media types are set (some MFTs only accept post-config).
             if let Some(api) = &codec_api {
-                let low_lat = VARIANT::from(true);
-                let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat);
-                let br = VARIANT::from(bitrate_bps);
-                let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &br);
+                apply_codec_tuning(api, bitrate_bps);
             }
 
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
@@ -334,7 +478,8 @@ impl WindowsMfEncoder {
                 src_height,
                 enc_width,
                 enc_height,
-                frame_idx: 0,
+                start_time: Instant::now(),
+                last_pts_hns: None,
                 fps,
                 mft_provides_samples,
                 min_out_buf_size,
@@ -401,6 +546,8 @@ impl VideoEncoder for WindowsMfEncoder {
             unsafe {
                 let br = VARIANT::from(bitrate_bps);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &br);
+                let max_br = VARIANT::from(((bitrate_bps as f64) * 1.35) as u32);
+                let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br);
             }
         }
         Ok(())
@@ -441,10 +588,20 @@ impl VideoEncoder for WindowsMfEncoder {
             buffer.SetCurrentLength(nv12.len() as u32).ok();
             sample.AddBuffer(&buffer).ok();
 
-            let dur = 10_000_000i64 / (self.fps as i64);
-            sample.SetSampleTime(self.frame_idx * dur).ok();
+            // Use real wall-clock PTS so VFR (20-30fps) allocates the FULL bitrate budget per frame
+            // instead of starving frames as if running at a fixed 60fps!
+            let nominal_dur = 10_000_000i64 / (self.fps as i64);
+            let raw_pts = (self.start_time.elapsed().as_nanos() / 100) as i64;
+            let (pts, dur) = match self.last_pts_hns {
+                None => (0i64, nominal_dur),
+                Some(prev) => {
+                    let delta = (raw_pts - prev).clamp(nominal_dur / 2, 5_000_000);
+                    (prev + delta, delta)
+                }
+            };
+            self.last_pts_hns = Some(pts);
+            sample.SetSampleTime(pts).ok();
             sample.SetSampleDuration(dur).ok();
-            self.frame_idx += 1;
 
             self.mft
                 .ProcessInput(0, &sample, 0)

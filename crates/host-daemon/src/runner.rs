@@ -22,7 +22,7 @@ use velodesk_protocol::{
 };
 use velodesk_transport::{
     discover_local_lan_candidates, race_udp_hole_punch, stun_discover_reflexive, AbrConfig,
-    FrameAction, SessionEvent, VeloSession,
+    FrameAction, Priority, SessionEvent, VeloSession,
 };
 
 use crate::config::{HostConfig, LocalAuthGuard, QualityPreset};
@@ -403,17 +403,35 @@ async fn handle_host_udp_session(
         warn!(session_id, %peer_addr, "viewer password authentication failed");
         return Ok(());
     }
-    info!(session_id, "viewer authenticated! starting high-FPS GPU streaming");
+    let is_relay = peer_addr == relay_addr;
+    info!(session_id, is_relay, "viewer authenticated! starting adaptive GPU streaming");
 
     // 4. Initialize hardware capturer + hardware encoder + input injector + VeloSession.
+    // On Relay routes, start at 30fps / 4 Mbps (up to 12 Mbps) so each frame gets 2x bits
+    // instead of starving 60fps over constrained public cloud bandwidth.
     let abr_cfg = match preset {
+        QualityPreset::UltraSmooth if is_relay => AbrConfig {
+            min_bps: 1_200_000,
+            max_bps: 12_000_000,
+            initial_bps: 4_000_000,
+            max_fps: 30,
+            ..AbrConfig::default()
+        },
         QualityPreset::UltraSmooth => AbrConfig::default(),
+        QualityPreset::CrispOffice if is_relay => AbrConfig {
+            min_bps: 1_500_000,
+            max_bps: 14_000_000,
+            initial_bps: 5_000_000,
+            max_fps: 30,
+            ..AbrConfig::default()
+        },
         QualityPreset::CrispOffice => AbrConfig {
             max_bps: 30_000_000,
             initial_bps: 8_000_000,
             ..AbrConfig::default()
         },
         QualityPreset::LowBandwidth => AbrConfig {
+            min_bps: 500_000,
             max_bps: 4_000_000,
             initial_bps: 1_500_000,
             max_fps: 30,
@@ -445,11 +463,15 @@ async fn handle_host_udp_session(
     let mut last_clipboard_poll = Instant::now();
     let mut encoder: Option<(u16, u16, Box<dyn velodesk_codec::VideoEncoder>)> = None;
     let mut last_captured: Option<velodesk_capture::CapturedFrame> = None;
+    let mut has_pending_dirty = false;
+    let mut pending_dirty_ratio = 0.0f32;
     let mut logged_first_capture = false;
     let mut logged_first_send = false;
     let mut force_next_idr = true;
     let mut ltr_counter: u16 = 1;
     let start = Instant::now();
+    let mut last_encode_at = Instant::now() - Duration::from_secs(1);
+    let mut last_idr_sent = Instant::now() - Duration::from_secs(1);
     let mut last_bitrate = abr_cfg.initial_bps;
 
     // Stream loop: capture/encode + receive P0 inputs/NACKs/Feedback concurrently.
@@ -488,7 +510,10 @@ async fn handle_host_udp_session(
                             }
                         },
                         SessionEvent::KeyframeRequested(_) => {
-                            force_next_idr = true;
+                            // Cooldown prevents back-to-back IDR storms from amplifying Relay congestion.
+                            if last_idr_sent.elapsed() >= Duration::from_millis(450) {
+                                force_next_idr = true;
+                            }
                         }
                         _ => {}
                     }
@@ -538,8 +563,6 @@ async fn handle_host_udp_session(
             Err(_) => None,
         };
 
-        let is_dirty = captured.is_some();
-        let dirty_ratio = captured.as_ref().map_or(0.0, |f| f.dirty_area_ratio());
         if let Some(f) = captured {
             if !logged_first_capture {
                 logged_first_capture = true;
@@ -551,17 +574,37 @@ async fn handle_host_udp_session(
                     "captured first desktop frame"
                 );
             }
+            pending_dirty_ratio = pending_dirty_ratio.max(f.dirty_area_ratio());
+            has_pending_dirty = true;
             last_captured = Some(f);
         }
 
+        // Enforce VFR target FPS so constrained Relay links invest 2x-2.5x bits into every frame
+        // instead of starving 60fps into blurry macroblocks.
         let action = if force_next_idr && last_captured.is_some() {
             FrameAction::EncodeNormal {
                 target_bps: session.abr().current_bps(),
                 target_fps: session.abr().current_fps(),
                 fec_ratio_permille: (session.abr().current_fec_ratio() * 1000.0) as u16,
             }
+        } else if has_pending_dirty {
+            let eff_fps = if pending_dirty_ratio < 0.03 {
+                session.abr().current_fps().min(30)
+            } else {
+                session.abr().current_fps()
+            }
+            .max(10);
+            let min_interval_ms = (1000 / (eff_fps as u64)).max(16);
+            if last_encode_at.elapsed().as_millis() as u64 >= min_interval_ms {
+                let ratio = pending_dirty_ratio;
+                has_pending_dirty = false;
+                pending_dirty_ratio = 0.0;
+                session.abr_mut().decide_frame(true, ratio, now_ms)
+            } else {
+                FrameAction::Skip
+            }
         } else {
-            session.abr_mut().decide_frame(is_dirty, dirty_ratio, now_ms)
+            session.abr_mut().decide_frame(false, 0.0, now_ms)
         };
 
         match action {
@@ -572,7 +615,7 @@ async fn handle_host_udp_session(
                 ..
             } => {
                 if let Some(frame) = last_captured.as_ref() {
-                    let is_refinement = !is_dirty && !force_next_idr;
+                    let is_refinement = matches!(action, FrameAction::EncodeRefinement { .. });
                     let need_recreate = encoder
                         .as_ref()
                         .is_none_or(|(w, h, _)| *w != frame.width || *h != frame.height);
@@ -581,7 +624,7 @@ async fn handle_host_udp_session(
                             width: frame.width,
                             height: frame.height,
                             bitrate_bps: target_bps,
-                            fps: 60,
+                            fps: abr_cfg.max_fps,
                             codec: VideoCodec::H265,
                         }) {
                             Ok(e) => e,
@@ -615,13 +658,21 @@ async fn handle_host_udp_session(
                             let _ = enc.set_bitrate(target_bps);
                             last_bitrate = target_bps;
                         }
-                        match enc.encode_bgra(&frame.data, frame.stride, force_next_idr) {
+                        // On constrained links (< 8 Mbps), force a clean high-bitrate refresh frame once
+                        // after 200ms of stillness so residual motion compression blur is completely wiped!
+                        let request_kf = force_next_idr
+                            || (is_refinement
+                                && session.abr().current_bps() < 8_000_000
+                                && last_idr_sent.elapsed() >= Duration::from_millis(600));
+                        match enc.encode_bgra(&frame.data, frame.stride, request_kf) {
                             Ok(encoded) => {
+                                last_encode_at = Instant::now();
                                 let (enc_w, enc_h) = enc.output_size();
                                 let mut flags = PacketFlags::NONE;
                                 if encoded.is_keyframe {
                                     flags = flags.with(PacketFlags::KEYFRAME);
                                     force_next_idr = false;
+                                    last_idr_sent = Instant::now();
                                 }
                                 if is_refinement {
                                     flags = flags.with(PacketFlags::REFINEMENT);
@@ -669,10 +720,20 @@ async fn handle_host_udp_session(
             }
         }
 
-        // Flush P0 -> P1 -> P2 encrypted UDP packets (256 cap ensures full IDR flushes inside 80ms budget).
+        // Flush P0 -> P1 -> P2 encrypted UDP packets with gentle micro-pacing on large frames
+        // so Relay links / cloud gateways never suffer burst tail drops.
         if let Ok(batch) = session.drain_outbound(256, now_ms) {
-            for (_, datagram) in batch {
+            let media_burst_cap = if is_relay { 4usize } else { 16usize };
+            let mut media_since_yield = 0usize;
+            for (prio, datagram) in batch {
                 let _ = socket.send_to(&datagram, peer_addr).await;
+                if prio != Priority::P0Control {
+                    media_since_yield += 1;
+                    if media_since_yield >= media_burst_cap {
+                        media_since_yield = 0;
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
             }
         }
     }

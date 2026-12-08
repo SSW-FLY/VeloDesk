@@ -48,10 +48,19 @@ typedef struct {
     uint16_t width;
     uint16_t height;
     bool is_hevc;
-    int64_t frame_index;
+    double start_time_sec;
+    double last_pts_sec;
+    bool has_pts;
     VdByteBuf out_buf;
     bool last_is_keyframe;
 } VdVtEncoder;
+
+static void vt_apply_rate_limits(VTCompressionSessionRef session, uint32_t bitrate_bps) {
+    int32_t br = (int32_t)bitrate_bps;
+    CFNumberRef br_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &br);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, br_num);
+    CFRelease(br_num);
+}
 
 static void vt_encode_output_cb(
     void *outputCallbackRefCon,
@@ -165,7 +174,9 @@ void *vd_vt_encoder_create(uint16_t width, uint16_t height, uint32_t bitrate_bps
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
 
-    int32_t max_kf = (int32_t)(fps > 0 ? fps * 3 : 180);
+    // Long desktop GOP (15s) avoids wasteful periodic IDR bandwidth spikes over Relay links;
+    // receiver NACK/KeyframeReq still triggers instant IDR whenever recovery is needed.
+    int32_t max_kf = (int32_t)(fps > 0 ? fps * 15 : 900);
     CFNumberRef kf_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &max_kf);
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_MaxKeyFrameInterval, kf_num);
     CFRelease(kf_num);
@@ -175,10 +186,9 @@ void *vd_vt_encoder_create(uint16_t width, uint16_t height, uint32_t bitrate_bps
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ExpectedFrameRate, fps_num);
     CFRelease(fps_num);
 
-    int32_t br = (int32_t)bitrate_bps;
-    CFNumberRef br_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &br);
-    VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_AverageBitRate, br_num);
-    CFRelease(br_num);
+    vt_apply_rate_limits(enc->session, bitrate_bps);
+    enc->start_time_sec = CFAbsoluteTimeGetCurrent();
+    enc->has_pts = false;
 
     VTCompressionSessionPrepareToEncodeFrames(enc->session);
     return enc;
@@ -187,10 +197,7 @@ void *vd_vt_encoder_create(uint16_t width, uint16_t height, uint32_t bitrate_bps
 void vd_vt_encoder_set_bitrate(void *raw_enc, uint32_t bitrate_bps) {
     if (!raw_enc) return;
     VdVtEncoder *enc = (VdVtEncoder *)raw_enc;
-    int32_t br = (int32_t)bitrate_bps;
-    CFNumberRef br_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &br);
-    VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_AverageBitRate, br_num);
-    CFRelease(br_num);
+    vt_apply_rate_limits(enc->session, bitrate_bps);
 }
 
 bool vd_vt_encoder_encode_bgra(
@@ -229,7 +236,17 @@ bool vd_vt_encoder_encode_bgra(
         CFDictionarySetValue(props, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
     }
 
-    CMTime pts = CMTimeMake(enc->frame_index++, 60);
+    double now_sec = CFAbsoluteTimeGetCurrent() - enc->start_time_sec;
+    double pts_sec = 0.0;
+    if (enc->has_pts) {
+        double delta = now_sec - enc->last_pts_sec;
+        if (delta < 0.008) delta = 0.008;
+        if (delta > 0.5) delta = 0.5;
+        pts_sec = enc->last_pts_sec + delta;
+    }
+    enc->last_pts_sec = pts_sec;
+    enc->has_pts = true;
+    CMTime pts = CMTimeMakeWithSeconds(pts_sec, 90000);
     OSStatus st = VTCompressionSessionEncodeFrame(enc->session, pb, pts, kCMTimeInvalid, props, NULL, NULL);
     if (props) CFRelease(props);
     if (st == noErr) {

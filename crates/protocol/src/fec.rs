@@ -185,6 +185,10 @@ impl FrameReassembler {
         }
     }
 
+    pub fn set_max_wait_ms(&mut self, max_wait_ms: u64) {
+        self.max_wait_ms = max_wait_ms.max(40);
+    }
+
     /// Inserts an incoming `VideoData` or `VideoFec` packet.
     /// Returns `Ok(Some(ReassembledFrame))` immediately once enough shards arrive (0ms buffering).
     pub fn push(&mut self, packet: &WirePacket, now_ms: u64) -> Result<Option<ReassembledFrame>> {

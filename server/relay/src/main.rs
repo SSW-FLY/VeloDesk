@@ -42,8 +42,8 @@ struct TokenBucket {
 impl TokenBucket {
     fn new(max_bps: u32) -> Self {
         let bytes_per_sec = (max_bps as f64 / 8.0).max(64_000.0);
-        // Allow 150ms burst (e.g. a single IDR keyframe) without artificial drops.
-        let capacity_bytes = (bytes_per_sec * 0.15).max(32_000.0);
+        // Allow 350ms burst headroom (min 128 KB) so crisp IDR / static refinement frames never tail-drop.
+        let capacity_bytes = (bytes_per_sec * 0.35).max(128_000.0);
         Self {
             bytes_per_sec,
             capacity_bytes,

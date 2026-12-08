@@ -95,8 +95,8 @@ impl VeloSession {
         Self {
             crypto,
             scheduler: PriorityScheduler::default(),
-            retransmit_cache: RetransmitCache::new(200),
-            reassembler: FrameReassembler::new(80),
+            retransmit_cache: RetransmitCache::new(350),
+            reassembler: FrameReassembler::new(100),
             loss_tracker: LossTracker::new(),
             abr: AbrController::new(abr_cfg),
             next_video_frame_id: 1,
@@ -430,6 +430,9 @@ impl VeloSession {
                 if ka.is_pong {
                     let rtt = now_ms.saturating_sub(ka.timestamp_ms).min(u16::MAX as u64) as u16;
                     self.loss_tracker.update_rtt(rtt);
+                    // Adapt frame reassembly deadline to real RTT so NACK retransmits arrive in time on Relay!
+                    let adaptive_wait = ((self.loss_tracker.rtt_ms as u64) * 5).clamp(100, 260);
+                    self.reassembler.set_max_wait_ms(adaptive_wait);
                     events.push(SessionEvent::RttUpdated(self.loss_tracker.rtt_ms));
                 } else {
                     let pong = KeepalivePacket {
@@ -489,6 +492,7 @@ impl VeloSession {
         // 3. Send congestion + LTR feedback every 50ms.
         if now_ms.saturating_sub(self.last_feedback_sent_ms) >= 50 {
             self.last_feedback_sent_ms = now_ms;
+            self.loss_tracker.decay_idle(now_ms);
             let fb = FeedbackPacket {
                 rtt_ms: self.loss_tracker.rtt_ms,
                 delay_gradient_ms: self.loss_tracker.delay_gradient_ms(),
