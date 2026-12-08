@@ -1,4 +1,5 @@
 pub mod config;
+mod recovery;
 pub mod runner;
 pub mod service;
 

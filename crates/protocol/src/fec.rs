@@ -248,6 +248,8 @@ pub struct ReassembledFrame {
     pub time_delta_ms: u16,
     pub data: Bytes,
     pub recovered_via_fec: bool,
+    /// Local time the first packet of this frame arrived (for receive-latency measurement).
+    pub first_seen_ms: u64,
 }
 
 struct InFlightStripe {
@@ -576,6 +578,7 @@ impl FrameReassembler {
                 time_delta_ms: entry.time_delta_ms,
                 data,
                 recovered_via_fec: entry.recovered_via_fec,
+                first_seen_ms: entry.first_seen_ms,
             };
             // Keep a tombstone only: release all shard buffers immediately.
             entry.completed = true;

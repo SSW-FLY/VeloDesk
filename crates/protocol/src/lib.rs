@@ -34,8 +34,8 @@ mod tests {
     use bytes::Bytes;
 
     #[test]
-    fn header_roundtrip_is_exact_16_bytes() {
-        let h = PacketHeader::new(
+    fn header_roundtrip_is_exact_20_bytes() {
+        let mut h = PacketHeader::new(
             MsgType::VideoData,
             PacketFlags::NONE
                 .with(PacketFlags::ENCRYPTED)
@@ -47,8 +47,11 @@ mod tests {
             10,
             999,
         );
+        h.seq = 0xDEAD_BEEF;
         let raw = h.to_bytes();
-        assert_eq!(raw.len(), 16);
+        assert_eq!(raw.len(), 20);
+        // The relay forwards blindly on the session ID at bytes 2..6: it must not move.
+        assert_eq!(&raw[2..6], &0x1234_5678u32.to_be_bytes());
         let decoded = PacketHeader::decode(&raw).unwrap();
         assert_eq!(h, decoded);
         assert!(decoded.flags.is_encrypted());
@@ -76,7 +79,7 @@ mod tests {
 
         let (viewer_hs, init) = ViewerHandshake::start(session_id);
         let (resp, mut host_crypto) = host_accept_handshake(session_id, &host_id, &init).unwrap();
-        let viewer_crypto = viewer_hs.finish(&resp, &host_pub).unwrap();
+        let mut viewer_crypto = viewer_hs.finish(&resp, &host_pub).unwrap();
 
         // Zero-plaintext password check bound to session auth key.
         let stored = PasswordVerifier::from_password("MySuperSecret#2026");
@@ -210,7 +213,7 @@ mod tests {
         let host_pub = host_id.public_key_bytes();
         let session_id = 0xABCD;
         let (v_hs, init) = ViewerHandshake::start(session_id);
-        let (resp, host_crypto) = host_accept_handshake(session_id, &host_id, &init).unwrap();
+        let (resp, mut host_crypto) = host_accept_handshake(session_id, &host_id, &init).unwrap();
         let mut viewer_crypto = v_hs.finish(&resp, &host_pub).unwrap();
 
         let late_pkt = WirePacket::new(
@@ -263,6 +266,7 @@ mod tests {
             height: 1440,
             ltr_mark_id: 12,
             ltr_ref_id: 9,
+            host_latency_us: 0,
             dirty_rects: vec![DirtyRect {
                 x: 100,
                 y: 200,
@@ -287,7 +291,7 @@ mod tests {
             1234,
             &frame_data,
             0.25, // 25% parity per 64-shard stripe
-            1408, // LAN 1440B MTU -> 1408B payload
+            1404, // LAN 1440B MTU -> 1404B payload
         )
         .unwrap();
 
@@ -324,12 +328,12 @@ mod tests {
         // Default handshake negotiates hardware-accelerated AES-128-GCM.
         let (v_hs, init) = ViewerHandshake::start(0x1111);
         let (resp, mut host_crypto) = host_accept_handshake(0x1111, &host_id, &init).unwrap();
-        let viewer_crypto = v_hs.finish(&resp, &host_pub).unwrap();
+        let mut viewer_crypto = v_hs.finish(&resp, &host_pub).unwrap();
         assert_eq!(host_crypto.cipher_suite(), CipherSuite::Aes128Gcm);
         assert_eq!(viewer_crypto.cipher_suite(), CipherSuite::Aes128Gcm);
 
         // Zero-allocation in-place seal + open roundtrip at LAN 1440B MTU.
-        let payload = vec![0xA5u8; 1408];
+        let payload = vec![0xA5u8; LAN_UDP_PACKET_LEN - HEADER_LEN - AEAD_TAG_LEN];
         let hdr = PacketHeader::new(MsgType::VideoData, PacketFlags::NONE, 0x1111, 5, 0, 1, 88);
         let mut wire_buf = Vec::with_capacity(MAX_UDP_PACKET_LEN);
         viewer_crypto.seal_into(hdr, &payload, &mut wire_buf).unwrap();
@@ -483,5 +487,73 @@ mod tests {
         for pkt in &p_old {
             assert!(r.push(pkt, 40).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn transport_sequence_gives_every_datagram_a_fresh_nonce_and_blocks_replays() {
+        let host_id = DeviceIdentity::generate();
+        let (v_hs, init) = ViewerHandshake::start(0x3333);
+        let (resp, mut host_c) = host_accept_handshake(0x3333, &host_id, &init).unwrap();
+        let mut viewer_c = v_hs.finish(&resp, &host_id.public_key_bytes()).unwrap();
+
+        // Sealing the very same packet twice (a retransmission) yields two different datagrams
+        // with consecutive sequence numbers: no (key, nonce) pair is ever reused.
+        let pkt = WirePacket::new(
+            PacketHeader::new(MsgType::VideoData, PacketFlags::NONE, 0x3333, 9, 4, 10, 0),
+            Bytes::from_static(b"same-shard"),
+        );
+        let a = host_c.seal(&pkt).unwrap();
+        let b = host_c.seal(&pkt).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(PacketHeader::decode(&a).unwrap().seq, 0);
+        assert_eq!(PacketHeader::decode(&b).unwrap().seq, 1);
+        assert_eq!(host_c.tx_seq(), 2);
+
+        // Out-of-order arrival is fine; each datagram is accepted exactly once.
+        assert_eq!(viewer_c.open(&b).unwrap().payload, pkt.payload);
+        assert_eq!(viewer_c.last_rx_seq(), 1);
+        assert_eq!(viewer_c.open(&a).unwrap().payload, pkt.payload);
+        assert_eq!(viewer_c.last_rx_seq(), 0);
+        assert!(matches!(viewer_c.open(&a), Err(ProtocolError::ReplayDetected { .. })));
+        assert!(matches!(viewer_c.open(&b), Err(ProtocolError::ReplayDetected { .. })));
+
+        // Tampering with the sequence breaks authentication (it is part of the AAD and nonce).
+        let c = host_c.seal(&pkt).unwrap();
+        let mut forged = c.to_vec();
+        forged[9] ^= 0x40;
+        assert!(viewer_c.open(&forged).is_err());
+        assert!(viewer_c.open(&c).is_ok());
+    }
+
+    #[test]
+    fn replay_window_tolerates_reordering_and_rejects_very_old_packets() {
+        let host_id = DeviceIdentity::generate();
+        let (v_hs, init) = ViewerHandshake::start(0x4444);
+        let (resp, mut host_c) = host_accept_handshake(0x4444, &host_id, &init).unwrap();
+        let mut viewer_c = v_hs.finish(&resp, &host_id.public_key_bytes()).unwrap();
+        let pkt = WirePacket::new(
+            PacketHeader::new(MsgType::Keepalive, PacketFlags::NONE, 0x4444, 0, 0, 1, 0),
+            Bytes::from_static(b"k"),
+        );
+        let wires: Vec<Bytes> = (0..20_000).map(|_| host_c.seal(&pkt).unwrap()).collect();
+        // Deliver 0..20000 except a few held back.
+        for (i, w) in wires.iter().enumerate() {
+            if i != 100 && i != 19_000 {
+                viewer_c.open(w).unwrap();
+            }
+        }
+        // 1000 packets late: still inside the window.
+        assert!(viewer_c.open(&wires[19_000]).is_ok());
+        // 19900 packets late: outside the 16384-packet window.
+        assert!(matches!(viewer_c.open(&wires[100]), Err(ProtocolError::ReplayDetected { .. })));
+    }
+
+    #[test]
+    fn chroma_requests_are_clamped_to_what_the_host_can_encode() {
+        let mac = chroma_flags::YUV420_8 | chroma_flags::YUV420_10;
+        assert_eq!(chroma_flags::clamp(ChromaFormat::Yuv444, mac), ChromaFormat::Yuv420);
+        assert_eq!(chroma_flags::clamp(ChromaFormat::Yuv420P10, mac), ChromaFormat::Yuv420P10);
+        let win = mac | chroma_flags::YUV444_8;
+        assert_eq!(chroma_flags::clamp(ChromaFormat::Yuv444, win), ChromaFormat::Yuv444);
     }
 }

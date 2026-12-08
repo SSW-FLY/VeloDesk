@@ -30,6 +30,9 @@ pub(crate) struct DeliveredFrame {
     pub recovered_via_fec: bool,
     /// Number of transport units (slices) the frame was rebuilt from.
     pub slice_count: usize,
+    /// First packet of the frame -> handed to the decoder, including any wait for FEC, NACK
+    /// retransmits or an earlier frame (milliseconds).
+    pub receive_ms: u32,
     pub frame: VideoFramePayload,
 }
 
@@ -44,6 +47,7 @@ struct RxUnit {
     frame_id: u32,
     flags: PacketFlags,
     recovered_via_fec: bool,
+    first_seen_ms: u64,
     body: RxBody,
 }
 
@@ -62,18 +66,20 @@ impl RxUnit {
             frame_id: rf.frame_id,
             flags: rf.flags,
             recovered_via_fec: rf.recovered_via_fec,
+            first_seen_ms: rf.first_seen_ms,
             body,
         }
     }
 
-    /// A unit the decoder can start from without any earlier frame.
-    fn is_resync_point(&self) -> bool {
-        self.flags.is_keyframe()
-            && match &self.body {
-                RxBody::Frame(_) => true,
-                RxBody::Slice(s) => s.slice_idx == 0,
-                RxBody::Corrupt => false,
-            }
+    /// A unit the decoder can start from: a keyframe, or (if the decoder still holds the
+    /// confirmed Long Term References) an LTR refresh frame.
+    fn is_resync_point(&self, allow_ltr: bool) -> bool {
+        let starts_picture = match &self.body {
+            RxBody::Frame(_) => true,
+            RxBody::Slice(s) => s.slice_idx == 0,
+            RxBody::Corrupt => false,
+        };
+        starts_picture && (self.flags.is_keyframe() || (allow_ltr && self.flags.is_ltr_recovery()))
     }
 }
 
@@ -85,6 +91,7 @@ struct SliceAssembly {
     meta: VideoFramePayload,
     flags: PacketFlags,
     recovered_via_fec: bool,
+    first_seen_ms: u64,
 }
 
 /// Counters exposed through `SessionStats`.
@@ -112,6 +119,10 @@ pub(crate) struct VideoReceiver {
     awaiting_since: Option<u64>,
     /// Set when an in-sync chain breaks; the session sends a keyframe request and clears it.
     loss_pending: bool,
+    /// Latest Long Term Reference frame delivered to the decoder (0 = none since the last IDR).
+    confirmed_ltr: u16,
+    /// The decoder was reset or failed: its reference buffers are unknown, only an IDR helps.
+    decoder_reset: bool,
     pub counters: VideoRxCounters,
 }
 
@@ -135,8 +146,28 @@ impl VideoReceiver {
             slice: None,
             awaiting_since: None,
             loss_pending: false,
+            confirmed_ltr: 0,
+            decoder_reset: false,
             counters: VideoRxCounters::default(),
         }
+    }
+
+    /// Latest LTR frame the decoder holds (reported to the sender as acknowledged).
+    pub fn confirmed_ltr(&self) -> u16 {
+        self.confirmed_ltr
+    }
+
+    /// LTR the sender may refresh from after a loss, or 0 if only an IDR can resync the decoder.
+    pub fn recovery_ltr(&self) -> u16 {
+        if self.ltr_resync_allowed() {
+            self.confirmed_ltr
+        } else {
+            0
+        }
+    }
+
+    fn ltr_resync_allowed(&self) -> bool {
+        self.confirmed_ltr != 0 && !self.decoder_reset
     }
 
     pub fn set_max_wait_ms(&mut self, max_wait_ms: u64) {
@@ -153,8 +184,11 @@ impl VideoReceiver {
         std::mem::take(&mut self.loss_pending)
     }
 
-    /// Drop everything until the next keyframe (e.g. the decoder reported an error).
+    /// Drop everything until the next IDR keyframe (the decoder reported an error or a frame
+    /// could not be handed to it, so its reference state is unknown).
     pub fn force_resync(&mut self, now_ms: u64) {
+        self.decoder_reset = true;
+        self.confirmed_ltr = 0;
         self.enter_resync(now_ms);
         self.discard_non_resync_ready();
     }
@@ -235,13 +269,11 @@ impl VideoReceiver {
         let resyncing = self.next.is_none();
         let mut out = Vec::new();
         for id in self.reassembler.in_flight_frame_ids() {
-            // While resyncing only a keyframe can help; earlier P-frames are already useless.
-            if resyncing
-                && !self
-                    .reassembler
-                    .frame_flags(id)
-                    .is_some_and(|f| f.is_keyframe())
-            {
+            // While resyncing only a keyframe / LTR refresh can help; other P-frames are useless.
+            let can_resync = self.reassembler.frame_flags(id).is_some_and(|f| {
+                f.is_keyframe() || (self.ltr_resync_allowed() && f.is_ltr_recovery())
+            });
+            if resyncing && !can_resync {
                 continue;
             }
             let newer_seen = self.max_seen.is_some_and(|m| m > id);
@@ -285,7 +317,8 @@ impl VideoReceiver {
 
     fn discard_non_resync_ready(&mut self) {
         let before = self.ready.len();
-        self.ready.retain(|_, u| u.is_resync_point());
+        let allow_ltr = self.ltr_resync_allowed();
+        self.ready.retain(|_, u| u.is_resync_point(allow_ltr));
         self.counters.frames_discarded += (before - self.ready.len()) as u64;
     }
 
@@ -308,10 +341,11 @@ impl VideoReceiver {
         loop {
             match self.next {
                 None => {
+                    let allow_ltr = self.ltr_resync_allowed();
                     let Some(r) = self
                         .ready
                         .iter()
-                        .find(|(_, u)| u.is_resync_point())
+                        .find(|(_, u)| u.is_resync_point(allow_ltr))
                         .map(|(&id, _)| id)
                     else {
                         break;
@@ -336,11 +370,12 @@ impl VideoReceiver {
                     }
                     // A keyframe completed while an older frame is still missing: the keyframe
                     // supersedes it, so jump ahead instead of waiting for the gap.
+                    let allow_ltr = self.ltr_resync_allowed();
                     let jump = self
                         .ready
                         .iter()
                         .next()
-                        .filter(|(&id, u)| id > n && u.is_resync_point())
+                        .filter(|(&id, u)| id > n && u.is_resync_point(allow_ltr))
                         .map(|(&id, _)| id);
                     match jump {
                         Some(k) => {
@@ -375,11 +410,13 @@ impl VideoReceiver {
                     self.break_chain(now_ms);
                     return;
                 }
+                self.note_delivered(unit.flags, frame.ltr_mark_id);
                 out.push(DeliveredFrame {
                     frame_id: unit.frame_id,
                     flags: unit.flags,
                     recovered_via_fec: unit.recovered_via_fec,
                     slice_count: 1,
+                    receive_ms: now_ms.saturating_sub(unit.first_seen_ms) as u32,
                     frame,
                 });
             }
@@ -400,6 +437,7 @@ impl VideoReceiver {
                         meta,
                         flags: unit.flags,
                         recovered_via_fec: unit.recovered_via_fec,
+                        first_seen_ms: unit.first_seen_ms,
                     });
                 } else {
                     let fits = self.slice.as_ref().is_some_and(|a| {
@@ -431,16 +469,28 @@ impl VideoReceiver {
                         }
                         let mut frame = a.meta;
                         frame.bitstream = joined.freeze();
+                        self.note_delivered(a.flags, frame.ltr_mark_id);
                         out.push(DeliveredFrame {
                             frame_id: a.first_frame_id,
                             flags: a.flags,
                             recovered_via_fec: a.recovered_via_fec,
                             slice_count: a.parts.len(),
+                            receive_ms: now_ms.saturating_sub(a.first_seen_ms) as u32,
                             frame,
                         });
                     }
                 }
             }
+        }
+    }
+
+    /// Tracks the decoder's reference state: an IDR flushes every earlier LTR.
+    fn note_delivered(&mut self, flags: PacketFlags, ltr_mark_id: u16) {
+        if flags.is_keyframe() {
+            self.decoder_reset = false;
+            self.confirmed_ltr = ltr_mark_id;
+        } else if ltr_mark_id != 0 {
+            self.confirmed_ltr = ltr_mark_id;
         }
     }
 

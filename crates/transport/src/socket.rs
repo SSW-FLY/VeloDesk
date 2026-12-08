@@ -15,12 +15,35 @@ pub fn bind_tuned_std_udp_socket(
     addr: SocketAddr,
     target_buf_bytes: usize,
 ) -> std::io::Result<StdUdpSocket> {
+    bind_std(addr, target_buf_bytes, false)
+}
+
+/// Like [`bind_tuned_udp_socket`], with `SO_REUSEPORT` on Unix so several sockets (one per worker
+/// thread) can share the port; Linux spreads incoming flows across them by 4-tuple hash.
+pub fn bind_tuned_udp_socket_reuseport(
+    addr: SocketAddr,
+    target_buf_bytes: usize,
+) -> std::io::Result<UdpSocket> {
+    UdpSocket::from_std(bind_std(addr, target_buf_bytes, true)?)
+}
+
+fn bind_std(
+    addr: SocketAddr,
+    target_buf_bytes: usize,
+    reuse_port: bool,
+) -> std::io::Result<StdUdpSocket> {
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
     };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_nonblocking(true)?;
+    #[cfg(unix)]
+    if reuse_port {
+        sock.set_reuse_port(true)?;
+    }
+    #[cfg(not(unix))]
+    let _ = reuse_port;
     sock.bind(&addr.into())?;
 
     let applied_rx = apply_buffer_ladder(target_buf_bytes, |sz| sock.set_recv_buffer_size(sz));

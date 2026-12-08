@@ -1,18 +1,24 @@
 pub mod abr;
+pub mod batch_io;
 pub mod error;
 pub mod nack;
 pub mod nat;
+pub mod pacer;
 pub mod scheduler;
 pub mod session;
 pub mod socket;
 mod video_rx;
 
 #[cfg(test)]
+mod feedback_tests;
+#[cfg(test)]
 mod loss_recovery_tests;
 
 pub use abr::{AbrConfig, AbrController, FrameAction};
 pub use error::{Result, TransportError};
+pub use batch_io::{BatchSocket, RecvBatch};
 pub use nack::{LossTracker, RetransmitCache};
+pub use pacer::Pacer;
 pub use nat::{
     build_stun_binding_request, build_stun_binding_response, discover_local_lan_candidate,
     discover_local_lan_candidates, parse_stun_binding_request, parse_stun_binding_response,
@@ -21,8 +27,8 @@ pub use nat::{
 pub use scheduler::{OutboundItem, Priority, PriorityScheduler};
 pub use session::{SessionEvent, SessionStats, VeloSession};
 pub use socket::{
-    bind_tuned_std_udp_socket, bind_tuned_udp_socket, DEFAULT_UDP_SOCKET_BUF_BYTES,
-    HIGH_UDP_SOCKET_BUF_BYTES,
+    bind_tuned_std_udp_socket, bind_tuned_udp_socket, bind_tuned_udp_socket_reuseport,
+    DEFAULT_UDP_SOCKET_BUF_BYTES, HIGH_UDP_SOCKET_BUF_BYTES,
 };
 
 #[cfg(test)]
@@ -39,6 +45,21 @@ mod tests {
     };
 
     use super::*;
+
+    fn tagged_packet(frame: u8, i: u8) -> velodesk_protocol::WirePacket {
+        velodesk_protocol::WirePacket::new(
+            velodesk_protocol::PacketHeader::new(
+                velodesk_protocol::MsgType::VideoData,
+                PacketFlags::NONE,
+                0,
+                frame as u32,
+                i as u16,
+                30,
+                0,
+            ),
+            Bytes::from(vec![frame, i]),
+        )
+    }
 
     fn make_paired_sessions() -> (VeloSession, VeloSession) {
         let host_id = DeviceIdentity::generate();
@@ -61,6 +82,7 @@ mod tests {
             height: 1440,
             ltr_mark_id,
             ltr_ref_id: 0,
+            host_latency_us: 0,
             dirty_rects: vec![DirtyRect {
                 x: 0,
                 y: 0,
@@ -127,6 +149,7 @@ mod tests {
             recv_bps: 8_000_000,
             acked_ltr_id: 0,
             acked_frame_id: 0,
+            ..Default::default()
         };
         host.abr_mut().on_feedback(&fb, 100);
         assert!(host.abr().current_fec_ratio() >= 0.20);
@@ -472,6 +495,7 @@ mod tests {
             recv_bps: 3_000_000,
             acked_ltr_id: 0,
             acked_frame_id: 0,
+            ..Default::default()
         };
         // Five rapid 50ms feedbacks within 250ms must only trigger ONE decrease step!
         for t in [100u64, 150, 200, 250, 300] {
@@ -486,17 +510,17 @@ mod tests {
         let mut sched = PriorityScheduler::new(64);
         // Queue IDR frame #1 (30 shards) and begin transmitting shard 0.
         for i in 0..30u8 {
-            sched.push_p1_video(1, true, Bytes::from(vec![1u8, i]));
+            sched.push_p1_video(1, true, tagged_packet(1, i));
         }
         let first = sched.pop_next().unwrap();
         assert_eq!(first.0, Priority::P1Media);
 
         // Queue stale P-frame #2 (30 shards), then new P-frame #3 (20 shards) causing overflow.
         for i in 0..30u8 {
-            sched.push_p1_video(2, false, Bytes::from(vec![2u8, i]));
+            sched.push_p1_video(2, false, tagged_packet(2, i));
         }
         for i in 0..20u8 {
-            sched.push_p1_video(3, false, Bytes::from(vec![3u8, i]));
+            sched.push_p1_video(3, false, tagged_packet(3, i));
         }
         assert_eq!(sched.dropped_p1_frames, 1, "must evict whole stale P-frame #2");
 
@@ -504,8 +528,8 @@ mod tests {
         let mut idr_remaining = 0usize;
         let mut p2_seen = 0usize;
         let mut p3_seen = 0usize;
-        while let Some((_, OutboundItem::SealedDatagram(d))) = sched.pop_next() {
-            match d[0] {
+        while let Some((_, OutboundItem::Packet(d))) = sched.pop_next() {
+            match d.payload[0] {
                 1 => idr_remaining += 1,
                 2 => p2_seen += 1,
                 3 => p3_seen += 1,
@@ -551,6 +575,7 @@ mod tests {
                 recv_bps: 80_000_000,
                 acked_ltr_id: 0,
                 acked_frame_id: 0,
+                ..Default::default()
             },
             20,
         );
@@ -561,6 +586,7 @@ mod tests {
             height: 2160,
             ltr_mark_id: 1,
             ltr_ref_id: 0,
+            host_latency_us: 0,
             dirty_rects: vec![],
             bitstream: Bytes::from((0..600_000).map(|i| ((i * 53) & 0xFF) as u8).collect::<Vec<_>>()),
         };
@@ -611,6 +637,7 @@ mod tests {
             recv_bps: 100_000_000,
             acked_ltr_id: 0,
             acked_frame_id: 0,
+            ..Default::default()
         };
         for i in 1..=30u64 {
             abr.on_feedback(&clean, i * 50);
@@ -627,6 +654,7 @@ mod tests {
             recv_bps: 4_000_000,
             acked_ltr_id: 0,
             acked_frame_id: 0,
+            ..Default::default()
         };
         for i in 1..=25u64 {
             abr.on_feedback(&congested, 2000 + i * 350);
@@ -654,6 +682,7 @@ mod tests {
                 recv_bps: 80_000_000,
                 acked_ltr_id: 0,
                 acked_frame_id: 0,
+                ..Default::default()
             },
             10,
         );
@@ -675,6 +704,7 @@ mod tests {
                     height: 2160,
                     ltr_mark_id: if s_idx == 0 { 1 } else { 0 },
                     ltr_ref_id: 0,
+                    host_latency_us: 0,
                     dirty_rects: vec![],
                     bitstream: Bytes::from(band),
                 },

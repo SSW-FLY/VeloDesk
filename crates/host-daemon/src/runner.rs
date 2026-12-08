@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use velodesk_capture::{
     enumerate_displays, start_native_capturer, CaptureConfig, CaptureError, PixelFormat,
     ScreenCapturer, SyntheticCapturer,
 };
-use velodesk_codec::{create_hardware_encoder_for_surface, EncoderConfig};
+use velodesk_codec::{create_hardware_encoder_for_surface, EncodeRequest, EncoderConfig, VideoEncoder};
 use velodesk_input::{create_native_injector, ClipboardSync, NoopInjector, PlatformOs};
 use velodesk_protocol::{
     chroma_flags, codec_flags, feature_flags, host_accept_handshake, split_annexb_vcl_slices,
@@ -26,11 +27,12 @@ use velodesk_protocol::{
 };
 use velodesk_transport::{
     bind_tuned_udp_socket, discover_local_lan_candidates, race_udp_hole_punch,
-    stun_discover_reflexive, AbrConfig, Priority, SessionEvent, VeloSession,
+    stun_discover_reflexive, AbrConfig, BatchSocket, Pacer, RecvBatch, SessionEvent, VeloSession,
     DEFAULT_UDP_SOCKET_BUF_BYTES,
 };
 
 use crate::config::{HostConfig, LocalAuthGuard, QualityPreset};
+use crate::recovery::{LtrBook, RecoveryAction, RecoveryPolicy};
 
 #[derive(Debug, Clone)]
 pub struct HostRuntimeStatus {
@@ -61,6 +63,13 @@ struct EncodeControl {
     max_fps: u8,
     refinement_delay_ms: u64,
     idr_generation: u64,
+    /// Run the encoder with Long Term References (slower, but losses resync without IDRs).
+    loss_resilient: bool,
+    /// Latest LTR ID the viewer confirmed (acknowledged to the encoder).
+    ltr_ack_id: u16,
+    /// Bumped to request an LTR refresh from `ltr_refresh_id`.
+    ltr_refresh_generation: u64,
+    ltr_refresh_id: u16,
     shutdown: bool,
 }
 
@@ -72,8 +81,13 @@ struct HostSessionState {
     negotiated_slices: u8,
     drs_scale_pct: u8,
     last_drs_change: Instant,
-    last_idr_req: Instant,
     idr_generation: u64,
+    recovery: RecoveryPolicy,
+    /// Set by the encode worker: the running encoder emits LTR frames.
+    encoder_ltr: Arc<AtomicBool>,
+    ltr_ack_id: u16,
+    ltr_refresh_generation: u64,
+    ltr_refresh_id: u16,
 }
 
 enum WorkerMsg {
@@ -90,6 +104,13 @@ struct EncodedFrameMsg {
     chroma: ChromaFormat,
     is_keyframe: bool,
     is_refinement: bool,
+    /// LTR ID of this frame (0 if it is not a Long Term Reference).
+    ltr_mark_id: u16,
+    /// LTR refresh frame predicted from the viewer-confirmed LTR `ltr_ref_id`.
+    ltr_refresh: bool,
+    ltr_ref_id: u16,
+    /// When the encoded screen content was captured.
+    captured_at: Instant,
     dirty_rects: Vec<DirtyRect>,
     bitstream: Bytes,
 }
@@ -593,10 +614,20 @@ async fn handle_host_udp_session(
         let _ = session.probe_mtu(LAN_UDP_PACKET_LEN as u16, 0);
     }
 
-    let mut injector = create_native_injector().unwrap_or_else(|e| {
-        warn!(session_id, error = %e, "native input injector unavailable; keyboard/mouse injection disabled");
-        Box::new(NoopInjector)
-    });
+    // Input injection runs on its own thread: a slow OS injection call (or a blocked desktop
+    // switch) must never delay receiving, NACK handling or paced sending.
+    let (input_tx, input_rx) = std::sync::mpsc::channel::<InputEvent>();
+    let input_thread = std::thread::Builder::new()
+        .name(format!("velodesk-input-{session_id}"))
+        .spawn(move || {
+            let mut injector = create_native_injector().unwrap_or_else(|e| {
+                warn!(session_id, error = %e, "native input injector unavailable; keyboard/mouse injection disabled");
+                Box::new(NoopInjector)
+            });
+            while let Ok(ev) = input_rx.recv() {
+                let _ = injector.inject(ev);
+            }
+        })?;
     let mut clipboard = ClipboardSync::native();
     clipboard.snapshot_current();
     let mut last_clipboard_poll = Instant::now();
@@ -615,9 +646,15 @@ async fn handle_host_udp_session(
         max_fps: abr_cfg.max_fps,
         refinement_delay_ms: abr_cfg.idle_refinement_delay_ms,
         idr_generation: 1,
+        loss_resilient: is_relay,
+        ltr_ack_id: 0,
+        ltr_refresh_generation: 0,
+        ltr_refresh_id: 0,
         shutdown: false,
     });
     let (encoded_tx, mut encoded_rx) = mpsc::channel::<WorkerMsg>(8);
+    let encoder_ltr = Arc::new(AtomicBool::new(false));
+    let encoder_ltr_worker = encoder_ltr.clone();
 
     let enc_thread = std::thread::Builder::new()
         .name(format!("velodesk-enc-{session_id}"))
@@ -627,12 +664,12 @@ async fn handle_host_udp_session(
                 use_synthetic_fallback,
                 ctrl_rx,
                 encoded_tx,
+                encoder_ltr_worker,
             );
         })?;
 
     let start = Instant::now();
     let mut last_rx = Instant::now();
-    let mut ltr_counter: u16 = 1;
     let mut logged_first_send = false;
     let mut hs_state = HostSessionState {
         active_display_id: initial_display_id,
@@ -642,30 +679,32 @@ async fn handle_host_udp_session(
         negotiated_slices: 1,
         drs_scale_pct: 100,
         last_drs_change: Instant::now() - Duration::from_secs(5),
-        last_idr_req: Instant::now() - Duration::from_secs(1),
         idr_generation: 1,
+        recovery: RecoveryPolicy::new(is_relay),
+        encoder_ltr,
+        ltr_ack_id: 0,
+        ltr_refresh_generation: 0,
+        ltr_refresh_id: 0,
     };
 
     // 5ms lightweight maintenance tick (never throttles 60/120fps event-driven capture or P0 receive!).
     let mut tick_interval = tokio::time::interval(Duration::from_millis(5));
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // Flush initial Capabilities + DisplayList + PMTUD probe immediately.
-    flush_outbound_paced(
-        &socket,
-        peer_addr,
-        &mut session,
-        is_relay,
-        &start,
-        &mut last_rx,
-        &mut injector,
-        &mut clipboard,
-        &mut hs_state,
-        &host_caps,
-        &ctrl_tx,
+    // Batched UDP I/O (GSO/GRO, recvmmsg, USO/URO where available) and a leaky-bucket pacer.
+    let batch_sock = BatchSocket::new(socket.clone())?;
+    let mut rx_batch = RecvBatch::new(batch_sock.gro_segments());
+    let mut pacer = Pacer::new(Pacer::MIN_RATE_BPS);
+    info!(
         session_id,
-    )
-    .await;
+        gso_segments = batch_sock.max_gso_segments(),
+        gro_segments = batch_sock.gro_segments(),
+        "UDP batching capabilities"
+    );
+
+    // Flush initial Capabilities + DisplayList + PMTUD probe immediately.
+    let mut pace_at =
+        flush_outbound(&batch_sock, peer_addr, &mut session, &mut pacer, &start).await;
 
     loop {
         if last_rx.elapsed() > Duration::from_secs(30) {
@@ -676,45 +715,30 @@ async fn handle_host_udp_session(
         tokio::select! {
             biased;
 
-            // 1. Highest priority: incoming UDP datagrams (P0 input, NACK, Feedback, Capabilities, PMTUD).
-            recv = socket.recv_from(&mut recv_buf) => {
-                if let Ok((n, _)) = recv {
-                    let now_ms = start.elapsed().as_millis() as u64;
-                    process_host_datagram(
-                        &mut recv_buf[..n],
-                        now_ms,
-                        &mut session,
-                        &mut last_rx,
-                        &mut injector,
-                        &mut clipboard,
-                        &mut hs_state,
-                        &host_caps,
-                        &ctrl_tx,
-                        session_id,
-                    );
-                    // Opportunistically drain burst of already-queued control/NACK datagrams.
-                    for _ in 0..64 {
-                        match socket.try_recv_from(&mut recv_buf) {
-                            Ok((m, _)) => {
-                                let now_ms = start.elapsed().as_millis() as u64;
-                                process_host_datagram(
-                                    &mut recv_buf[..m],
-                                    now_ms,
-                                    &mut session,
-                                    &mut last_rx,
-                                    &mut injector,
-                                    &mut clipboard,
-                                    &mut hs_state,
-                                    &host_caps,
-                                    &ctrl_tx,
-                                    session_id,
-                                );
-                            }
-                            Err(_) => break,
-                        }
-                    }
+            // 1. Highest priority: incoming UDP datagrams (P0 input, NACK, Feedback, Capabilities, PMTUD),
+            // read in batches.
+            recv = batch_sock.recv(&mut rx_batch) => {
+                if recv.is_ok() {
+                    rx_batch.for_each(|datagram, _| {
+                        let now_ms = start.elapsed().as_millis() as u64;
+                        process_host_datagram(
+                            datagram,
+                            now_ms,
+                            &mut session,
+                            &mut last_rx,
+                            &input_tx,
+                            &mut clipboard,
+                            &mut hs_state,
+                            &host_caps,
+                            &ctrl_tx,
+                            session_id,
+                        );
+                    });
                 }
             }
+
+            // Pacer budget available again for queued media.
+            _ = tokio::time::sleep_until(pace_at.unwrap_or_else(tokio::time::Instant::now)), if pace_at.is_some() => {}
 
             // 2. Freshly encoded video frame or hardware cursor update from dedicated capture/encode OS thread.
             maybe_msg = encoded_rx.recv() => {
@@ -742,13 +766,17 @@ async fn handle_host_udp_session(
                         if enc_msg.is_refinement {
                             flags = flags.with(PacketFlags::REFINEMENT);
                         }
-                        let ltr_mark = if enc_msg.is_keyframe {
-                            let id = ltr_counter;
-                            ltr_counter = ltr_counter.wrapping_add(1).max(1);
-                            id
-                        } else {
+                        if enc_msg.ltr_refresh {
+                            flags = flags.with(PacketFlags::LTR_RECOVERY);
+                        }
+                        let ltr_mark = enc_msg.ltr_mark_id;
+                        // A refinement re-encodes an old capture: its age is not a latency sample.
+                        let host_latency_us = if enc_msg.is_refinement {
                             0
+                        } else {
+                            enc_msg.captured_at.elapsed().as_micros().clamp(1, u32::MAX as u128) as u32
                         };
+                        let ltr_ref = if enc_msg.ltr_refresh { enc_msg.ltr_ref_id } else { 0 };
 
                         if !logged_first_send {
                             logged_first_send = true;
@@ -788,7 +816,8 @@ async fn handle_host_udp_session(
                                         width: enc_msg.width,
                                         height: enc_msg.height,
                                         ltr_mark_id: if idx == 0 { ltr_mark } else { 0 },
-                                        ltr_ref_id: 0,
+                                        ltr_ref_id: if idx == 0 { ltr_ref } else { 0 },
+                                        host_latency_us: if idx == 0 { host_latency_us } else { 0 },
                                         dirty_rects: if idx == 0 {
                                             enc_msg.dirty_rects.clone()
                                         } else {
@@ -811,7 +840,8 @@ async fn handle_host_udp_session(
                                 width: enc_msg.width,
                                 height: enc_msg.height,
                                 ltr_mark_id: ltr_mark,
-                                ltr_ref_id: 0,
+                                ltr_ref_id: ltr_ref,
+                                host_latency_us,
                                 dirty_rects: enc_msg.dirty_rects,
                                 bitstream: enc_msg.bitstream,
                             };
@@ -866,6 +896,16 @@ async fn handle_host_udp_session(
             hs_state.last_drs_change = Instant::now();
         }
 
+        let loss_resilient = hs_state.recovery.poll(Instant::now());
+        if loss_resilient != ctrl_tx.borrow().loss_resilient {
+            info!(
+                session_id,
+                loss_resilient,
+                "switching encoder mode (LTR loss recovery {})",
+                if loss_resilient { "on" } else { "off" }
+            );
+        }
+
         // Push latest ABR / DRS / display / chroma parameters to the capture/encode worker.
         ctrl_tx.send_modify(|c| {
             c.codec = hs_state.negotiated_codec;
@@ -877,28 +917,23 @@ async fn handle_host_udp_session(
             c.current_fps = session.abr().current_fps();
             c.max_fps = hs_state.negotiated_max_fps;
             c.idr_generation = hs_state.idr_generation;
+            c.loss_resilient = loss_resilient;
+            c.ltr_ack_id = hs_state.ltr_ack_id;
+            c.ltr_refresh_generation = hs_state.ltr_refresh_generation;
+            c.ltr_refresh_id = hs_state.ltr_refresh_id;
         });
 
-        // Drain outbound P0 -> P1 -> P2 with responsive micro-pacing that interleaves incoming P0 checks.
-        flush_outbound_paced(
-            &socket,
-            peer_addr,
-            &mut session,
-            is_relay,
-            &start,
-            &mut last_rx,
-            &mut injector,
-            &mut clipboard,
-            &mut hs_state,
-            &host_caps,
-            &ctrl_tx,
-            session_id,
-        )
-        .await;
+        // Send control immediately and media as the pacer allows; the loop never blocks on pacing.
+        pace_at = flush_outbound(&batch_sock, peer_addr, &mut session, &mut pacer, &start).await;
     }
 
     ctrl_tx.send_modify(|c| c.shutdown = true);
     drop(encoded_rx);
+    drop(input_tx);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = input_thread.join();
+    })
+    .await;
     let _ = tokio::task::spawn_blocking(move || {
         let _ = enc_thread.join();
     })
@@ -913,7 +948,7 @@ fn process_host_datagram(
     now_ms: u64,
     session: &mut VeloSession,
     last_rx: &mut Instant,
-    injector: &mut Box<dyn velodesk_input::InputInjector>,
+    input_tx: &std::sync::mpsc::Sender<InputEvent>,
     clipboard: &mut ClipboardSync,
     state: &mut HostSessionState,
     host_caps: &SessionCapabilities,
@@ -948,7 +983,7 @@ fn process_host_datagram(
                     }
                 }
                 SessionEvent::Input(inp) => {
-                    let _ = injector.inject(inp);
+                    let _ = input_tx.send(inp);
                 }
                 SessionEvent::Clipboard(clip) => match clip.decode_utf8_text() {
                     Ok(Some(text)) => {
@@ -959,11 +994,26 @@ fn process_host_datagram(
                     Ok(None) => {}
                     Err(e) => warn!(session_id, error = %e, "failed to decode remote clipboard"),
                 },
-                SessionEvent::KeyframeRequested(_) => {
-                    if state.last_idr_req.elapsed() >= Duration::from_millis(350) {
-                        state.last_idr_req = Instant::now();
-                        state.idr_generation = state.idr_generation.wrapping_add(1);
+                SessionEvent::KeyframeRequested(req) => {
+                    let encoder_ltr = state.encoder_ltr.load(Ordering::Acquire);
+                    match state.recovery.on_resync_request(
+                        req.preferred_ltr_id,
+                        encoder_ltr,
+                        Instant::now(),
+                    ) {
+                        RecoveryAction::None => {}
+                        RecoveryAction::Idr => {
+                            state.idr_generation = state.idr_generation.wrapping_add(1);
+                        }
+                        RecoveryAction::LtrRefresh(ltr_id) => {
+                            state.ltr_refresh_id = ltr_id;
+                            state.ltr_refresh_generation =
+                                state.ltr_refresh_generation.wrapping_add(1);
+                        }
                     }
+                }
+                SessionEvent::FeedbackReceived(fb) => {
+                    state.ltr_ack_id = fb.acked_ltr_id;
                 }
                 SessionEvent::DisplayConfig(DisplayConfigMsg::Capabilities(viewer_caps)) => {
                     let neg = SessionCapabilities::negotiate(host_caps, &viewer_caps);
@@ -1009,7 +1059,12 @@ fn process_host_datagram(
                     }
                     let _ = session.send_display_config(&list_msg, now_ms);
                 }
-                SessionEvent::DisplayConfig(DisplayConfigMsg::RequestChroma { chroma }) => {
+                SessionEvent::DisplayConfig(DisplayConfigMsg::RequestChroma { chroma: requested }) => {
+                    // Only formats this host can really encode (VideoToolbox has no 4:4:4 HEVC).
+                    let chroma = chroma_flags::clamp(requested, host_caps.chromas);
+                    if chroma != requested {
+                        warn!(session_id, ?requested, ?chroma, "requested chroma not supported by this host; using fallback");
+                    }
                     state.negotiated_chroma = chroma;
                     state.idr_generation = state.idr_generation.wrapping_add(1);
                     ctrl_tx.send_modify(|c| {
@@ -1027,92 +1082,34 @@ fn process_host_datagram(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn flush_outbound_paced(
-    socket: &UdpSocket,
+/// Sends everything the pacer allows right now; returns when to come back for queued media.
+async fn flush_outbound(
+    sock: &BatchSocket,
     peer_addr: SocketAddr,
     session: &mut VeloSession,
-    is_relay: bool,
+    pacer: &mut Pacer,
     start: &Instant,
-    last_rx: &mut Instant,
-    injector: &mut Box<dyn velodesk_input::InputInjector>,
-    clipboard: &mut ClipboardSync,
-    state: &mut HostSessionState,
-    host_caps: &SessionCapabilities,
-    ctrl_tx: &watch::Sender<EncodeControl>,
-    session_id: u32,
-) {
-    let now_ms = start.elapsed().as_millis() as u64;
-    let Ok(batch) = session.drain_outbound(2048, now_ms) else {
-        return;
-    };
-    if batch.is_empty() {
-        return;
-    }
-
-    let media_cnt = batch.iter().filter(|(p, _)| *p != Priority::P0Control).count();
-    let target_bps = session.abr().current_bps().max(2_000_000) as u64;
-    let mtu_bits = (session.video_mtu() as u64) * 8;
-    // Burst size scales with link rate so 100Mbps LAN streams smoothly without micro-stalls.
-    let burst_cap = if is_relay {
-        8usize
-    } else if target_bps >= 40_000_000 {
-        24usize
-    } else {
-        16usize
-    };
-    let total_bursts = media_cnt.div_ceil(burst_cap);
-    // Compute theoretical wire time for one burst at 1.4x target_bps, capped to <= 6ms/3ms per frame.
-    let max_pacing_us: u64 = if is_relay { 6_000 } else { 2_500 };
-    let wire_burst_us = ((burst_cap as u64) * mtu_bits * 1_000_000) / (target_bps * 14 / 10).max(1);
-    let spacing_us = if total_bursts > 1 {
-        wire_burst_us.min(max_pacing_us / (total_bursts as u64)).clamp(40, 450)
-    } else {
-        0
-    };
-
-    let pacing_deadline = Instant::now() + Duration::from_micros(max_pacing_us);
-    let mut media_since_yield = 0usize;
-    let mut rx_scratch = [0u8; 2048];
-
-    for (prio, datagram) in batch {
-        let _ = socket.send_to(&datagram, peer_addr).await;
-        if prio != Priority::P0Control && spacing_us > 0 {
-            media_since_yield += 1;
-            if media_since_yield >= burst_cap {
-                media_since_yield = 0;
-                // Interleave non-blocking P0 receive check during big 4K IDR transmission!
-                for _ in 0..8 {
-                    match socket.try_recv_from(&mut rx_scratch) {
-                        Ok((m, _)) => {
-                            let ts = start.elapsed().as_millis() as u64;
-                            process_host_datagram(
-                                &mut rx_scratch[..m],
-                                ts,
-                                session,
-                                last_rx,
-                                injector,
-                                clipboard,
-                                state,
-                                host_caps,
-                                ctrl_tx,
-                                session_id,
-                            );
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let now = Instant::now();
-                if now < pacing_deadline {
-                    let next = (now + Duration::from_micros(spacing_us)).min(pacing_deadline);
-                    while Instant::now() < next {
-                        tokio::task::yield_now().await;
-                        std::hint::spin_loop();
-                    }
-                }
-            }
+) -> Option<tokio::time::Instant> {
+    let now = start.elapsed();
+    let fps = session.abr().current_fps().max(1) as u64;
+    let frame_interval = Duration::from_micros(1_000_000 / fps);
+    let batch = session
+        .drain_outbound_paced(
+            pacer,
+            frame_interval,
+            now.as_millis() as u64,
+            now.as_micros() as u64,
+        )
+        .unwrap_or_default();
+    if !batch.is_empty() {
+        let datagrams: Vec<Bytes> = batch.into_iter().map(|(_, d)| d).collect();
+        if let Err(e) = sock.send_all(peer_addr, &datagrams).await {
+            tracing::debug!(error = %e, "UDP send failed");
         }
     }
+    session.has_queued_media().then(|| {
+        tokio::time::Instant::now() + pacer.time_until_ready().max(Duration::from_micros(200))
+    })
 }
 
 fn preferred_capture_format(chroma: ChromaFormat) -> PixelFormat {
@@ -1138,6 +1135,7 @@ fn run_capture_encode_worker(
     use_synthetic_fallback: bool,
     ctrl_rx: watch::Receiver<EncodeControl>,
     encoded_tx: mpsc::Sender<WorkerMsg>,
+    encoder_ltr: Arc<AtomicBool>,
 ) {
     let initial = *ctrl_rx.borrow();
     let mut active_display_id = initial.display_id;
@@ -1175,15 +1173,12 @@ fn run_capture_encode_worker(
         }
     };
 
-    let mut encoder: Option<(
-        u16,
-        u16,
-        VideoCodec,
-        ChromaFormat,
-        u8,
-        Box<dyn velodesk_codec::VideoEncoder>,
-    )> = None;
+    let mut encoder: Option<ActiveEncoder> = None;
+    let mut ltr_book = LtrBook::new();
+    let mut acked_ltr_id: u16 = 0;
+    let mut seen_ltr_refresh_gen: u64 = initial.ltr_refresh_generation;
     let mut last_captured: Option<velodesk_capture::CapturedFrame> = None;
+    let mut last_captured_at = Instant::now();
     let mut has_pending_dirty = false;
     let mut pending_dirty_ratio = 0.0f32;
     let mut logged_first_capture = false;
@@ -1236,9 +1231,16 @@ fn run_capture_encode_worker(
             }
         }
 
-        // Event-driven capture wait (4ms steady-state keeps 120fps latency tight without busy-looping).
-        let poll_ms = if last_captured.is_none() { 25 } else { 4 };
-        let captured = match capturer.next_frame(Duration::from_millis(poll_ms)) {
+        // Event-driven capture wait. A dirty frame that is only waiting for the frame interval is
+        // encoded exactly when the interval elapses instead of after the next capture event.
+        let wait = capture_wait(
+            last_captured.is_some(),
+            ctrl.idr_generation != seen_idr_gen
+                || ctrl.ltr_refresh_generation != seen_ltr_refresh_gen,
+            has_pending_dirty.then(|| frame_interval(&ctrl, pending_dirty_ratio)),
+            last_encode_at.elapsed(),
+        );
+        let captured = match capturer.next_frame(wait) {
             Ok(opt) => opt,
             Err(CaptureError::DesktopSwitched) => {
                 info!(session_id, "active desktop switched (lock screen <-> desktop); reinitializing capturer");
@@ -1282,6 +1284,7 @@ fn run_capture_encode_worker(
             last_dirty_at = Instant::now();
             refinement_pending = true;
             last_captured = Some(f);
+            last_captured_at = Instant::now();
         }
 
         // Apply closed-loop DRS scale (on macOS via SCK GPU resize; on Windows via D3D11 VP GPU resize).
@@ -1299,20 +1302,13 @@ fn run_capture_encode_worker(
         };
 
         let force_idr = ctrl.idr_generation != seen_idr_gen;
+        let want_ltr_refresh = ctrl.ltr_refresh_generation != seen_ltr_refresh_gen;
         let mut is_refinement = false;
         let mut encode_bps = ctrl.target_bps;
-        let should_encode = if force_idr {
+        let should_encode = if force_idr || want_ltr_refresh {
             true
         } else if has_pending_dirty {
-            let eff_fps = if pending_dirty_ratio < 0.03 {
-                ctrl.current_fps.min(30)
-            } else {
-                ctrl.current_fps
-            }
-            .max(10);
-            // Microsecond pacing supports up to 120fps (8,333 us) cleanly!
-            let min_interval_us = 1_000_000u128 / (eff_fps as u128);
-            if last_encode_at.elapsed().as_micros() >= min_interval_us {
+            if last_encode_at.elapsed() >= frame_interval(&ctrl, pending_dirty_ratio) {
                 has_pending_dirty = false;
                 pending_dirty_ratio = 0.0;
                 true
@@ -1362,12 +1358,13 @@ fn run_capture_encode_worker(
             1
         };
 
-        let need_recreate = encoder.as_ref().is_none_or(|(w, h, c, ch, sl, _)| {
-            *w != enc_target_w
-                || *h != enc_target_h
-                || *c != ctrl.codec
-                || *ch != ctrl.chroma
-                || *sl != want_slices
+        let need_recreate = encoder.as_ref().is_none_or(|a| {
+            a.width != enc_target_w
+                || a.height != enc_target_h
+                || a.codec != ctrl.codec
+                || a.chroma != ctrl.chroma
+                || a.slices != want_slices
+                || a.loss_resilient != ctrl.loss_resilient
         });
         let mut request_kf = force_idr;
         if need_recreate {
@@ -1380,6 +1377,7 @@ fn run_capture_encode_worker(
                     codec: ctrl.codec,
                     chroma: ctrl.chroma,
                     slices_per_frame: want_slices,
+                    loss_resilient: ctrl.loss_resilient,
                 },
                 Some(&frame.surface),
             ) {
@@ -1396,16 +1394,23 @@ fn run_capture_encode_worker(
                         enc_h,
                         fps = ctrl.max_fps,
                         gpu_zero_copy = frame.surface.is_gpu_zero_copy(),
+                        loss_resilient = ctrl.loss_resilient,
+                        ltr = enc.supports_ltr(),
                         "video encoder ready"
                     );
-                    encoder = Some((
-                        enc_target_w,
-                        enc_target_h,
-                        ctrl.codec,
-                        ctrl.chroma,
-                        want_slices,
+                    encoder_ltr.store(enc.supports_ltr(), Ordering::Release);
+                    encoder = Some(ActiveEncoder {
+                        width: enc_target_w,
+                        height: enc_target_h,
+                        codec: ctrl.codec,
+                        chroma: ctrl.chroma,
+                        slices: want_slices,
+                        loss_resilient: ctrl.loss_resilient,
                         enc,
-                    ));
+                    });
+                    // A new encoder has no references: start with an IDR, forget old LTRs.
+                    ltr_book.clear();
+                    acked_ltr_id = 0;
                     request_kf = true;
                     last_bitrate = encode_bps;
                 }
@@ -1422,17 +1427,44 @@ fn run_capture_encode_worker(
             }
         }
 
-        if let Some((_, _, _, _, _, enc)) = &mut encoder {
+        if let Some(ActiveEncoder { enc, .. }) = &mut encoder {
             if encode_bps.abs_diff(last_bitrate) > 250_000 {
                 let _ = enc.set_bitrate(encode_bps);
                 last_bitrate = encode_bps;
             }
-            match enc.encode_surface(&frame.surface, frame.stride, request_kf) {
+            // Report viewer-confirmed LTRs: only acknowledged LTRs may be refreshed from.
+            if ctrl.ltr_ack_id != acked_ltr_id {
+                acked_ltr_id = ctrl.ltr_ack_id;
+                if let Some(token) = ltr_book.token(acked_ltr_id) {
+                    enc.acknowledge_ltr(token);
+                }
+            }
+            let mut req = EncodeRequest {
+                force_keyframe: request_kf,
+                ltr_refresh: false,
+            };
+            if want_ltr_refresh && !request_kf {
+                match ltr_book.token(ctrl.ltr_refresh_id) {
+                    Some(token) if enc.supports_ltr() => {
+                        // The viewer named this LTR in its request, so it certainly holds it.
+                        enc.acknowledge_ltr(token);
+                        req.ltr_refresh = true;
+                    }
+                    _ => req.force_keyframe = true,
+                }
+            }
+            match enc.encode_surface_with(&frame.surface, frame.stride, req) {
                 Ok(encoded) => {
                     last_encode_at = Instant::now();
                     if encoded.is_keyframe {
                         seen_idr_gen = ctrl.idr_generation;
+                        seen_ltr_refresh_gen = ctrl.ltr_refresh_generation;
+                        // An IDR flushes every reference: earlier LTRs are gone on both sides.
+                        ltr_book.clear();
+                    } else if encoded.ltr_refresh {
+                        seen_ltr_refresh_gen = ctrl.ltr_refresh_generation;
                     }
+                    let ltr_mark_id = encoded.ltr_token.map_or(0, |t| ltr_book.assign(t));
                     let (enc_w, enc_h) = enc.output_size();
                     let msg = EncodedFrameMsg {
                         native_width: if native_w > 0 { native_w } else { enc_w },
@@ -1443,6 +1475,10 @@ fn run_capture_encode_worker(
                         chroma: enc.chroma(),
                         is_keyframe: encoded.is_keyframe,
                         is_refinement,
+                        ltr_mark_id,
+                        ltr_refresh: encoded.ltr_refresh,
+                        ltr_ref_id: ctrl.ltr_refresh_id,
+                        captured_at: last_captured_at,
                         dirty_rects: frame.dirty_rects.clone(),
                         bitstream: encoded.bitstream,
                     };
@@ -1454,11 +1490,56 @@ fn run_capture_encode_worker(
                     }
                 }
                 Err(e) => {
-                    warn!(session_id, error = %e, "encode_surface skipped/priming frame");
+                    // Low-latency rate control may drop a frame to hold the bitrate.
+                    tracing::debug!(session_id, error = %e, "encoder produced no frame");
                 }
             }
         }
     }
+}
+
+/// Encoder bound to the current capture geometry and settings.
+struct ActiveEncoder {
+    width: u16,
+    height: u16,
+    codec: VideoCodec,
+    chroma: ChromaFormat,
+    slices: u8,
+    loss_resilient: bool,
+    enc: Box<dyn VideoEncoder>,
+}
+
+/// How long the worker may block waiting for the next captured frame. A dirty frame that is only
+/// held back by the frame interval must be encoded the moment the interval elapses, not after
+/// the next capture event (up to a whole frame later).
+fn capture_wait(
+    have_frame: bool,
+    resync_pending: bool,
+    pending_interval: Option<Duration>,
+    since_last_encode: Duration,
+) -> Duration {
+    const IDLE_POLL: Duration = Duration::from_millis(4);
+    if !have_frame {
+        Duration::from_millis(25)
+    } else if resync_pending {
+        Duration::ZERO
+    } else if let Some(interval) = pending_interval {
+        interval.saturating_sub(since_last_encode).min(IDLE_POLL)
+    } else {
+        IDLE_POLL
+    }
+}
+
+/// Minimum spacing between encoded frames: full frame rate for large motion, capped at 30fps
+/// for small edits such as typing.
+fn frame_interval(ctrl: &EncodeControl, dirty_ratio: f32) -> Duration {
+    let fps = if dirty_ratio < 0.03 {
+        ctrl.current_fps.min(30)
+    } else {
+        ctrl.current_fps
+    }
+    .max(10);
+    Duration::from_micros(1_000_000 / fps as u64)
 }
 
 async fn send_ws<S>(sink: &mut S, msg: &SignalingMessage) -> Result<(), ()>
@@ -1467,4 +1548,27 @@ where
 {
     let json = serde_json::to_string(msg).map_err(|_| ())?;
     sink.send(Message::Text(json.into())).await.map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_dirty_frame_is_encoded_when_its_interval_elapses() {
+        let interval = Duration::from_micros(8_333); // 120fps
+        // 7ms after the last encode: wait only the remaining ~1.3ms, not a full poll period.
+        let w = capture_wait(true, false, Some(interval), Duration::from_millis(7));
+        assert!(w <= Duration::from_micros(1_400) && w >= Duration::from_micros(1_200), "{w:?}");
+        // Interval already passed: encode now.
+        assert_eq!(
+            capture_wait(true, false, Some(interval), Duration::from_millis(9)),
+            Duration::ZERO
+        );
+        // A resync request (IDR / LTR refresh) never waits.
+        assert_eq!(capture_wait(true, true, None, Duration::ZERO), Duration::ZERO);
+        // Nothing pending: poll for new captures.
+        assert_eq!(capture_wait(true, false, None, Duration::ZERO), Duration::from_millis(4));
+        assert_eq!(capture_wait(false, false, None, Duration::ZERO), Duration::from_millis(25));
+    }
 }

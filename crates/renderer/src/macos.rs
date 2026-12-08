@@ -121,7 +121,9 @@ unsafe impl Send for MacMetalRenderer {}
 unsafe impl Sync for MacMetalRenderer {}
 
 impl MacMetalRenderer {
-    pub fn attach(ns_view: *mut c_void) -> Result<Self> {
+    /// # Safety
+    /// `ns_view` must be a valid `NSView*` that outlives the renderer.
+    pub unsafe fn attach(ns_view: *mut c_void) -> Result<Self> {
         let handle = unsafe { vd_metal_renderer_create(ns_view) };
         if handle.is_null() {
             return Err(RendererError::Init(

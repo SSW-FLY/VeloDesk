@@ -70,7 +70,9 @@ impl NativeRenderer {
         {
             let RenderSurfaceHandle::MacNsView(ns_view) = handle;
             Ok(Self {
-                inner: macos::MacMetalRenderer::attach(ns_view)?,
+                // SAFETY: `RenderSurfaceHandle::MacNsView` carries the live NSView of the window
+                // the renderer is attached to.
+                inner: unsafe { macos::MacMetalRenderer::attach(ns_view)? },
             })
         }
         #[cfg(target_os = "windows")]
@@ -193,6 +195,7 @@ mod tests {
                 codec: VideoCodec::H265,
                 chroma: ChromaFormat::Yuv420,
                 slices_per_frame: 1,
+                loss_resilient: false,
             },
             Some(&surface),
         )
@@ -252,6 +255,7 @@ mod tests {
                 codec: VideoCodec::H265,
                 chroma: ChromaFormat::Yuv420P10,
                 slices_per_frame: 1,
+                loss_resilient: false,
             },
             Some(&surface),
         )

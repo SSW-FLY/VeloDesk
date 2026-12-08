@@ -99,9 +99,28 @@ pub mod codec_flags {
 
 /// Bitmask of supported chroma/bit-depth formats.
 pub mod chroma_flags {
+    use super::ChromaFormat;
+
     pub const YUV420_8: u8 = 1 << 0;
     pub const YUV420_10: u8 = 1 << 1;
     pub const YUV444_8: u8 = 1 << 2;
+
+    pub fn flag_for(chroma: ChromaFormat) -> u8 {
+        match chroma {
+            ChromaFormat::Yuv420 => YUV420_8,
+            ChromaFormat::Yuv420P10 => YUV420_10,
+            ChromaFormat::Yuv444 => YUV444_8,
+        }
+    }
+
+    /// `requested` if `supported` contains it, otherwise 8-bit 4:2:0 (always supported).
+    pub fn clamp(requested: ChromaFormat, supported: u8) -> ChromaFormat {
+        if supported & flag_for(requested) != 0 {
+            requested
+        } else {
+            ChromaFormat::Yuv420
+        }
+    }
 }
 
 /// Bitmask of high-performance transport & codec features.
@@ -616,16 +635,21 @@ pub struct VideoFramePayload {
     pub ltr_mark_id: u16,
     /// Non-zero when this frame is delta-coded against a previously confirmed LTR frame.
     pub ltr_ref_id: u16,
+    /// Host-side latency in microseconds from screen capture until the frame was handed to the
+    /// transport (capture + encode + queueing). 0 = not measured (e.g. a refinement re-encode).
+    pub host_latency_us: u32,
     pub dirty_rects: Vec<DirtyRect>,
     pub bitstream: Bytes,
 }
 
 impl VideoFramePayload {
+    const FIXED_META_LEN: usize = 15;
+
     pub fn encode(&self) -> Result<Bytes> {
         if self.dirty_rects.len() > u8::MAX as usize {
             return Err(ProtocolError::InvalidField("too many dirty_rects"));
         }
-        let meta_len = 11 + self.dirty_rects.len() * 8;
+        let meta_len = Self::FIXED_META_LEN + self.dirty_rects.len() * 8;
         let mut buf = BytesMut::with_capacity(meta_len + self.bitstream.len());
         buf.put_u8(self.codec as u8);
         buf.put_u8(self.chroma as u8);
@@ -633,6 +657,7 @@ impl VideoFramePayload {
         buf.put_u16(self.height);
         buf.put_u16(self.ltr_mark_id);
         buf.put_u16(self.ltr_ref_id);
+        buf.put_u32(self.host_latency_us);
         buf.put_u8(self.dirty_rects.len() as u8);
         for r in &self.dirty_rects {
             buf.put_u16(r.x);
@@ -645,9 +670,9 @@ impl VideoFramePayload {
     }
 
     pub fn decode(mut data: Bytes) -> Result<Self> {
-        if data.len() < 11 {
+        if data.len() < Self::FIXED_META_LEN {
             return Err(ProtocolError::BufferTooShort {
-                expected: 11,
+                expected: Self::FIXED_META_LEN,
                 actual: data.len(),
             });
         }
@@ -657,12 +682,13 @@ impl VideoFramePayload {
         let height = data.get_u16();
         let ltr_mark_id = data.get_u16();
         let ltr_ref_id = data.get_u16();
+        let host_latency_us = data.get_u32();
         let rect_cnt = data.get_u8() as usize;
         let need = rect_cnt * 8;
         if data.len() < need {
             return Err(ProtocolError::BufferTooShort {
-                expected: 11 + need,
-                actual: 11 + data.len(),
+                expected: Self::FIXED_META_LEN + need,
+                actual: Self::FIXED_META_LEN + data.len(),
             });
         }
         let mut dirty_rects = Vec::with_capacity(rect_cnt);
@@ -681,6 +707,7 @@ impl VideoFramePayload {
             height,
             ltr_mark_id,
             ltr_ref_id,
+            host_latency_us,
             dirty_rects,
             bitstream: data,
         })
@@ -988,7 +1015,7 @@ impl NackPacket {
 }
 
 /// Periodic receiver-to-sender congestion & LTR acknowledgement report (16 bytes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FeedbackPacket {
     pub rtt_ms: u16,
     /// Queuing delay trend in milliseconds (positive means queue is building up).
@@ -1001,22 +1028,34 @@ pub struct FeedbackPacket {
     pub acked_ltr_id: u16,
     /// Latest fully reconstructed video frame ID.
     pub acked_frame_id: u32,
+    /// Sender's clock (ms, wrapping) when this feedback was sent.
+    pub send_ts_ms: u32,
+    /// `send_ts_ms` of the latest feedback received from the peer (0 = none yet).
+    pub echo_ts_ms: u32,
+    /// Time between receiving that feedback and sending this one. The peer computes
+    /// `rtt = now - echo_ts_ms - echo_delay_ms` on its own clock, every feedback interval.
+    pub echo_delay_ms: u16,
 }
 
 impl FeedbackPacket {
+    pub const ENCODED_LEN: usize = 26;
+
     pub fn encode(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(16);
+        let mut buf = BytesMut::with_capacity(Self::ENCODED_LEN);
         buf.put_u16(self.rtt_ms);
         buf.put_i16(self.delay_gradient_ms);
         buf.put_u16(self.loss_permille);
         buf.put_u32(self.recv_bps);
         buf.put_u16(self.acked_ltr_id);
         buf.put_u32(self.acked_frame_id);
+        buf.put_u32(self.send_ts_ms);
+        buf.put_u32(self.echo_ts_ms);
+        buf.put_u16(self.echo_delay_ms);
         buf.freeze()
     }
 
     pub fn decode(mut data: &[u8]) -> Result<Self> {
-        ensure_len(data, 16)?;
+        ensure_len(data, Self::ENCODED_LEN)?;
         Ok(Self {
             rtt_ms: data.get_u16(),
             delay_gradient_ms: data.get_i16(),
@@ -1024,6 +1063,9 @@ impl FeedbackPacket {
             recv_bps: data.get_u32(),
             acked_ltr_id: data.get_u16(),
             acked_frame_id: data.get_u32(),
+            send_ts_ms: data.get_u32(),
+            echo_ts_ms: data.get_u32(),
+            echo_delay_ms: data.get_u16(),
         })
     }
 }

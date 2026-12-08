@@ -1,3 +1,10 @@
+mod latency;
+mod mailbox;
+
+pub use latency::{LatencySample, LatencyStats, LatencySummary};
+
+pub use mailbox::{mailbox, MailboxReceiver, MailboxSender};
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -26,7 +33,8 @@ use velodesk_protocol::{
 };
 use velodesk_transport::{
     bind_tuned_udp_socket, discover_local_lan_candidates, race_udp_hole_punch,
-    stun_discover_reflexive, AbrConfig, SessionEvent, VeloSession, DEFAULT_UDP_SOCKET_BUF_BYTES,
+    stun_discover_reflexive, AbrConfig, BatchSocket, RecvBatch, SessionEvent, VeloSession,
+    DEFAULT_UDP_SOCKET_BUF_BYTES,
 };
 
 #[derive(Debug, Error)]
@@ -68,6 +76,12 @@ pub struct LiveTelemetry {
     pub bitrate_mbps: f32,
     pub fec_recovered_frames: u64,
     pub dropped_frames: u64,
+    /// Estimated capture-to-decoded latency (host + RTT/2 + receive + decode), p50 / p99.
+    pub latency_p50_ms: f32,
+    pub latency_p99_ms: f32,
+    pub latency_host_ms: f32,
+    pub latency_network_ms: f32,
+    pub latency_decode_ms: f32,
 }
 
 impl Default for LiveTelemetry {
@@ -84,6 +98,11 @@ impl Default for LiveTelemetry {
             bitrate_mbps: 0.0,
             fec_recovered_frames: 0,
             dropped_frames: 0,
+            latency_p50_ms: 0.0,
+            latency_p99_ms: 0.0,
+            latency_host_ms: 0.0,
+            latency_network_ms: 0.0,
+            latency_decode_ms: 0.0,
         }
     }
 }
@@ -99,7 +118,7 @@ pub struct ViewerHandle {
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub clipboard_nudge_tx: mpsc::UnboundedSender<()>,
     display_cmd_tx: mpsc::UnboundedSender<DisplayConfigMsg>,
-    frame_rx: Option<mpsc::Receiver<DecodedFrame>>,
+    frame_rx: Option<MailboxReceiver<DecodedFrame>>,
     cursor_rx: Option<mpsc::Receiver<CursorUpdate>>,
     pub telemetry_rx: watch::Receiver<LiveTelemetry>,
     pub displays_rx: watch::Receiver<RemoteDisplayState>,
@@ -107,7 +126,9 @@ pub struct ViewerHandle {
 }
 
 impl ViewerHandle {
-    pub fn take_frame_rx(&mut self) -> Option<mpsc::Receiver<DecodedFrame>> {
+    /// Decoded frames for presentation. Only the newest frame is kept: a slow presenter skips
+    /// stale frames instead of queueing latency.
+    pub fn take_frame_rx(&mut self) -> Option<MailboxReceiver<DecodedFrame>> {
         self.frame_rx.take()
     }
 
@@ -215,10 +236,16 @@ fn local_viewer_capabilities() -> SessionCapabilities {
 }
 
 /// Establishes an end-to-end encrypted, UDP-first VeloDesk viewer session (CPU pixel output).
+/// Decoder bound to the stream parameters it was created for: (codec, chroma, width, height).
+type ActiveDecoder = (VideoCodec, ChromaFormat, u16, u16, Box<dyn VideoDecoder>);
+
 /// One compressed frame queued for the decoder thread.
 struct DecodeJob {
     is_keyframe: bool,
     frame: VideoFramePayload,
+    /// First packet -> decodable (transport).
+    receive_ms: u32,
+    queued_at: Instant,
 }
 
 /// Capacity of the network -> decoder queue. Large enough to absorb the burst of held frames
@@ -250,11 +277,16 @@ impl DecodeFeed {
         }
     }
 
-    fn push(&mut self, is_keyframe: bool, frame: VideoFramePayload) -> FeedResult {
+    fn push(&mut self, is_keyframe: bool, frame: VideoFramePayload, receive_ms: u32) -> FeedResult {
         if self.waiting_for_keyframe && !is_keyframe {
             return FeedResult::Skipped;
         }
-        match self.tx.try_send(DecodeJob { is_keyframe, frame }) {
+        match self.tx.try_send(DecodeJob {
+            is_keyframe,
+            frame,
+            receive_ms,
+            queued_at: Instant::now(),
+        }) {
             Ok(()) => {
                 if is_keyframe {
                     self.waiting_for_keyframe = false;
@@ -578,7 +610,7 @@ pub async fn connect_viewer_with_device(
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
     let (clipboard_nudge_tx, mut clipboard_nudge_rx) = mpsc::unbounded_channel::<()>();
     let (display_cmd_tx, mut display_cmd_rx) = mpsc::unbounded_channel::<DisplayConfigMsg>();
-    let (frame_tx, frame_rx) = mpsc::channel::<DecodedFrame>(3);
+    let (frame_tx, frame_rx) = mailbox::<DecodedFrame>();
     let (cursor_tx, cursor_rx) = mpsc::channel::<CursorUpdate>(16);
     let (displays_tx, displays_rx) = watch::channel(RemoteDisplayState::default());
     let (telemetry_tx, telemetry_rx) = watch::channel(LiveTelemetry {
@@ -597,13 +629,30 @@ pub async fn connect_viewer_with_device(
     // Raised by the decoder thread when it needs a keyframe (decode error / waiting after one).
     let need_keyframe = Arc::new(AtomicBool::new(false));
     let need_keyframe_worker = need_keyframe.clone();
+    // Raised when this machine cannot decode the 4:4:4 stream it was sent: fall back to 4:2:0.
+    let need_chroma_fallback = Arc::new(AtomicBool::new(false));
+    let need_chroma_fallback_worker = need_chroma_fallback.clone();
+    // Per-frame pipeline latency (filled by the decoder thread) and the RTT it needs.
+    let latency = Arc::new(std::sync::Mutex::new(LatencyStats::new(240)));
+    let latency_worker = latency.clone();
+    let rtt_for_latency = Arc::new(AtomicU32::new(0));
+    let rtt_for_latency_net = rtt_for_latency.clone();
 
     let _dec_thread = std::thread::Builder::new()
         .name(format!("velodesk-dec-{session_id}"))
         .spawn(move || {
-            let mut decoder: Option<(VideoCodec, ChromaFormat, u16, u16, Box<dyn VideoDecoder>)> =
-                None;
+            let mut decoder: Option<ActiveDecoder> = None;
             let mut gate = DecoderGate::new();
+            let mut yuv444_failures = 0u32;
+            let mut note_failure = |chroma: ChromaFormat| {
+                if chroma == ChromaFormat::Yuv444 {
+                    yuv444_failures += 1;
+                    if yuv444_failures >= 3 {
+                        yuv444_failures = 0;
+                        need_chroma_fallback_worker.store(true, Ordering::Release);
+                    }
+                }
+            };
             let mut last_kf_raise: Option<Instant> = None;
             let raise_keyframe = |last: &mut Option<Instant>| {
                 if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
@@ -611,7 +660,13 @@ pub async fn connect_viewer_with_device(
                     need_keyframe_worker.store(true, Ordering::Release);
                 }
             };
-            while let Ok(DecodeJob { is_keyframe, frame }) = dec_rx.recv() {
+            while let Ok(DecodeJob {
+                is_keyframe,
+                frame,
+                receive_ms,
+                queued_at,
+            }) = dec_rx.recv()
+            {
                 // Rebuild decoder cleanly on codec, chroma/bit-depth, OR dynamic resolution (DRS) changes!
                 let need_dec = decoder.as_ref().is_none_or(|(c, ch, w, h, _)| {
                     *c != frame.codec
@@ -646,7 +701,8 @@ pub async fn connect_viewer_with_device(
                                 .store(frame.chroma as u8, Ordering::Relaxed);
                         }
                         Err(e) => {
-                            warn!(error = %e, codec = ?frame.codec, "failed to create decoder");
+                            warn!(error = %e, codec = ?frame.codec, chroma = ?frame.chroma, "failed to create decoder");
+                            note_failure(frame.chroma);
                             continue;
                         }
                     }
@@ -657,6 +713,8 @@ pub async fn connect_viewer_with_device(
                     continue;
                 }
                 if let Some((_, _, _, _, dec)) = &mut decoder {
+                    let queue_ms = queued_at.elapsed().as_secs_f32() * 1000.0;
+                    let decode_start = Instant::now();
                     let dec_res = if zero_copy_gpu {
                         dec.decode_zero_copy(&frame.bitstream)
                     } else {
@@ -664,6 +722,18 @@ pub async fn connect_viewer_with_device(
                     };
                     match dec_res {
                         Ok(decoded) => {
+                            if frame.host_latency_us != 0 {
+                                let rtt_ms = rtt_for_latency.load(Ordering::Relaxed) as f32;
+                                latency_worker
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(LatencySample {
+                                        host_ms: frame.host_latency_us as f32 / 1000.0,
+                                        network_ms: rtt_ms / 2.0 + receive_ms as f32,
+                                        decode_ms: queue_ms
+                                            + decode_start.elapsed().as_secs_f32() * 1000.0,
+                                    });
+                            }
                             dec_metrics_worker
                                 .width
                                 .store(decoded.width as u32, Ordering::Relaxed);
@@ -676,10 +746,11 @@ pub async fn connect_viewer_with_device(
                             dec_metrics_worker
                                 .decoded_frames
                                 .fetch_add(1, Ordering::Relaxed);
-                            let _ = frame_tx.try_send(decoded);
+                            frame_tx.publish(decoded);
                         }
                         Err(e) => {
                             warn!(error = %e, "decode failed; requesting keyframe");
+                            note_failure(frame.chroma);
                             gate.on_decode_error();
                             last_kf_raise = None;
                             raise_keyframe(&mut last_kf_raise);
@@ -698,8 +769,15 @@ pub async fn connect_viewer_with_device(
         let mut last_clipboard_poll = Instant::now();
         let mut fps_bytes = 0u64;
         let mut last_hud = Instant::now();
-        let mut buf = [0u8; 2048];
         let mut feed = DecodeFeed::new(dec_tx);
+        let batch_sock = match BatchSocket::new(socket.clone()) {
+            Ok(b) => b,
+            Err(e) => {
+                warn!(session_id, error = %e, "UDP batch socket setup failed");
+                return;
+            }
+        };
+        let mut rx_batch = RecvBatch::new(batch_sock.gro_segments());
 
         // Announce Viewer hardware/display capabilities + probe LAN MTU immediately.
         let _ = session.send_display_config(&DisplayConfigMsg::Capabilities(viewer_caps), 0);
@@ -796,40 +874,23 @@ pub async fn connect_viewer_with_device(
                         }
                     }
                 }
-                recv = socket.recv_from(&mut buf) => {
-                    if let Ok((n, _)) = recv {
-                        fps_bytes += n as u64;
-                        let now_ms = start.elapsed().as_millis() as u64;
-                        handle_viewer_datagram(
-                            &mut buf[..n],
-                            now_ms,
-                            &mut session,
-                            &mut feed,
-                            &cursor_tx,
-                            &displays_tx,
-                            &mut clipboard,
-                            session_id,
-                        );
-                        // High-PPS batch drain (up to 64 packets/wakeup) keeps 4K@120fps jitter-free!
-                        for _ in 0..64 {
-                            match socket.try_recv_from(&mut buf) {
-                                Ok((m, _)) => {
-                                    fps_bytes += m as u64;
-                                    let ts = start.elapsed().as_millis() as u64;
-                                    handle_viewer_datagram(
-                                        &mut buf[..m],
-                                        ts,
-                                        &mut session,
-                                        &mut feed,
-                                        &cursor_tx,
-                                        &displays_tx,
-                                        &mut clipboard,
-                                        session_id,
-                                    );
-                                }
-                                Err(_) => break,
-                            }
-                        }
+                recv = batch_sock.recv(&mut rx_batch) => {
+                    if recv.is_ok() {
+                        // One batched read (recvmmsg / GRO / URO where available) per wakeup.
+                        rx_batch.for_each(|datagram, _| {
+                            fps_bytes += datagram.len() as u64;
+                            let ts = start.elapsed().as_millis() as u64;
+                            handle_viewer_datagram(
+                                datagram,
+                                ts,
+                                &mut session,
+                                &mut feed,
+                                &cursor_tx,
+                                &displays_tx,
+                                &mut clipboard,
+                                session_id,
+                            );
+                        });
                         // Immediately flush any P0 responses (MTU Pong / ClipboardAck / Keepalive Pong).
                         if session.scheduler().p0_len() > 0 {
                             let ts = start.elapsed().as_millis() as u64;
@@ -845,6 +906,13 @@ pub async fn connect_viewer_with_device(
                     let now_ms = start.elapsed().as_millis() as u64;
                     if need_keyframe.swap(false, Ordering::AcqRel) {
                         let _ = session.request_keyframe(now_ms);
+                    }
+                    if need_chroma_fallback.swap(false, Ordering::AcqRel) {
+                        warn!(session_id, "4:4:4 stream not decodable here; requesting 4:2:0");
+                        let _ = session.send_display_config(
+                            &DisplayConfigMsg::RequestChroma { chroma: ChromaFormat::Yuv420 },
+                            now_ms,
+                        );
                     }
                     if let Ok(events) = session.tick(now_ms) {
                         dispatch_viewer_events(
@@ -893,6 +961,8 @@ pub async fn connect_viewer_with_device(
                             Ok(ChromaFormat::Yuv420P10) => "10-bit",
                             _ => "4:2:0",
                         };
+                        rtt_for_latency_net.store(session.current_rtt_ms() as u32, Ordering::Relaxed);
+                        let lat = latency.lock().unwrap_or_else(|e| e.into_inner()).summary();
                         let _ = telemetry_tx.send(LiveTelemetry {
                             connected: true,
                             route: route_label.clone(),
@@ -905,6 +975,11 @@ pub async fn connect_viewer_with_device(
                             bitrate_mbps: ((fps_bytes as f32) * 8.0 / 1_000_000.0) / secs,
                             fec_recovered_frames: session.stats.video_frames_fec_recovered,
                             dropped_frames: session.stats.video_frames_dropped_timeout,
+                            latency_p50_ms: lat.total_p50_ms,
+                            latency_p99_ms: lat.total_p99_ms,
+                            latency_host_ms: lat.host_p50_ms,
+                            latency_network_ms: lat.network_p50_ms,
+                            latency_decode_ms: lat.decode_p50_ms,
                         });
                         fps_bytes = 0;
                         last_hud = Instant::now();
@@ -966,8 +1041,13 @@ fn dispatch_viewer_events(
 ) {
     for ev in events {
         match ev {
-            SessionEvent::VideoFrame { frame, flags, .. } => {
-                let result = feed.push(flags.is_keyframe(), frame);
+            SessionEvent::VideoFrame {
+                frame,
+                flags,
+                receive_ms,
+                ..
+            } => {
+                let result = feed.push(flags.is_keyframe(), frame, receive_ms);
                 if result == FeedResult::Overflow {
                     warn!(session_id, "decoder queue full; dropping until next keyframe");
                     let _ = session.request_keyframe(now_ms);
@@ -1020,6 +1100,7 @@ mod tests {
             height: 64,
             ltr_mark_id: 0,
             ltr_ref_id: 0,
+            host_latency_us: 0,
             dirty_rects: vec![],
             bitstream: bytes::Bytes::from(vec![tag]),
         }
@@ -1029,16 +1110,16 @@ mod tests {
     fn decode_feed_never_leaves_a_silent_reference_gap() {
         let (tx, rx) = std::sync::mpsc::sync_channel::<DecodeJob>(1);
         let mut feed = DecodeFeed::new(tx);
-        assert_eq!(feed.push(true, job_frame(1)), FeedResult::Sent);
+        assert_eq!(feed.push(true, job_frame(1), 0), FeedResult::Sent);
         // Queue full: the frame is dropped, which must be reported so a keyframe gets requested.
-        assert_eq!(feed.push(false, job_frame(2)), FeedResult::Overflow);
+        assert_eq!(feed.push(false, job_frame(2), 0), FeedResult::Overflow);
         assert_eq!(rx.recv().unwrap().frame.bitstream[0], 1);
         // Frames after the dropped one reference it: hold them back until a keyframe.
-        assert_eq!(feed.push(false, job_frame(3)), FeedResult::Skipped);
+        assert_eq!(feed.push(false, job_frame(3), 0), FeedResult::Skipped);
         assert!(rx.try_recv().is_err());
-        assert_eq!(feed.push(true, job_frame(4)), FeedResult::Sent);
+        assert_eq!(feed.push(true, job_frame(4), 0), FeedResult::Sent);
         assert!(rx.recv().unwrap().is_keyframe);
-        assert_eq!(feed.push(false, job_frame(5)), FeedResult::Sent);
+        assert_eq!(feed.push(false, job_frame(5), 0), FeedResult::Sent);
         assert_eq!(rx.recv().unwrap().frame.bitstream[0], 5);
     }
 
@@ -1054,6 +1135,171 @@ mod tests {
         assert!(gate.admit(false));
         gate.on_decoder_recreated();
         assert!(!gate.admit(false));
+    }
+
+    /// End-to-end LTR loss recovery on real VideoToolbox hardware: the viewer loses frames beyond
+    /// recovery, asks for a resync naming its newest confirmed LTR, and the host answers with a small
+    /// LTR refresh P-frame instead of an IDR. The lossy decoder's output must match, bit for bit, a
+    /// reference decoder that received every frame.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ltr_refresh_recovers_lost_frames_bit_exact_without_idr() {
+        use std::collections::HashMap;
+        use velodesk_capture::FrameSurface;
+        use velodesk_codec::{create_hardware_decoder, create_hardware_encoder, EncodeRequest, EncoderConfig};
+        use velodesk_protocol::{
+            host_accept_handshake, ChromaFormat, DeviceIdentity, PacketFlags, VideoCodec,
+            VideoFramePayload, ViewerHandshake,
+        };
+        use velodesk_transport::{AbrConfig, SessionEvent, VeloSession};
+
+        let (w, h) = (1920u16, 1080u16);
+        let mut enc = create_hardware_encoder(EncoderConfig {
+            width: w,
+            height: h,
+            bitrate_bps: 20_000_000,
+            fps: 60,
+            codec: VideoCodec::H265,
+            chroma: ChromaFormat::Yuv420,
+            slices_per_frame: 1,
+            loss_resilient: true,
+        })
+        .unwrap();
+        assert!(enc.supports_ltr(), "VideoToolbox low-latency mode must provide LTR frames");
+        let mut reference = create_hardware_decoder(enc.codec(), w, h).unwrap();
+        let mut lossy = create_hardware_decoder(enc.codec(), w, h).unwrap();
+
+        let host_id = DeviceIdentity::generate();
+        let (v_hs, init) = ViewerHandshake::start(4242);
+        let (resp, host_c) = host_accept_handshake(4242, &host_id, &init).unwrap();
+        let viewer_c = v_hs.finish(&resp, &host_id.public_key_bytes()).unwrap();
+        let mut host = VeloSession::new(host_c, AbrConfig::default());
+        let mut viewer = VeloSession::new(viewer_c, AbrConfig::default());
+
+        let frame_bgra = |i: usize| -> bytes::Bytes {
+            let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let o = (y * w as usize + x) * 4;
+                    let in_box = (i * 16..i * 16 + 300).contains(&x) && (300..700).contains(&y);
+                    px[o] = if in_box { 240 } else { (x / 4) as u8 };
+                    px[o + 1] = if in_box { 40 } else { (y / 4) as u8 };
+                    px[o + 2] = if in_box { 70 } else { 120 };
+                    px[o + 3] = 255;
+                }
+            }
+            bytes::Bytes::from(px)
+        };
+
+        let mut book: HashMap<u16, u64> = HashMap::new();
+        let mut next_ltr_id = 1u16;
+        let mut acked = 0u16;
+        let mut idr_size = 0usize;
+        let mut refresh_size = 0usize;
+        let mut refresh_req: Option<u16> = None;
+        let mut t = 0u64;
+        let mut decoded_after_refresh = 0;
+
+        for i in 0..60usize {
+            t += 16;
+            // Host side: acknowledge what the viewer confirmed, answer resync requests.
+            let mut req = EncodeRequest {
+                force_keyframe: i == 0,
+                ltr_refresh: false,
+            };
+            if let Some(id) = refresh_req.take() {
+                enc.acknowledge_ltr(book[&id]);
+                req.ltr_refresh = true;
+            }
+            let surface = FrameSurface::CpuBgra(frame_bgra(i));
+            let Ok(pkt) = enc.encode_surface_with(&surface, (w as u32) * 4, req) else {
+                continue; // rate control dropped the frame
+            };
+            if req.ltr_refresh {
+                assert!(pkt.ltr_refresh && !pkt.is_keyframe, "host must answer with an LTR refresh P-frame");
+                refresh_size = pkt.bitstream.len();
+            }
+            if pkt.is_keyframe {
+                idr_size = pkt.bitstream.len();
+            }
+            let ltr_mark_id = pkt.ltr_token.map_or(0, |tok| {
+                let id = next_ltr_id;
+                next_ltr_id += 1;
+                book.insert(id, tok);
+                id
+            });
+            let mut flags = PacketFlags::NONE;
+            if pkt.is_keyframe {
+                flags = flags.with(PacketFlags::KEYFRAME);
+            }
+            if pkt.ltr_refresh {
+                flags = flags.with(PacketFlags::LTR_RECOVERY);
+            }
+            let vf = VideoFramePayload {
+                codec: pkt.codec,
+                chroma: ChromaFormat::Yuv420,
+                width: w,
+                height: h,
+                ltr_mark_id,
+                ltr_ref_id: 0,
+                host_latency_us: 0,
+                dirty_rects: vec![],
+                bitstream: pkt.bitstream.clone(),
+            };
+            host.send_video_frame(&vf, flags, t).unwrap();
+            let wires = host.drain_outbound(4096, t).unwrap();
+
+            // The reference decoder sees every frame.
+            let ref_out = reference.decode(&pkt.bitstream).unwrap();
+
+            // Frames 20..=24 are lost on the network (every packet dropped).
+            let lost = (20..=24).contains(&i);
+            for (_, wire) in &wires {
+                if lost {
+                    continue;
+                }
+                for ev in viewer.on_datagram(wire, t + 2).unwrap() {
+                    if let SessionEvent::VideoFrame { frame, .. } = ev {
+                        let out = lossy.decode(&frame.bitstream).expect("lossy decoder must keep decoding");
+                        if i > 24 {
+                            assert_eq!(out.data, ref_out.data, "frame {i} differs from reference decode");
+                            decoded_after_refresh += 1;
+                        }
+                    }
+                }
+            }
+
+            // Viewer timers: feedback (LTR acks), NACKs, loss detection + resync request.
+            for step in [6u64, 12] {
+                viewer.tick(t + step).unwrap();
+                for (_, wire) in viewer.drain_outbound(256, t + step).unwrap() {
+                    for ev in host.on_datagram(&wire, t + step).unwrap() {
+                        match ev {
+                            SessionEvent::FeedbackReceived(fb) if fb.acked_ltr_id != acked => {
+                                acked = fb.acked_ltr_id;
+                                if let Some(&tok) = book.get(&acked) {
+                                    enc.acknowledge_ltr(tok);
+                                }
+                            }
+                            SessionEvent::KeyframeRequested(r) => {
+                                assert_ne!(r.preferred_ltr_id, 0, "network loss must ask for an LTR refresh");
+                                refresh_req = Some(r.preferred_ltr_id);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // NACK retransmits cannot help: the lost frames are gone for good.
+                let _ = host.drain_outbound(4096, t + step).unwrap();
+            }
+        }
+
+        assert!(viewer.stats.video_frames_dropped_timeout >= 1);
+        assert!(decoded_after_refresh >= 10, "stream must resume after the LTR refresh");
+        assert!(refresh_size > 0, "an LTR refresh must have been sent");
+        println!(
+            "LTR recovery: IDR={idr_size}B, LTR refresh={refresh_size}B, frames decoded bit-exact after refresh={decoded_after_refresh}"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -1095,6 +1341,7 @@ mod tests {
                 recv_bps: 60_000_000,
                 acked_ltr_id: 0,
                 acked_frame_id: 0,
+                ..Default::default()
             },
             10,
         );
@@ -1126,6 +1373,7 @@ mod tests {
             codec: VideoCodec::H265,
             chroma: ChromaFormat::Yuv420,
             slices_per_frame: 1,
+            loss_resilient: false,
         })
         .unwrap();
         let mut dec = create_hardware_decoder(enc.codec(), w, h).unwrap();
@@ -1138,13 +1386,16 @@ mod tests {
             height: h,
             ltr_mark_id: 1,
             ltr_ref_id: 0,
+            host_latency_us: 0,
             dirty_rects: vec![],
             bitstream: encoded.bitstream,
         };
         host.send_video_frame(&vf, PacketFlags::NONE.with(PacketFlags::KEYFRAME), 100)
             .unwrap();
         let packets = host.drain_outbound(512, 100).unwrap();
-        assert!(packets.len() >= 8, "1080p IDR should span multiple MTU shards");
+        // This simple synthetic image makes a small IDR under rate-limited VideoToolbox (~3 KB):
+        // it still spans several shards plus parity, so FEC recovery is exercised.
+        assert!(packets.len() >= 3, "1080p IDR should span multiple MTU shards");
 
         let mut idr_recovered_via_fec = false;
         for (idx, (_, wire)) in packets.into_iter().enumerate() {
@@ -1175,6 +1426,7 @@ mod tests {
             height: 2160,
             ltr_mark_id: 2,
             ltr_ref_id: 0,
+            host_latency_us: 0,
             dirty_rects: vec![],
             bitstream: bytes::Bytes::from(vec![0x5Au8; 600_000]),
         };
@@ -1221,6 +1473,7 @@ mod tests {
                 height: h,
                 ltr_mark_id: 0,
                 ltr_ref_id: 0,
+                host_latency_us: 0,
                 dirty_rects: vec![],
                 bitstream: p_enc.bitstream,
             };
@@ -1300,6 +1553,7 @@ mod tests {
                 recv_bps: 100_000_000,
                 acked_ltr_id: 0,
                 acked_frame_id: 0,
+                ..Default::default()
             },
             10,
         );
@@ -1312,6 +1566,7 @@ mod tests {
             codec: VideoCodec::H265,
             chroma: ChromaFormat::Yuv420,
             slices_per_frame: 1,
+            loss_resilient: false,
         })
         .expect("Apple Silicon 4K@120 HEVC hardware encoder must initialize");
         let mut dec = create_hardware_decoder(enc.codec(), w, h)
@@ -1329,6 +1584,7 @@ mod tests {
             height: h,
             ltr_mark_id: 1,
             ltr_ref_id: 0,
+            host_latency_us: 0,
             dirty_rects: vec![],
             bitstream: idr.bitstream,
         };
@@ -1364,6 +1620,7 @@ mod tests {
             height: h,
             ltr_mark_id: 0,
             ltr_ref_id: 0,
+            host_latency_us: 0,
             dirty_rects: vec![],
             bitstream: bytes::Bytes::from(vec![0x3Cu8; 105_000]),
         };

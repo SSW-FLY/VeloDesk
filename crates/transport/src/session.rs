@@ -12,6 +12,7 @@ use velodesk_protocol::{
 use crate::abr::{AbrConfig, AbrController};
 use crate::error::Result;
 use crate::nack::{LossTracker, RetransmitCache};
+use crate::pacer::Pacer;
 use crate::scheduler::{OutboundItem, Priority, PriorityScheduler};
 use crate::video_rx::{DeliveredFrame, VideoReceiver};
 
@@ -24,7 +25,7 @@ const CLIPBOARD_MAX_RETRIES: u8 = 8;
 
 struct OutboundClipboard {
     transfer_id: u32,
-    chunks: Vec<Bytes>,
+    chunks: Vec<WirePacket>,
     last_tx_ms: u64,
     retries: u8,
     use_p0: bool,
@@ -45,6 +46,8 @@ pub enum SessionEvent {
         frame_id: u32,
         flags: PacketFlags,
         recovered_via_fec: bool,
+        /// First packet -> decodable, in ms (includes FEC / NACK / reorder waits).
+        receive_ms: u32,
         frame: VideoFramePayload,
     },
     Input(InputEvent),
@@ -102,6 +105,8 @@ pub struct VeloSession {
     outbound_clipboard: Option<OutboundClipboard>,
     inbound_clipboard: Option<InboundClipboard>,
     last_keyframe_req_ms: Option<u64>,
+    /// `(peer send_ts_ms, local receive time)` of the latest peer feedback, echoed back for RTT.
+    last_peer_feedback: Option<(u32, u64)>,
     last_completed_clipboard_id: u32,
     last_feedback_sent_ms: u64,
     last_keepalive_sent_ms: u64,
@@ -126,6 +131,7 @@ impl VeloSession {
             outbound_clipboard: None,
             inbound_clipboard: None,
             last_keyframe_req_ms: None,
+            last_peer_feedback: None,
             last_completed_clipboard_id: 0,
             last_feedback_sent_ms: 0,
             last_keepalive_sent_ms: 0,
@@ -165,8 +171,8 @@ impl VeloSession {
 
     /// Sends a P0 capability or viewport/stream DisplayConfig control message.
     pub fn send_display_config(&mut self, msg: &DisplayConfigMsg, now_ms: u64) -> Result<()> {
-        let sealed = self.seal_control(MsgType::DisplayConfig, PacketFlags::NONE, msg.encode(), now_ms)?;
-        self.scheduler.push_p0_sealed(sealed);
+        let sealed = self.control_packet(MsgType::DisplayConfig, PacketFlags::NONE, msg.encode(), now_ms)?;
+        self.scheduler.push_p0(sealed);
         Ok(())
     }
 
@@ -179,8 +185,8 @@ impl VeloSession {
             target_mtu,
             is_pong: false,
         };
-        let sealed = self.seal_control(MsgType::MtuProbe, PacketFlags::NONE, probe.encode(), now_ms)?;
-        self.scheduler.push_p0_sealed(sealed);
+        let sealed = self.control_packet(MsgType::MtuProbe, PacketFlags::NONE, probe.encode(), now_ms)?;
+        self.scheduler.push_p0(sealed);
         Ok(())
     }
 
@@ -221,17 +227,16 @@ impl VeloSession {
 
         let is_kf = flags.is_keyframe();
         for pkt in shards {
-            let sealed = self.crypto.seal(&pkt)?;
             if pkt.header.msg_type == MsgType::VideoData {
                 self.retransmit_cache.insert_data_shard(
                     frame_id,
                     pkt.header.frag_idx,
                     pkt.header.frag_cnt,
-                    sealed.clone(),
+                    pkt.clone(),
                     now_ms,
                 );
             }
-            self.scheduler.push_p1_video(frame_id, is_kf, sealed);
+            self.scheduler.push_p1_video(frame_id, is_kf, pkt);
         }
         self.stats.video_slices_sent += 1;
         if slice.slice_idx + 1 == slice.slice_count {
@@ -267,17 +272,16 @@ impl VeloSession {
 
         let is_kf = flags.is_keyframe();
         for pkt in shards {
-            let sealed = self.crypto.seal(&pkt)?;
             if pkt.header.msg_type == MsgType::VideoData {
                 self.retransmit_cache.insert_data_shard(
                     frame_id,
                     pkt.header.frag_idx,
                     pkt.header.frag_cnt,
-                    sealed.clone(),
+                    pkt.clone(),
                     now_ms,
                 );
             }
-            self.scheduler.push_p1_video(frame_id, is_kf, sealed);
+            self.scheduler.push_p1_video(frame_id, is_kf, pkt);
         }
         self.stats.video_frames_sent += 1;
         Ok(frame_id)
@@ -294,8 +298,8 @@ impl VeloSession {
         if cursor.image.is_some() {
             flags = flags.with(PacketFlags::COMPRESSED);
         }
-        let sealed = self.seal_control(MsgType::CursorUpdate, flags, cursor.encode(), now_ms)?;
-        self.scheduler.push_p0_sealed(sealed);
+        let sealed = self.control_packet(MsgType::CursorUpdate, flags, cursor.encode(), now_ms)?;
+        self.scheduler.push_p0(sealed);
         Ok(())
     }
 
@@ -331,13 +335,12 @@ impl VeloSession {
                 ),
                 Bytes::copy_from_slice(chunk),
             );
-            let sealed = self.crypto.seal(&pkt)?;
             if use_p0 {
-                self.scheduler.push_p0_sealed(sealed.clone());
+                self.scheduler.push_p0(pkt.clone());
             } else {
-                self.scheduler.push_p2_bulk(sealed.clone());
+                self.scheduler.push_p2_bulk(pkt.clone());
             }
-            sealed_chunks.push(sealed);
+            sealed_chunks.push(pkt);
         }
 
         self.outbound_clipboard = Some(OutboundClipboard {
@@ -351,23 +354,62 @@ impl VeloSession {
     }
 
     /// Drains up to `max_packets` outbound encrypted UDP datagrams strictly in P0 -> P1 -> P2 order.
+    /// Packets are sealed here, at send time: each gets the next transport sequence and the
+    /// current send timestamp (`time_delta_ms`) for one-way delay measurement.
     pub fn drain_outbound(&mut self, max_packets: usize, now_ms: u64) -> Result<Vec<(Priority, Bytes)>> {
         let mut out = Vec::with_capacity(max_packets.min(64));
         while out.len() < max_packets {
             let Some((prio, item)) = self.scheduler.pop_next() else {
                 break;
             };
-            let datagram = match item {
-                OutboundItem::SealedDatagram(b) => b,
+            let mut packet = match item {
+                OutboundItem::Packet(p) => p,
                 OutboundItem::Input(ev) => {
                     self.stats.input_events_sent += 1;
-                    self.seal_control(MsgType::InputEvent, PacketFlags::NONE, ev.encode(), now_ms)?
+                    self.control_packet(MsgType::InputEvent, PacketFlags::NONE, ev.encode(), now_ms)?
                 }
             };
+            packet.header.time_delta_ms = (now_ms & 0xFFFF) as u16;
+            let datagram = self.crypto.seal(&packet)?;
             self.stats.bytes_sent += datagram.len() as u64;
             out.push((prio, datagram));
         }
         Ok(out)
+    }
+
+    /// Like [`drain_outbound`](Self::drain_outbound), but media (P1/P2) only leaves while the
+    /// pacer has budget. Control packets (P0) always go out immediately and consume budget.
+    /// `frame_interval` bounds how long the queued frame may take to drain.
+    pub fn drain_outbound_paced(
+        &mut self,
+        pacer: &mut Pacer,
+        frame_interval: std::time::Duration,
+        now_ms: u64,
+        now_us: u64,
+    ) -> Result<Vec<(Priority, Bytes)>> {
+        pacer.update(
+            self.abr.current_bps(),
+            self.scheduler.queued_media_bytes(),
+            frame_interval,
+        );
+        pacer.refill(now_us);
+        let mut out = Vec::new();
+        while let Some(prio) = self.scheduler.next_priority() {
+            if prio != Priority::P0Control && !pacer.can_send() {
+                break;
+            }
+            let mut batch = self.drain_outbound(1, now_ms)?;
+            if let Some((p, d)) = batch.pop() {
+                pacer.consume(d.len());
+                out.push((p, d));
+            }
+        }
+        Ok(out)
+    }
+
+    /// True if paced media is still waiting to be sent.
+    pub fn has_queued_media(&self) -> bool {
+        self.scheduler.p1_len() + self.scheduler.p2_len() > 0
     }
 
     /// Zero-allocation in-place receive path: decrypts directly inside the socket read buffer.
@@ -375,6 +417,7 @@ impl VeloSession {
         let raw_len = raw.len();
         self.stats.bytes_received += raw_len as u64;
         let (header, pt_len) = self.crypto.open_in_place(raw)?;
+        self.loss_tracker.record_seq(self.crypto.last_rx_seq());
         let payload = Bytes::copy_from_slice(&raw[HEADER_LEN..HEADER_LEN + pt_len]);
         self.handle_opened_packet(WirePacket::new(header, payload), raw_len, now_ms)
     }
@@ -384,6 +427,7 @@ impl VeloSession {
         let raw_len = raw.len();
         self.stats.bytes_received += raw_len as u64;
         let pkt = self.crypto.open(raw)?;
+        self.loss_tracker.record_seq(self.crypto.last_rx_seq());
         self.handle_opened_packet(pkt, raw_len, now_ms)
     }
 
@@ -431,13 +475,13 @@ impl VeloSession {
                         target_mtu: probe.target_mtu,
                         is_pong: true,
                     };
-                    let sealed = self.seal_control(
+                    let sealed = self.control_packet(
                         MsgType::MtuProbe,
                         PacketFlags::NONE,
                         pong.encode(),
                         now_ms,
                     )?;
-                    self.scheduler.push_p0_sealed(sealed);
+                    self.scheduler.push_p0(sealed);
                 }
             }
             MsgType::Clipboard => {
@@ -452,13 +496,13 @@ impl VeloSession {
                         transfer_id,
                         missing_indices: Vec::new(),
                     };
-                    let sealed = self.seal_control(
+                    let sealed = self.control_packet(
                         MsgType::ClipboardAck,
                         PacketFlags::NONE,
                         ack.encode(),
                         now_ms,
                     )?;
-                    self.scheduler.push_p0_sealed(sealed);
+                    self.scheduler.push_p0(sealed);
                 } else if total == 1 {
                     let clip = ClipboardPayload::decode(pkt.payload)?;
                     self.last_completed_clipboard_id = transfer_id;
@@ -474,13 +518,13 @@ impl VeloSession {
                         transfer_id,
                         missing_indices: Vec::new(),
                     };
-                    let sealed = self.seal_control(
+                    let sealed = self.control_packet(
                         MsgType::ClipboardAck,
                         PacketFlags::NONE,
                         ack.encode(),
                         now_ms,
                     )?;
-                    self.scheduler.push_p0_sealed(sealed);
+                    self.scheduler.push_p0(sealed);
                 } else {
                     let should_replace = self
                         .inbound_clipboard
@@ -521,13 +565,13 @@ impl VeloSession {
                             transfer_id,
                             missing_indices: Vec::new(),
                         };
-                        let sealed = self.seal_control(
+                        let sealed = self.control_packet(
                             MsgType::ClipboardAck,
                             PacketFlags::NONE,
                             ack.encode(),
                             now_ms,
                         )?;
-                        self.scheduler.push_p0_sealed(sealed);
+                        self.scheduler.push_p0(sealed);
                     }
                 }
             }
@@ -542,7 +586,7 @@ impl VeloSession {
                             for idx in ack.missing_indices {
                                 if let Some(datagram) = out.chunks.get(idx as usize) {
                                     if use_p0 {
-                                        self.scheduler.push_p0_sealed(datagram.clone());
+                                        self.scheduler.push_p0(datagram.clone());
                                     } else {
                                         self.scheduler.push_p2_bulk(datagram.clone());
                                     }
@@ -558,12 +602,23 @@ impl VeloSession {
                 let retransmits = self.retransmit_cache.lookup_nack(&nack, now_ms);
                 for cached_datagram in retransmits {
                     // Retransmissions go on P0 so missing shards complete the frame within 1 RTT.
-                    self.scheduler.push_p0_sealed(cached_datagram);
+                    self.scheduler.push_p0(cached_datagram);
                     self.stats.nack_retransmits_sent += 1;
                 }
             }
             MsgType::Feedback => {
                 let fb = FeedbackPacket::decode(&pkt.payload)?;
+                // RTT from the timestamp echo: our own send time, minus the peer's hold time.
+                if fb.echo_ts_ms != 0 {
+                    let rtt = (now_ms as u32)
+                        .wrapping_sub(fb.echo_ts_ms)
+                        .wrapping_sub(fb.echo_delay_ms as u32);
+                    if rtt < 10_000 {
+                        self.on_rtt_sample(rtt as u16);
+                        events.push(SessionEvent::RttUpdated(self.loss_tracker.rtt_ms));
+                    }
+                }
+                self.last_peer_feedback = Some((fb.send_ts_ms, now_ms));
                 self.abr.on_feedback(&fb, now_ms);
                 events.push(SessionEvent::FeedbackReceived(fb));
             }
@@ -575,10 +630,7 @@ impl VeloSession {
                 let ka = KeepalivePacket::decode(&pkt.payload)?;
                 if ka.is_pong {
                     let rtt = now_ms.saturating_sub(ka.timestamp_ms).min(u16::MAX as u64) as u16;
-                    self.loss_tracker.update_rtt(rtt);
-                    // Adapt frame reassembly deadline to real RTT so NACK retransmits arrive in time on Relay!
-                    let adaptive_wait = ((self.loss_tracker.rtt_ms as u64) * 5).clamp(100, 260);
-                    self.video_rx.set_max_wait_ms(adaptive_wait);
+                    self.on_rtt_sample(rtt);
                     events.push(SessionEvent::RttUpdated(self.loss_tracker.rtt_ms));
                 } else {
                     let pong = KeepalivePacket {
@@ -586,8 +638,8 @@ impl VeloSession {
                         is_pong: true,
                     };
                     let sealed =
-                        self.seal_control(MsgType::Keepalive, PacketFlags::NONE, pong.encode(), now_ms)?;
-                    self.scheduler.push_p0_sealed(sealed);
+                        self.control_packet(MsgType::Keepalive, PacketFlags::NONE, pong.encode(), now_ms)?;
+                    self.scheduler.push_p0(sealed);
                 }
             }
             _ => {}
@@ -631,8 +683,6 @@ impl VeloSession {
                 self.push_nack(frame_id, Vec::new(), now_ms)?;
                 continue;
             }
-            self.loss_tracker
-                .record_missing_shards(missing.len() as u32, now_ms);
             for chunk in missing.chunks(512) {
                 self.push_nack(frame_id, chunk.to_vec(), now_ms)?;
             }
@@ -642,6 +692,12 @@ impl VeloSession {
         if now_ms.saturating_sub(self.last_feedback_sent_ms) >= 50 {
             self.last_feedback_sent_ms = now_ms;
             self.loss_tracker.decay_idle(now_ms);
+            let (echo_ts_ms, echo_delay_ms) = match self.last_peer_feedback {
+                Some((ts, rx_at)) if ts != 0 => {
+                    (ts, now_ms.saturating_sub(rx_at).min(u16::MAX as u64) as u16)
+                }
+                _ => (0, 0),
+            };
             let fb = FeedbackPacket {
                 rtt_ms: self.loss_tracker.rtt_ms,
                 delay_gradient_ms: self.loss_tracker.delay_gradient_ms(),
@@ -649,10 +705,14 @@ impl VeloSession {
                 recv_bps: self.loss_tracker.recv_bps(now_ms),
                 acked_ltr_id: self.loss_tracker.confirmed_ltr_id,
                 acked_frame_id: self.loss_tracker.last_acked_frame_id,
+                // 0 means "no timestamp" in echoes.
+                send_ts_ms: (now_ms as u32).max(1),
+                echo_ts_ms,
+                echo_delay_ms,
             };
             let sealed =
-                self.seal_control(MsgType::Feedback, PacketFlags::NONE, fb.encode(), now_ms)?;
-            self.scheduler.push_p0_sealed(sealed);
+                self.control_packet(MsgType::Feedback, PacketFlags::NONE, fb.encode(), now_ms)?;
+            self.scheduler.push_p0(sealed);
         }
 
         // 4. Send 15-second NAT keepalive ping (keeps UDP NAT mapping alive even at 0 video fps).
@@ -663,8 +723,8 @@ impl VeloSession {
                 is_pong: false,
             };
             let sealed =
-                self.seal_control(MsgType::Keepalive, PacketFlags::NONE, ping.encode(), now_ms)?;
-            self.scheduler.push_p0_sealed(sealed);
+                self.control_packet(MsgType::Keepalive, PacketFlags::NONE, ping.encode(), now_ms)?;
+            self.scheduler.push_p0(sealed);
         }
 
         // 5. Reliable clipboard reassembly NACK & sender timeout retransmission.
@@ -688,13 +748,13 @@ impl VeloSession {
                         transfer_id,
                         missing_indices: missing,
                     };
-                    let sealed = self.seal_control(
+                    let sealed = self.control_packet(
                         MsgType::ClipboardAck,
                         PacketFlags::NONE,
                         ack.encode(),
                         now_ms,
                     )?;
-                    self.scheduler.push_p0_sealed(sealed);
+                    self.scheduler.push_p0(sealed);
                 }
             }
         }
@@ -710,14 +770,14 @@ impl VeloSession {
                     if out.chunks.len() <= 8 {
                         for chunk in &out.chunks {
                             if out.use_p0 {
-                                self.scheduler.push_p0_sealed(chunk.clone());
+                                self.scheduler.push_p0(chunk.clone());
                             } else {
                                 self.scheduler.push_p2_bulk(chunk.clone());
                             }
                         }
                     } else if let Some(first) = out.chunks.first() {
                         // Probe receiver with chunk 0 to prompt a selective missing-chunk NACK.
-                        self.scheduler.push_p0_sealed(first.clone());
+                        self.scheduler.push_p0(first.clone());
                     }
                 }
             }
@@ -731,6 +791,7 @@ impl VeloSession {
     pub fn request_keyframe(&mut self, now_ms: u64) -> Result<()> {
         self.video_rx.force_resync(now_ms);
         let _ = self.video_rx.take_loss_pending();
+        self.loss_tracker.confirmed_ltr_id = self.video_rx.confirmed_ltr();
         self.stats.video_frames_discarded = self.video_rx.counters.frames_discarded;
         let recently = self
             .last_keyframe_req_ms
@@ -739,6 +800,13 @@ impl VeloSession {
             self.send_keyframe_req(now_ms)?;
         }
         Ok(())
+    }
+
+    fn on_rtt_sample(&mut self, rtt_ms: u16) {
+        self.loss_tracker.update_rtt(rtt_ms);
+        // Give NACK retransmits time to arrive (about 2 RTTs plus jitter) before declaring loss.
+        let adaptive_wait = ((self.loss_tracker.rtt_ms as u64) * 5).clamp(100, 260);
+        self.video_rx.set_max_wait_ms(adaptive_wait);
     }
 
     fn emit_video(&mut self, delivered: Vec<DeliveredFrame>, events: &mut Vec<SessionEvent>) {
@@ -751,13 +819,11 @@ impl VeloSession {
                 self.stats.video_frames_fec_recovered += 1;
             }
             self.loss_tracker.last_acked_frame_id = d.frame_id;
-            if d.frame.ltr_mark_id != 0 {
-                self.loss_tracker.confirmed_ltr_id = d.frame.ltr_mark_id;
-            }
             events.push(SessionEvent::VideoFrame {
                 frame_id: d.frame_id,
                 flags: d.flags,
                 recovered_via_fec: d.recovered_via_fec,
+                receive_ms: d.receive_ms,
                 frame: d.frame,
             });
         }
@@ -766,23 +832,25 @@ impl VeloSession {
     /// Syncs receiver counters into stats and sends a keyframe request right away if the decode
     /// chain just broke.
     fn flush_video_rx_state(&mut self, now_ms: u64) -> Result<()> {
+        self.loss_tracker.confirmed_ltr_id = self.video_rx.confirmed_ltr();
         self.stats.video_frames_dropped_timeout = self.video_rx.counters.frames_lost;
         self.stats.video_frames_discarded = self.video_rx.counters.frames_discarded;
         if self.video_rx.take_loss_pending() {
-            // Feed the unrecovered loss into the congestion signal (FEC / bitrate adaptation).
-            self.loss_tracker.record_missing_shards(4, now_ms);
             self.send_keyframe_req(now_ms)?;
         }
         Ok(())
     }
 
+    /// Requests a resync point: an LTR refresh from `preferred_ltr_id` if the decoder still holds
+    /// that LTR, otherwise (`preferred_ltr_id == 0`) an IDR.
     fn send_keyframe_req(&mut self, now_ms: u64) -> Result<()> {
+        self.loss_tracker.confirmed_ltr_id = self.video_rx.confirmed_ltr();
         let req = KeyframeReq {
-            preferred_ltr_id: self.loss_tracker.confirmed_ltr_id,
+            preferred_ltr_id: self.video_rx.recovery_ltr(),
         };
         let sealed =
-            self.seal_control(MsgType::KeyframeReq, PacketFlags::NONE, req.encode(), now_ms)?;
-        self.scheduler.push_p0_sealed(sealed);
+            self.control_packet(MsgType::KeyframeReq, PacketFlags::NONE, req.encode(), now_ms)?;
+        self.scheduler.push_p0(sealed);
         self.last_keyframe_req_ms = Some(now_ms);
         self.stats.keyframe_requests_sent += 1;
         Ok(())
@@ -793,19 +861,20 @@ impl VeloSession {
             frame_id,
             missing_indices,
         };
-        let sealed = self.seal_control(MsgType::Nack, PacketFlags::NONE, nack.encode(), now_ms)?;
-        self.scheduler.push_p0_sealed(sealed);
+        let sealed = self.control_packet(MsgType::Nack, PacketFlags::NONE, nack.encode(), now_ms)?;
+        self.scheduler.push_p0(sealed);
         self.stats.nack_packets_sent += 1;
         Ok(())
     }
 
-    fn seal_control(
+    /// Builds a plaintext control packet; it is sealed when it leaves the outbound queue.
+    fn control_packet(
         &mut self,
         msg_type: MsgType,
         flags: PacketFlags,
         payload: Bytes,
         now_ms: u64,
-    ) -> Result<Bytes> {
+    ) -> Result<WirePacket> {
         let seq = self.next_control_seq;
         self.next_control_seq = self.next_control_seq.wrapping_add(1).max(1);
         let pkt = WirePacket::new(
@@ -820,6 +889,6 @@ impl VeloSession {
             ),
             payload,
         );
-        Ok(self.crypto.seal(&pkt)?)
+        Ok(pkt)
     }
 }

@@ -9,9 +9,8 @@ use rand::{rngs::OsRng, RngCore};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 
 use crate::error::{ProtocolError, Result};
-use crate::fec::{decode_fec_frag_idx, MAX_DATA_SHARDS, MAX_STRIPES, MAX_STRIPE_PARITY};
 use crate::header::{
-    MsgType, PacketFlags, PacketHeader, WirePacket, AEAD_TAG_LEN, HEADER_LEN,
+    PacketFlags, PacketHeader, WirePacket, AEAD_TAG_LEN, HEADER_LEN,
     MAX_PLAINTEXT_PAYLOAD_LEN, PROTOCOL_VERSION,
 };
 use crate::messages::constant_time_eq;
@@ -463,210 +462,84 @@ fn compute_transcript(
     *h.finalize().as_bytes()
 }
 
-/// Sliding anti-replay window with compile-time word count (`WORDS * 64` positions).
-#[derive(Debug, Clone)]
-struct ReplayWindow<const WORDS: usize> {
+/// Sliding anti-replay window over the 64-bit transport sequence: a ring bitmap indexed by
+/// `seq % WINDOW`, so advancing costs O(skipped packets) and checking is O(1).
+struct ReplayRing {
     initialized: bool,
     highest: u64,
-    bits: [u64; WORDS],
+    bits: Box<[u64; Self::WORDS]>,
 }
 
-impl<const WORDS: usize> Default for ReplayWindow<WORDS> {
-    fn default() -> Self {
+impl ReplayRing {
+    const WORDS: usize = 256;
+    /// 16384 packets: ~330ms of reordering tolerance at 50k packets/s.
+    const WINDOW: u64 = (Self::WORDS as u64) * 64;
+
+    fn new() -> Self {
         Self {
             initialized: false,
             highest: 0,
-            bits: [0u64; WORDS],
+            bits: Box::new([0u64; Self::WORDS]),
         }
     }
-}
 
-impl<const WORDS: usize> ReplayWindow<WORDS> {
-    const WINDOW_SIZE: u64 = (WORDS as u64) * 64;
+    fn bit(seq: u64) -> (usize, u64) {
+        let pos = seq % Self::WINDOW;
+        ((pos / 64) as usize, 1u64 << (pos % 64))
+    }
 
+    /// Returns false for a replayed or too-old sequence number; otherwise records it.
     fn check_and_record(&mut self, seq: u64) -> bool {
         if !self.initialized {
             self.initialized = true;
             self.highest = seq;
-            self.set_bit(0);
+            let (w, m) = Self::bit(seq);
+            self.bits[w] |= m;
             return true;
         }
         if seq > self.highest {
-            let shift = seq - self.highest;
-            self.shift_left(shift);
-            self.highest = seq;
-            self.set_bit(0);
-            true
-        } else {
-            let diff = self.highest - seq;
-            if diff >= Self::WINDOW_SIZE {
-                return false;
-            }
-            if self.get_bit(diff) {
-                return false;
-            }
-            self.set_bit(diff);
-            true
-        }
-    }
-
-    fn get_bit(&self, offset: u64) -> bool {
-        let word = (offset / 64) as usize;
-        let bit = (offset % 64) as u32;
-        (self.bits[word] & (1u64 << bit)) != 0
-    }
-
-    fn set_bit(&mut self, offset: u64) {
-        let word = (offset / 64) as usize;
-        let bit = (offset % 64) as u32;
-        self.bits[word] |= 1u64 << bit;
-    }
-
-    fn shift_left(&mut self, shift: u64) {
-        if shift >= Self::WINDOW_SIZE {
-            self.bits = [0u64; WORDS];
-            return;
-        }
-        let word_shift = (shift / 64) as usize;
-        let bit_shift = (shift % 64) as u32;
-        let mut next = [0u64; WORDS];
-        for (i, slot) in next.iter_mut().enumerate() {
-            if let Some(s) = i.checked_sub(word_shift) {
-                *slot |= self.bits[s] << bit_shift;
-                if bit_shift > 0 && s > 0 {
-                    *slot |= self.bits[s - 1] >> (64 - bit_shift);
-                }
-            }
-        }
-        self.bits = next;
-    }
-}
-
-/// Zero-allocation fixed ring-bitmap anti-replay tracker for high-FPS fragmented frames.
-/// Tracks 64 concurrent frames (~533ms at 120fps / ~1.06s at 60fps), up to 4096 data shards
-/// and 2048 Striped FEC parity shards per frame in O(1) time with 0 heap allocations.
-struct ReplaySlot {
-    frame_id: u32,
-    occupied: bool,
-    data_bits: [u64; MAX_DATA_SHARDS / 64],                 // 4096 data bits
-    fec_bits: [u64; (MAX_STRIPES * MAX_STRIPE_PARITY) / 64], // 2048 FEC bits
-}
-
-impl Default for ReplaySlot {
-    fn default() -> Self {
-        Self {
-            frame_id: 0,
-            occupied: false,
-            data_bits: [0u64; MAX_DATA_SHARDS / 64],
-            fec_bits: [0u64; (MAX_STRIPES * MAX_STRIPE_PARITY) / 64],
-        }
-    }
-}
-
-impl ReplaySlot {
-    fn clear(&mut self, frame_id: u32) {
-        self.frame_id = frame_id;
-        self.occupied = true;
-        self.data_bits.fill(0);
-        self.fec_bits.fill(0);
-    }
-
-    fn check_and_set_data(&mut self, idx: usize) -> bool {
-        if idx >= MAX_DATA_SHARDS {
-            return false;
-        }
-        let word = idx >> 6;
-        let mask = 1u64 << (idx & 63);
-        if (self.data_bits[word] & mask) != 0 {
-            return false;
-        }
-        self.data_bits[word] |= mask;
-        true
-    }
-
-    fn check_and_set_fec(&mut self, idx: usize) -> bool {
-        if idx >= MAX_STRIPES * MAX_STRIPE_PARITY {
-            return false;
-        }
-        let word = idx >> 6;
-        let mask = 1u64 << (idx & 63);
-        if (self.fec_bits[word] & mask) != 0 {
-            return false;
-        }
-        self.fec_bits[word] |= mask;
-        true
-    }
-}
-
-struct FragmentReplayTracker {
-    initialized: bool,
-    highest_frame_id: u32,
-    slots: Box<[ReplaySlot; Self::FRAME_WINDOW]>,
-}
-
-impl Default for FragmentReplayTracker {
-    fn default() -> Self {
-        Self {
-            initialized: false,
-            highest_frame_id: 0,
-            slots: Box::new(std::array::from_fn(|_| ReplaySlot::default())),
-        }
-    }
-}
-
-impl FragmentReplayTracker {
-    const FRAME_WINDOW: usize = 64;
-
-    fn slot_for_frame(&mut self, frame_id: u32) -> Option<&mut ReplaySlot> {
-        if !self.initialized {
-            self.initialized = true;
-            self.highest_frame_id = frame_id;
-            let slot = &mut self.slots[(frame_id as usize) % Self::FRAME_WINDOW];
-            slot.clear(frame_id);
-            return Some(slot);
-        }
-
-        if frame_id > self.highest_frame_id {
-            let gap = (frame_id - self.highest_frame_id) as usize;
-            if gap >= Self::FRAME_WINDOW {
-                for slot in self.slots.iter_mut() {
-                    slot.occupied = false;
-                }
+            let advance = seq - self.highest;
+            if advance >= Self::WINDOW {
+                self.bits.fill(0);
             } else {
-                for step in 1..=gap {
-                    let fid = self.highest_frame_id + (step as u32);
-                    self.slots[(fid as usize) % Self::FRAME_WINDOW].occupied = false;
+                for s in (self.highest + 1)..seq {
+                    let (w, m) = Self::bit(s);
+                    self.bits[w] &= !m;
                 }
             }
-            self.highest_frame_id = frame_id;
-        } else if (self.highest_frame_id - frame_id) as usize >= Self::FRAME_WINDOW {
-            return None;
+            self.highest = seq;
+            let (w, m) = Self::bit(seq);
+            self.bits[w] |= m;
+            return true;
         }
-
-        let slot = &mut self.slots[(frame_id as usize) % Self::FRAME_WINDOW];
-        if !slot.occupied || slot.frame_id != frame_id {
-            slot.clear(frame_id);
-        }
-        Some(slot)
-    }
-
-    fn check_and_record_data(&mut self, frame_id: u32, frag_idx: u16) -> bool {
-        let Some(slot) = self.slot_for_frame(frame_id) else {
-            return false;
-        };
-        slot.check_and_set_data(frag_idx as usize)
-    }
-
-    fn check_and_record_fec(&mut self, frame_id: u32, frag_idx: u16) -> bool {
-        let (stripe_idx, parity_idx, _parity_cnt) = decode_fec_frag_idx(frag_idx);
-        if stripe_idx >= MAX_STRIPES || parity_idx >= MAX_STRIPE_PARITY {
+        if self.highest - seq >= Self::WINDOW {
             return false;
         }
-        let Some(slot) = self.slot_for_frame(frame_id) else {
+        let (w, m) = Self::bit(seq);
+        if self.bits[w] & m != 0 {
             return false;
-        };
-        slot.check_and_set_fec(stripe_idx * MAX_STRIPE_PARITY + parity_idx)
+        }
+        self.bits[w] |= m;
+        true
     }
+}
+
+/// Recovers the full 64-bit sequence from its low 32 wire bits: the candidate closest to the
+/// highest sequence seen so far (correct while reordering stays far below 2^31 packets).
+fn extend_seq(highest: u64, wire: u32) -> u64 {
+    const SPAN: u64 = 1 << 32;
+    let base = highest & !(SPAN - 1);
+    let cand = base | wire as u64;
+    let mut best = cand;
+    let mut best_dist = cand.abs_diff(highest);
+    for alt in [cand.checked_sub(SPAN), cand.checked_add(SPAN)].into_iter().flatten() {
+        let d = alt.abs_diff(highest);
+        if d < best_dist {
+            best = alt;
+            best_dist = d;
+        }
+    }
+    best
 }
 
 enum AeadEngine {
@@ -741,10 +614,11 @@ pub struct SessionCrypto {
     tx_nonce_salt: [u8; 4],
     rx_nonce_salt: [u8; 4],
     auth_key: [u8; 32],
-    video_replay: FragmentReplayTracker,
-    clipboard_replay: FragmentReplayTracker,
-    audio_replay: ReplayWindow<4>,
-    control_replay: ReplayWindow<32>, // 2048 slots
+    /// Next transport sequence to send (also the AEAD nonce counter: never reused per key).
+    tx_seq: u64,
+    replay: ReplayRing,
+    /// Full 64-bit sequence of the last successfully opened datagram.
+    last_rx_seq: u64,
 }
 
 impl SessionCrypto {
@@ -784,10 +658,9 @@ impl SessionCrypto {
             tx_nonce_salt,
             rx_nonce_salt,
             auth_key,
-            video_replay: FragmentReplayTracker::default(),
-            clipboard_replay: FragmentReplayTracker::default(),
-            audio_replay: ReplayWindow::default(),
-            control_replay: ReplayWindow::default(),
+            tx_seq: 0,
+            replay: ReplayRing::new(),
+            last_rx_seq: 0,
         }
     }
 
@@ -807,20 +680,47 @@ impl SessionCrypto {
         &self.auth_key
     }
 
+    /// Full 64-bit transport sequence of the datagram most recently accepted by `open*`.
+    pub fn last_rx_seq(&self) -> u64 {
+        self.last_rx_seq
+    }
+
+    /// Number of datagrams sealed so far (the next transport sequence).
+    pub fn tx_seq(&self) -> u64 {
+        self.tx_seq
+    }
+
+    /// Assigns the next transport sequence to `header`, returning `(header, nonce)`.
+    fn next_tx(&mut self, header: PacketHeader) -> Result<(PacketHeader, [u8; 12])> {
+        // 2^48 datagrams is centuries at line rate; refusing beyond it rules out nonce reuse.
+        if self.tx_seq >= (1u64 << 48) {
+            return Err(ProtocolError::Crypto("transport sequence exhausted; rekey required"));
+        }
+        let seq = self.tx_seq;
+        self.tx_seq += 1;
+        let mut hdr = header;
+        hdr.session_id = self.session_id;
+        hdr.seq = seq as u32;
+        hdr.flags = hdr.flags.with(PacketFlags::ENCRYPTED);
+        Ok((hdr, build_nonce(&self.tx_nonce_salt, seq)))
+    }
+
     /// Zero-allocation in-place seal into a caller-reused `Vec<u8>`.
-    /// Output layout: `[16B header (AAD)][encrypted payload][16B AEAD tag]`.
-    pub fn seal_into(&self, header: PacketHeader, plaintext: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    /// Output layout: `[20B header (AAD)][encrypted payload][16B AEAD tag]`.
+    pub fn seal_into(
+        &mut self,
+        header: PacketHeader,
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         if plaintext.len() > MAX_PLAINTEXT_PAYLOAD_LEN {
             return Err(ProtocolError::PayloadTooLarge {
                 actual: plaintext.len(),
                 max: MAX_PLAINTEXT_PAYLOAD_LEN,
             });
         }
-        let mut hdr = header;
-        hdr.session_id = self.session_id;
-        hdr.flags = hdr.flags.with(PacketFlags::ENCRYPTED);
+        let (hdr, nonce) = self.next_tx(header)?;
         let aad = hdr.to_bytes();
-        let nonce = build_nonce(&self.tx_nonce_salt, &hdr);
 
         out.clear();
         out.reserve(HEADER_LEN + plaintext.len() + AEAD_TAG_LEN);
@@ -833,19 +733,17 @@ impl SessionCrypto {
         Ok(())
     }
 
-    /// Single-allocation seal producing an immutable `Bytes` wire datagram.
-    pub fn seal(&self, packet: &WirePacket) -> Result<Bytes> {
+    /// Single-allocation seal producing an immutable `Bytes` wire datagram. Every call consumes a
+    /// fresh transport sequence, so re-sealing the same packet (a retransmission) is safe.
+    pub fn seal(&mut self, packet: &WirePacket) -> Result<Bytes> {
         if packet.payload.len() > MAX_PLAINTEXT_PAYLOAD_LEN {
             return Err(ProtocolError::PayloadTooLarge {
                 actual: packet.payload.len(),
                 max: MAX_PLAINTEXT_PAYLOAD_LEN,
             });
         }
-        let mut header = packet.header;
-        header.session_id = self.session_id;
-        header.flags = header.flags.with(PacketFlags::ENCRYPTED);
-        let aad = header.to_bytes();
-        let nonce = build_nonce(&self.tx_nonce_salt, &header);
+        let (hdr, nonce) = self.next_tx(packet.header)?;
+        let aad = hdr.to_bytes();
 
         let mut out = BytesMut::with_capacity(HEADER_LEN + packet.payload.len() + AEAD_TAG_LEN);
         out.put_slice(&aad);
@@ -857,39 +755,8 @@ impl SessionCrypto {
         Ok(out.freeze())
     }
 
-    /// Zero-allocation in-place open directly inside a receive buffer.
-    /// On success returns `(header, plaintext_len)`, with decrypted bytes at `buf[HEADER_LEN..HEADER_LEN + plaintext_len]`.
-    pub fn open_in_place(&mut self, buf: &mut [u8]) -> Result<(PacketHeader, usize)> {
-        if buf.len() < HEADER_LEN + AEAD_TAG_LEN {
-            return Err(ProtocolError::BufferTooShort {
-                expected: HEADER_LEN + AEAD_TAG_LEN,
-                actual: buf.len(),
-            });
-        }
-        let header = PacketHeader::decode(buf)?;
-        if !header.flags.is_encrypted() {
-            return Err(ProtocolError::Crypto("packet missing ENCRYPTED flag"));
-        }
-        if header.session_id != self.session_id {
-            return Err(ProtocolError::Crypto("session_id mismatch"));
-        }
-
-        let mut aad = [0u8; HEADER_LEN];
-        aad.copy_from_slice(&buf[..HEADER_LEN]);
-        let ct_end = buf.len() - AEAD_TAG_LEN;
-        let mut tag = [0u8; AEAD_TAG_LEN];
-        tag.copy_from_slice(&buf[ct_end..]);
-        let nonce = build_nonce(&self.rx_nonce_salt, &header);
-
-        self.rx_cipher
-            .decrypt_in_place_detached(&nonce, &aad, &mut buf[HEADER_LEN..ct_end], &tag)?;
-
-        self.record_replay(&header)?;
-        Ok((header, ct_end - HEADER_LEN))
-    }
-
-    /// Verifies AEAD tag + header integrity + anti-replay window and decrypts the payload.
-    pub fn open(&mut self, raw: &[u8]) -> Result<WirePacket> {
+    /// Validates header fields and derives the receive nonce; returns `(header, seq64, nonce)`.
+    fn rx_prepare(&self, raw: &[u8]) -> Result<(PacketHeader, u64, [u8; 12])> {
         if raw.len() < HEADER_LEN + AEAD_TAG_LEN {
             return Err(ProtocolError::BufferTooShort {
                 expected: HEADER_LEN + AEAD_TAG_LEN,
@@ -903,56 +770,62 @@ impl SessionCrypto {
         if header.session_id != self.session_id {
             return Err(ProtocolError::Crypto("session_id mismatch"));
         }
+        let seq = extend_seq(self.replay.highest, header.seq);
+        Ok((header, seq, build_nonce(&self.rx_nonce_salt, seq)))
+    }
 
+    fn rx_accept(&mut self, header: &PacketHeader, seq: u64) -> Result<()> {
+        if !self.replay.check_and_record(seq) {
+            return Err(ProtocolError::ReplayDetected {
+                msg_type: header.msg_type as u8,
+                seq,
+            });
+        }
+        self.last_rx_seq = seq;
+        Ok(())
+    }
+
+    /// Zero-allocation in-place open directly inside a receive buffer.
+    /// On success returns `(header, plaintext_len)`, with decrypted bytes at `buf[HEADER_LEN..HEADER_LEN + plaintext_len]`.
+    pub fn open_in_place(&mut self, buf: &mut [u8]) -> Result<(PacketHeader, usize)> {
+        let (header, seq, nonce) = self.rx_prepare(buf)?;
+        let mut aad = [0u8; HEADER_LEN];
+        aad.copy_from_slice(&buf[..HEADER_LEN]);
+        let ct_end = buf.len() - AEAD_TAG_LEN;
+        let mut tag = [0u8; AEAD_TAG_LEN];
+        tag.copy_from_slice(&buf[ct_end..]);
+
+        self.rx_cipher
+            .decrypt_in_place_detached(&nonce, &aad, &mut buf[HEADER_LEN..ct_end], &tag)?;
+        self.rx_accept(&header, seq)?;
+        Ok((header, ct_end - HEADER_LEN))
+    }
+
+    /// Verifies AEAD tag + header integrity + anti-replay window and decrypts the payload.
+    pub fn open(&mut self, raw: &[u8]) -> Result<WirePacket> {
+        let (header, seq, nonce) = self.rx_prepare(raw)?;
         let aad = &raw[..HEADER_LEN];
         let ct_end = raw.len() - AEAD_TAG_LEN;
         let mut tag = [0u8; AEAD_TAG_LEN];
         tag.copy_from_slice(&raw[ct_end..]);
-        let nonce = build_nonce(&self.rx_nonce_salt, &header);
 
         let mut plaintext = BytesMut::from(&raw[HEADER_LEN..ct_end]);
         self.rx_cipher
             .decrypt_in_place_detached(&nonce, aad, &mut plaintext, &tag)?;
-
-        self.record_replay(&header)?;
+        self.rx_accept(&header, seq)?;
 
         Ok(WirePacket {
             header,
             payload: plaintext.freeze(),
         })
     }
-
-    fn record_replay(&mut self, header: &PacketHeader) -> Result<()> {
-        let accepted = match header.msg_type {
-            MsgType::VideoData => self
-                .video_replay
-                .check_and_record_data(header.frame_id, header.frag_idx),
-            MsgType::VideoFec => self
-                .video_replay
-                .check_and_record_fec(header.frame_id, header.frag_idx),
-            MsgType::Clipboard => self
-                .clipboard_replay
-                .check_and_record_data(header.frame_id, header.frag_idx),
-            MsgType::AudioOpus => self.audio_replay.check_and_record(header.frame_id as u64),
-            _ => self.control_replay.check_and_record(header.frame_id as u64),
-        };
-        if !accepted {
-            return Err(ProtocolError::ReplayDetected {
-                msg_type: header.msg_type as u8,
-                seq: ((header.frame_id as u64) << 16) | (header.frag_idx as u64),
-            });
-        }
-        Ok(())
-    }
 }
 
-/// Deterministic 96-bit nonce unique per `(direction_salt, msg_type, frame_id, frag_idx)`.
-fn build_nonce(salt: &[u8; 4], header: &PacketHeader) -> [u8; 12] {
+/// 96-bit nonce `direction_salt || seq64`: unique per datagram because the sender's transport
+/// sequence never repeats under one key (each direction has its own key and salt).
+fn build_nonce(salt: &[u8; 4], seq: u64) -> [u8; 12] {
     let mut n = [0u8; 12];
     n[0..4].copy_from_slice(salt);
-    n[4] = header.msg_type as u8;
-    n[5] = 0;
-    n[6..10].copy_from_slice(&header.frame_id.to_be_bytes());
-    n[10..12].copy_from_slice(&header.frag_idx.to_be_bytes());
+    n[4..12].copy_from_slice(&seq.to_be_bytes());
     n
 }

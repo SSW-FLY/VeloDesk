@@ -14,3 +14,4 @@ socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+quinn-udp = "0.6"

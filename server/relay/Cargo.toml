@@ -8,6 +8,7 @@ license.workspace = true
 velodesk-protocol.workspace = true
 velodesk-transport.workspace = true
 blake3.workspace = true
+bytes.workspace = true
 clap.workspace = true
 dashmap.workspace = true
 hex.workspace = true

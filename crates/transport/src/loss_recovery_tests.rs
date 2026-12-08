@@ -28,6 +28,7 @@ fn payload(size: usize, tag: u8) -> VideoFramePayload {
         height: 1080,
         ltr_mark_id: 0,
         ltr_ref_id: 0,
+        host_latency_us: 0,
         dirty_rects: vec![],
         bitstream: Bytes::from((0..size).map(|i| (i as u8) ^ tag).collect::<Vec<_>>()),
     }
@@ -314,6 +315,7 @@ fn fec_parity_never_overwrites_cached_data_shards_for_nack() {
             recv_bps: 50_000_000,
             acked_ltr_id: 0,
             acked_frame_id: 0,
+            ..Default::default()
         },
         0,
     );
@@ -481,4 +483,204 @@ fn decoder_side_keyframe_request_drops_frames_until_keyframe() {
         )),
         vec![4]
     );
+}
+
+fn ltr_frame(size: usize, tag: u8, ltr_mark_id: u16, ltr_ref_id: u16) -> VideoFramePayload {
+    VideoFramePayload {
+        ltr_mark_id,
+        ltr_ref_id,
+        ..payload(size, tag)
+    }
+}
+
+fn send_ltr(
+    host: &mut VeloSession,
+    frame: VideoFramePayload,
+    flags: PacketFlags,
+    t: u64,
+) -> Vec<Bytes> {
+    host.send_video_frame(&frame, flags, t).unwrap();
+    host.drain_outbound(4096, t)
+        .unwrap()
+        .into_iter()
+        .map(|(_, b)| b)
+        .collect()
+}
+
+fn ltr_recovery() -> PacketFlags {
+    PacketFlags::NONE.with(PacketFlags::LTR_RECOVERY)
+}
+
+fn keyframe_request_ltr(events: &[SessionEvent]) -> Vec<u16> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::KeyframeRequested(r) => Some(r.preferred_ltr_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn network_loss_resyncs_on_ltr_refresh_without_waiting_for_an_idr() {
+    let (mut host, mut viewer) = pair();
+    // IDR + two P-frames, every frame an LTR (as VideoToolbox does in low-latency mode).
+    deliver(
+        &mut viewer,
+        &send_ltr(&mut host, ltr_frame(20_000, 1, 1, 0), kf(), 0),
+        1,
+    );
+    deliver(
+        &mut viewer,
+        &send_ltr(&mut host, ltr_frame(20_000, 2, 2, 0), PacketFlags::NONE, 8),
+        9,
+    );
+    deliver(
+        &mut viewer,
+        &send_ltr(&mut host, ltr_frame(20_000, 3, 3, 0), PacketFlags::NONE, 16),
+        17,
+    );
+
+    // Frame 4 is lost beyond recovery.
+    let f4 = send_ltr(&mut host, ltr_frame(20_000, 4, 4, 0), PacketFlags::NONE, 24);
+    deliver(&mut viewer, f4.iter().filter(|w| !is_data_shard(w, 0)), 25);
+    viewer.tick(30).unwrap();
+    let _ = viewer.drain_outbound(64, 30).unwrap();
+    viewer.tick(130).unwrap();
+
+    // The request names the newest LTR the decoder holds.
+    assert_eq!(
+        keyframe_request_ltr(&pump(&mut viewer, &mut host, 131)),
+        vec![3]
+    );
+
+    // A P-frame that is not an LTR refresh still cannot be decoded...
+    assert!(deliver(
+        &mut viewer,
+        &send_ltr(&mut host, ltr_frame(5_000, 5, 5, 0), PacketFlags::NONE, 140),
+        141
+    )
+    .is_empty());
+    // ...but the LTR refresh predicted from LTR 3 resyncs the stream.
+    let refresh = send_ltr(&mut host, ltr_frame(5_000, 6, 6, 3), ltr_recovery(), 150);
+    assert_eq!(deliver(&mut viewer, &refresh, 151).len(), 1);
+    assert_eq!(
+        deliver(
+            &mut viewer,
+            &send_ltr(&mut host, ltr_frame(5_000, 7, 7, 0), PacketFlags::NONE, 160),
+            161
+        )
+        .len(),
+        1
+    );
+    viewer.tick(1_000).unwrap();
+    assert_eq!(
+        viewer.stats.keyframe_requests_sent, 1,
+        "no retry once resynced"
+    );
+}
+
+#[test]
+fn decoder_failure_demands_an_idr_and_ignores_ltr_refresh() {
+    let (mut host, mut viewer) = pair();
+    deliver(
+        &mut viewer,
+        &send_ltr(&mut host, ltr_frame(20_000, 1, 1, 0), kf(), 0),
+        1,
+    );
+    deliver(
+        &mut viewer,
+        &send_ltr(&mut host, ltr_frame(20_000, 2, 2, 0), PacketFlags::NONE, 8),
+        9,
+    );
+
+    // The decoder failed: its reference buffers are unknown, so only an IDR is safe.
+    viewer.request_keyframe(10).unwrap();
+    assert_eq!(
+        keyframe_request_ltr(&pump(&mut viewer, &mut host, 10)),
+        vec![0]
+    );
+
+    let refresh = send_ltr(&mut host, ltr_frame(5_000, 3, 3, 2), ltr_recovery(), 16);
+    assert!(
+        deliver(&mut viewer, &refresh, 17).is_empty(),
+        "LTR refresh is not enough after a decoder reset"
+    );
+    assert_eq!(
+        deliver(
+            &mut viewer,
+            &send_ltr(&mut host, ltr_frame(20_000, 4, 4, 0), kf(), 24),
+            25
+        )
+        .len(),
+        1
+    );
+
+    // After the IDR, LTR recovery is possible again.
+    let f5 = send_ltr(&mut host, ltr_frame(20_000, 5, 5, 0), PacketFlags::NONE, 32);
+    deliver(&mut viewer, f5.iter().filter(|w| !is_data_shard(w, 1)), 33);
+    viewer.tick(40).unwrap();
+    let _ = viewer.drain_outbound(64, 40).unwrap();
+    viewer.tick(140).unwrap();
+    assert_eq!(
+        keyframe_request_ltr(&pump(&mut viewer, &mut host, 141)),
+        vec![4]
+    );
+}
+
+#[test]
+fn ltr_refresh_is_not_a_resync_point_before_any_ltr_was_confirmed() {
+    let (mut host, mut viewer) = pair();
+    // The receiver never decoded anything: it cannot start from an LTR refresh.
+    let refresh = send_ltr(&mut host, ltr_frame(5_000, 1, 1, 9), ltr_recovery(), 0);
+    assert!(deliver(&mut viewer, &refresh, 1).is_empty());
+    assert_eq!(
+        deliver(
+            &mut viewer,
+            &send_ltr(&mut host, ltr_frame(20_000, 2, 2, 0), kf(), 8),
+            9
+        )
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn feedback_reports_the_confirmed_ltr_and_an_idr_resets_it() {
+    let (mut host, mut viewer) = pair();
+    deliver(
+        &mut viewer,
+        &send_ltr(&mut host, ltr_frame(5_000, 1, 11, 0), kf(), 0),
+        1,
+    );
+    deliver(
+        &mut viewer,
+        &send_ltr(&mut host, ltr_frame(5_000, 2, 12, 0), PacketFlags::NONE, 8),
+        9,
+    );
+    viewer.tick(60).unwrap();
+    let acked: Vec<u16> = pump(&mut viewer, &mut host, 61)
+        .into_iter()
+        .filter_map(|e| match e {
+            SessionEvent::FeedbackReceived(fb) => Some(fb.acked_ltr_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(acked, vec![12]);
+
+    // An IDR without an LTR mark flushes the references.
+    deliver(
+        &mut viewer,
+        &send_ltr(&mut host, ltr_frame(5_000, 3, 0, 0), kf(), 70),
+        71,
+    );
+    viewer.tick(120).unwrap();
+    let acked: Vec<u16> = pump(&mut viewer, &mut host, 121)
+        .into_iter()
+        .filter_map(|e| match e {
+            SessionEvent::FeedbackReceived(fb) => Some(fb.acked_ltr_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(acked, vec![0]);
 }

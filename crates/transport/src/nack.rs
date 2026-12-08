@@ -1,10 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 
-use bytes::Bytes;
-use velodesk_protocol::NackPacket;
+use velodesk_protocol::{NackPacket, WirePacket};
 
-/// Sender-side ring cache storing **already-sealed** encrypted `VideoData` shards per frame.
-/// Retransmitting cached ciphertext costs zero CPU and guarantees zero AEAD nonce reuse.
+/// Sender-side cache of plaintext `VideoData` shards per frame (zero-copy `Bytes` slices of the
+/// encoded frame). Retransmissions are re-sealed with a fresh transport sequence, so the receiver
+/// can tell them apart from the lost originals when it measures loss.
 ///
 /// Only data shards are cached: receivers NACK data shard indices, never FEC parity (whose
 /// encoded `frag_idx` space overlaps data indices and previously overwrote cached data shards).
@@ -15,7 +15,7 @@ pub struct RetransmitCache {
 }
 
 struct CachedFrame {
-    data: Vec<Option<Bytes>>,
+    data: Vec<Option<WirePacket>>,
 }
 
 impl RetransmitCache {
@@ -31,13 +31,13 @@ impl RetransmitCache {
         }
     }
 
-    /// Caches one sealed `VideoData` shard `frag_idx` of a frame made of `data_shards` shards.
+    /// Caches one `VideoData` shard `frag_idx` of a frame made of `data_shards` shards.
     pub fn insert_data_shard(
         &mut self,
         frame_id: u32,
         frag_idx: u16,
         data_shards: u16,
-        sealed: Bytes,
+        packet: WirePacket,
         now_ms: u64,
     ) {
         self.evict_expired(now_ms);
@@ -48,13 +48,13 @@ impl RetransmitCache {
             }
         });
         if let Some(slot) = entry.data.get_mut(frag_idx as usize) {
-            *slot = Some(sealed);
+            *slot = Some(packet);
         }
     }
 
     /// Looks up all still-cached encrypted shards requested by a receiver NACK.
     /// An empty `missing_indices` list asks for the whole frame (the receiver saw none of it).
-    pub fn lookup_nack(&mut self, nack: &NackPacket, now_ms: u64) -> Vec<Bytes> {
+    pub fn lookup_nack(&mut self, nack: &NackPacket, now_ms: u64) -> Vec<WirePacket> {
         self.evict_expired(now_ms);
         let Some(frame) = self.frames.get(&nack.frame_id) else {
             return Vec::new();
@@ -95,11 +95,21 @@ impl RetransmitCache {
     }
 }
 
-/// Receiver-side packet loss, delay gradient, NACK pacing, and LTR acknowledgement tracker.
+/// Receiver-side packet loss, delay gradient, NACK pacing, RTT and LTR acknowledgement tracker.
+///
+/// Loss is measured from the transport sequence numbers of every received datagram: it counts
+/// packets that FEC later repaired and never double-counts NACK rounds.
 pub struct LossTracker {
-    /// Sliding window samples: (recv_ms, bytes_received, expected_in_window, lost_in_window)
+    /// Sliding window samples: (recv_ms, bytes_received)
     recv_samples: VecDeque<(u64, usize)>,
-    loss_events: VecDeque<(u64, u32, u32)>, // (ts_ms, received_cnt, lost_cnt)
+    /// Highest transport sequence received.
+    seq_highest: Option<u64>,
+    /// `seq_highest` when the last loss interval was closed.
+    seq_interval_base: u64,
+    /// Datagrams received since the last interval was closed.
+    interval_received: u64,
+    /// Closed intervals: (closed_at_ms, expected, received).
+    loss_intervals: VecDeque<(u64, u64, u64)>,
     /// Last (sender_time_delta_ms, local_recv_ms) of the first shard of a frame
     /// to compute true inter-frame one-way delay gradient without intra-frame shard noise.
     prev_timing: Option<(u16, u64)>,
@@ -111,8 +121,9 @@ pub struct LossTracker {
     pub confirmed_ltr_id: u16,
     /// Latest fully reconstructed video frame ID.
     pub last_acked_frame_id: u32,
-    /// Smoothed RTT in ms updated from Keepalive pongs.
+    /// Smoothed RTT in ms (feedback timestamp echoes every 50ms, plus keepalive pongs).
     pub rtt_ms: u16,
+    has_rtt_sample: bool,
 }
 
 impl Default for LossTracker {
@@ -127,7 +138,10 @@ impl LossTracker {
     pub fn new() -> Self {
         Self {
             recv_samples: VecDeque::with_capacity(256),
-            loss_events: VecDeque::with_capacity(128),
+            seq_highest: None,
+            seq_interval_base: 0,
+            interval_received: 0,
+            loss_intervals: VecDeque::with_capacity(16),
             prev_timing: None,
             last_packet_ms: 0,
             smoothed_gradient_ms: 0.0,
@@ -135,12 +149,25 @@ impl LossTracker {
             confirmed_ltr_id: 0,
             last_acked_frame_id: 0,
             rtt_ms: 20,
+            has_rtt_sample: false,
         }
+    }
+
+    /// Records the transport sequence of every authenticated datagram (any message type).
+    pub fn record_seq(&mut self, seq: u64) {
+        match self.seq_highest {
+            None => {
+                self.seq_highest = Some(seq);
+                self.seq_interval_base = seq.saturating_sub(1);
+            }
+            Some(h) if seq > h => self.seq_highest = Some(seq),
+            _ => {}
+        }
+        self.interval_received += 1;
     }
 
     pub fn record_received_packet(&mut self, bytes: usize, sender_delta_ms: u16, now_ms: u64) {
         self.recv_samples.push_back((now_ms, bytes));
-        self.loss_events.push_back((now_ms, 1, 0));
         self.last_packet_ms = now_ms;
 
         // Compute inter-frame one-way delay gradient ONLY when sender_delta_ms advances.
@@ -175,16 +202,14 @@ impl LossTracker {
         }
     }
 
-    pub fn record_missing_shards(&mut self, lost_count: u32, now_ms: u64) {
-        if lost_count > 0 {
-            self.loss_events.push_back((now_ms, 0, lost_count));
-            self.prune(now_ms);
-        }
-    }
-
     pub fn update_rtt(&mut self, sample_rtt_ms: u16) {
+        if !self.has_rtt_sample {
+            self.has_rtt_sample = true;
+            self.rtt_ms = sample_rtt_ms.max(1);
+            return;
+        }
         let prev = self.rtt_ms as f32;
-        self.rtt_ms = (prev * 0.75 + sample_rtt_ms as f32 * 0.25).round() as u16;
+        self.rtt_ms = (prev * 0.875 + sample_rtt_ms as f32 * 0.125).round().max(1.0) as u16;
     }
 
     /// Returns true if a NACK for `frame_id` is allowed to be sent now (respects RTT pacing).
@@ -204,19 +229,25 @@ impl LossTracker {
         true
     }
 
+    /// Packet loss over the last ~500ms in permille: 1 - received / expected, where expected is
+    /// the span of transport sequence numbers. Late (reordered) packets count when they arrive.
     pub fn loss_permille(&mut self, now_ms: u64) -> u16 {
-        self.prune(now_ms);
-        let mut rx_total = 0u64;
-        let mut lost_total = 0u64;
-        for &(_, rx, lost) in &self.loss_events {
-            rx_total += rx as u64;
-            lost_total += lost as u64;
+        if let Some(h) = self.seq_highest {
+            let expected = h.saturating_sub(self.seq_interval_base);
+            self.loss_intervals
+                .push_back((now_ms, expected, self.interval_received));
+            self.seq_interval_base = h;
+            self.interval_received = 0;
         }
-        let denom = rx_total + lost_total;
-        if denom == 0 {
+        self.prune(now_ms);
+        let (expected, received) = self
+            .loss_intervals
+            .iter()
+            .fold((0u64, 0u64), |(e, r), &(_, ie, ir)| (e + ie, r + ir));
+        if expected == 0 {
             return 0;
         }
-        ((lost_total * 1000) / denom).min(1000) as u16
+        ((expected.saturating_sub(received) * 1000) / expected).min(1000) as u16
     }
 
     pub fn delay_gradient_ms(&self) -> i16 {
@@ -238,9 +269,9 @@ impl LossTracker {
                 break;
             }
         }
-        while let Some(&(ts, _, _)) = self.loss_events.front() {
+        while let Some(&(ts, _, _)) = self.loss_intervals.front() {
             if now_ms.saturating_sub(ts) > Self::WINDOW_MS {
-                self.loss_events.pop_front();
+                self.loss_intervals.pop_front();
             } else {
                 break;
             }

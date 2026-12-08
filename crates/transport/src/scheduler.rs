@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 
-use bytes::Bytes;
-use velodesk_protocol::InputEvent;
+use velodesk_protocol::{InputEvent, WirePacket};
 
 /// Strict 3-tier outbound priority levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -14,11 +13,12 @@ pub enum Priority {
     P2Bulk = 2,
 }
 
-/// Logical item waiting in the outbound scheduler.
+/// Logical item waiting in the outbound scheduler. Packets are sealed only when they leave the
+/// queue, so each datagram gets its transport sequence (and send timestamp) at send time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboundItem {
-    /// Already-sealed encrypted UDP datagram (e.g. cached NACK retransmit or video shard).
-    SealedDatagram(Bytes),
+    /// Plaintext packet to seal on send (video shard, control message, NACK retransmit).
+    Packet(WirePacket),
     /// Unsealed P0 input event (allows coalescing rapid relative mouse moves before sealing).
     Input(InputEvent),
 }
@@ -26,7 +26,7 @@ pub enum OutboundItem {
 struct P1MediaEntry {
     frame_id: u32,
     is_keyframe: bool,
-    datagram: Bytes,
+    packet: WirePacket,
 }
 
 /// 3-tier frame-boundary-aware priority scheduler with relative mouse-move coalescing.
@@ -37,7 +37,7 @@ struct P1MediaEntry {
 pub struct PriorityScheduler {
     p0_control: VecDeque<OutboundItem>,
     p1_media: VecDeque<P1MediaEntry>,
-    p2_bulk: VecDeque<Bytes>,
+    p2_bulk: VecDeque<WirePacket>,
     /// Frame ID currently being transmitted (its head shard was already popped).
     active_tx_frame_id: Option<u32>,
     /// Maximum queued P1 media packets before dropping stale whole frames.
@@ -48,6 +48,8 @@ pub struct PriorityScheduler {
     pub dropped_p1_overflow: u64,
     /// Counter of whole P1 video frames cleanly evicted to prevent head-truncation.
     pub dropped_p1_frames: u64,
+    /// Plaintext payload bytes queued on P1 + P2 (drives the pacing rate).
+    media_bytes: usize,
 }
 
 impl Default for PriorityScheduler {
@@ -67,6 +69,7 @@ impl PriorityScheduler {
             coalesced_mouse_moves: 0,
             dropped_p1_overflow: 0,
             dropped_p1_frames: 0,
+            media_bytes: 0,
         }
     }
 
@@ -88,26 +91,27 @@ impl PriorityScheduler {
         self.p0_control.push_back(OutboundItem::Input(event));
     }
 
-    /// Enqueues a pre-sealed P0 control packet (NACK retransmit, feedback, keepalive, cursor).
-    pub fn push_p0_sealed(&mut self, datagram: Bytes) {
-        self.p0_control.push_back(OutboundItem::SealedDatagram(datagram));
+    /// Enqueues a P0 control packet (NACK retransmit, feedback, keepalive, cursor).
+    pub fn push_p0(&mut self, packet: WirePacket) {
+        self.p0_control.push_back(OutboundItem::Packet(packet));
     }
 
     /// Enqueues a frame-tagged P1 video/FEC shard with whole-frame overflow protection.
-    pub fn push_p1_video(&mut self, frame_id: u32, is_keyframe: bool, datagram: Bytes) {
+    pub fn push_p1_video(&mut self, frame_id: u32, is_keyframe: bool, packet: WirePacket) {
         if self.p1_media.len() >= self.max_p1_queue {
             self.evict_for_space(frame_id);
         }
+        self.media_bytes += packet.payload.len();
         self.p1_media.push_back(P1MediaEntry {
             frame_id,
             is_keyframe,
-            datagram,
+            packet,
         });
     }
 
     /// Enqueues a non-framed P1 media packet (e.g., Opus audio).
-    pub fn push_p1_media(&mut self, datagram: Bytes) {
-        self.push_p1_video(0, false, datagram);
+    pub fn push_p1_media(&mut self, packet: WirePacket) {
+        self.push_p1_video(0, false, packet);
     }
 
     /// Evicts the oldest whole stale frame (preferring unsent non-keyframes) instead of slicing
@@ -138,7 +142,15 @@ impl PriorityScheduler {
 
         if let Some(victim_fid) = victim {
             let before = self.p1_media.len();
-            self.p1_media.retain(|e| e.frame_id != victim_fid);
+            let mut freed = 0usize;
+            self.p1_media.retain(|e| {
+                let keep = e.frame_id != victim_fid;
+                if !keep {
+                    freed += e.packet.payload.len();
+                }
+                keep
+            });
+            self.media_bytes -= freed;
             let removed = before - self.p1_media.len();
             self.dropped_p1_overflow += removed as u64;
             if removed > 0 {
@@ -148,14 +160,34 @@ impl PriorityScheduler {
         }
 
         // 3. Last resort (single giant frame exceeds entire queue capacity).
-        if self.p1_media.pop_front().is_some() {
+        if let Some(e) = self.p1_media.pop_front() {
+            self.media_bytes -= e.packet.payload.len();
             self.dropped_p1_overflow += 1;
         }
     }
 
-    /// Enqueues a pre-sealed P2 background bulk packet (clipboard / file chunk).
-    pub fn push_p2_bulk(&mut self, datagram: Bytes) {
-        self.p2_bulk.push_back(datagram);
+    /// Enqueues a P2 background bulk packet (clipboard / file chunk).
+    pub fn push_p2_bulk(&mut self, packet: WirePacket) {
+        self.media_bytes += packet.payload.len();
+        self.p2_bulk.push_back(packet);
+    }
+
+    /// Priority of the item `pop_next` would return.
+    pub fn next_priority(&self) -> Option<Priority> {
+        if !self.p0_control.is_empty() {
+            Some(Priority::P0Control)
+        } else if !self.p1_media.is_empty() {
+            Some(Priority::P1Media)
+        } else if !self.p2_bulk.is_empty() {
+            Some(Priority::P2Bulk)
+        } else {
+            None
+        }
+    }
+
+    /// Plaintext bytes waiting on the paced (P1 + P2) queues.
+    pub fn queued_media_bytes(&self) -> usize {
+        self.media_bytes
     }
 
     /// Pops the next highest-priority item: strictly P0 -> P1 -> P2.
@@ -164,6 +196,7 @@ impl PriorityScheduler {
             return Some((Priority::P0Control, item));
         }
         if let Some(entry) = self.p1_media.pop_front() {
+            self.media_bytes -= entry.packet.payload.len();
             if entry.frame_id != 0 {
                 let still_in_queue = self
                     .p1_media
@@ -175,10 +208,11 @@ impl PriorityScheduler {
                     None
                 };
             }
-            return Some((Priority::P1Media, OutboundItem::SealedDatagram(entry.datagram)));
+            return Some((Priority::P1Media, OutboundItem::Packet(entry.packet)));
         }
         if let Some(pkt) = self.p2_bulk.pop_front() {
-            return Some((Priority::P2Bulk, OutboundItem::SealedDatagram(pkt)));
+            self.media_bytes -= pkt.payload.len();
+            return Some((Priority::P2Bulk, OutboundItem::Packet(pkt)));
         }
         None
     }

@@ -951,11 +951,7 @@ impl WindowsMfEncoder {
             media_buf.Unlock().ok();
 
             let is_kf = is_annexb_keyframe(&bytes, self.codec);
-            Ok(EncodedPacket {
-                codec: self.codec,
-                is_keyframe: is_kf,
-                bitstream: bytes,
-            })
+            Ok(EncodedPacket::new(self.codec, is_kf, bytes))
         }
     }
 

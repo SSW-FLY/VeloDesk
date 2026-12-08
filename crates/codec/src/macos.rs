@@ -5,8 +5,8 @@ use velodesk_capture::FrameSurface;
 use velodesk_protocol::{ChromaFormat, VideoCodec};
 
 use crate::{
-    CodecError, DecodedFrame, DecodedPixelFormat, DecodedSurface, EncodedPacket, EncoderConfig,
-    Result, VideoDecoder, VideoEncoder,
+    CodecError, DecodedFrame, DecodedPixelFormat, DecodedSurface, EncodeRequest, EncodedPacket,
+    EncoderConfig, Result, VideoDecoder, VideoEncoder,
 };
 
 extern "C" {
@@ -17,24 +17,31 @@ extern "C" {
         fps: u8,
         use_hevc: bool,
         chroma_mode: u8,
+        loss_resilient: bool,
     ) -> *mut c_void;
     fn vd_vt_encoder_set_bitrate(enc: *mut c_void, bitrate_bps: u32);
+    fn vd_vt_encoder_ltr_enabled(enc: *mut c_void) -> bool;
+    fn vd_vt_encoder_ack_ltr(enc: *mut c_void, token: i64);
     fn vd_vt_encoder_encode_pixelbuffer(
         enc: *mut c_void,
         raw_pb: *mut c_void,
         force_keyframe: bool,
+        force_ltr_refresh: bool,
         out_ptr: *mut *const u8,
         out_len: *mut usize,
         out_is_keyframe: *mut bool,
+        out_ltr_token: *mut i64,
     ) -> bool;
     fn vd_vt_encoder_encode_bgra(
         enc: *mut c_void,
         bgra: *const u8,
         stride: u32,
         force_keyframe: bool,
+        force_ltr_refresh: bool,
         out_ptr: *mut *const u8,
         out_len: *mut usize,
         out_is_keyframe: *mut bool,
+        out_ltr_token: *mut i64,
     ) -> bool;
     fn vd_vt_encoder_destroy(enc: *mut c_void);
 
@@ -70,6 +77,8 @@ pub struct MacVideoToolboxEncoder {
     chroma: ChromaFormat,
     width: u16,
     height: u16,
+    /// Long Term Reference frames enabled (needs low-latency rate control, macOS 12+).
+    ltr: bool,
 }
 
 unsafe impl Send for MacVideoToolboxEncoder {}
@@ -77,7 +86,12 @@ unsafe impl Send for MacVideoToolboxEncoder {}
 impl MacVideoToolboxEncoder {
     pub fn new(cfg: EncoderConfig) -> Result<Self> {
         let want_hevc = cfg.codec == VideoCodec::H265;
-        let chroma_mode = cfg.chroma as u8;
+        // No hardware 4:4:4 on VideoToolbox: encode (and report) 4:2:0 instead.
+        let effective_chroma = match cfg.chroma {
+            ChromaFormat::Yuv444 => ChromaFormat::Yuv420,
+            c => c,
+        };
+        let chroma_mode = effective_chroma as u8;
         let handle = unsafe {
             vd_vt_encoder_create(
                 cfg.width,
@@ -86,6 +100,7 @@ impl MacVideoToolboxEncoder {
                 cfg.fps,
                 want_hevc,
                 chroma_mode,
+                cfg.loss_resilient,
             )
         };
         if !handle.is_null() {
@@ -97,18 +112,27 @@ impl MacVideoToolboxEncoder {
                     VideoCodec::H264
                 },
                 chroma: if want_hevc {
-                    cfg.chroma
+                    effective_chroma
                 } else {
                     ChromaFormat::Yuv420
                 },
                 width: cfg.width,
                 height: cfg.height,
+                ltr: unsafe { vd_vt_encoder_ltr_enabled(handle) },
             });
         }
-        // Fallback to standard 4:2:0 HEVC if 4:4:4/10-bit failed, then H.264.
-        if want_hevc && cfg.chroma != ChromaFormat::Yuv420 {
+        // Fallback to standard 4:2:0 HEVC if 10-bit failed, then H.264.
+        if want_hevc && effective_chroma != ChromaFormat::Yuv420 {
             let h = unsafe {
-                vd_vt_encoder_create(cfg.width, cfg.height, cfg.bitrate_bps, cfg.fps, true, 1)
+                vd_vt_encoder_create(
+                    cfg.width,
+                    cfg.height,
+                    cfg.bitrate_bps,
+                    cfg.fps,
+                    true,
+                    1,
+                    cfg.loss_resilient,
+                )
             };
             if !h.is_null() {
                 return Ok(Self {
@@ -117,12 +141,21 @@ impl MacVideoToolboxEncoder {
                     chroma: ChromaFormat::Yuv420,
                     width: cfg.width,
                     height: cfg.height,
+                    ltr: unsafe { vd_vt_encoder_ltr_enabled(h) },
                 });
             }
         }
         if want_hevc {
             let h264_handle = unsafe {
-                vd_vt_encoder_create(cfg.width, cfg.height, cfg.bitrate_bps, cfg.fps, false, 1)
+                vd_vt_encoder_create(
+                    cfg.width,
+                    cfg.height,
+                    cfg.bitrate_bps,
+                    cfg.fps,
+                    false,
+                    1,
+                    cfg.loss_resilient,
+                )
             };
             if !h264_handle.is_null() {
                 return Ok(Self {
@@ -131,6 +164,7 @@ impl MacVideoToolboxEncoder {
                     chroma: ChromaFormat::Yuv420,
                     width: cfg.width,
                     height: cfg.height,
+                    ltr: unsafe { vd_vt_encoder_ltr_enabled(h264_handle) },
                 });
             }
         }
@@ -145,31 +179,76 @@ impl MacVideoToolboxEncoder {
         pb: *mut c_void,
         force_keyframe: bool,
     ) -> Result<EncodedPacket> {
+        self.encode_pixelbuffer_with(
+            pb,
+            EncodeRequest {
+                force_keyframe,
+                ltr_refresh: false,
+            },
+        )
+    }
+
+    fn encode_pixelbuffer_with(&mut self, pb: *mut c_void, req: EncodeRequest) -> Result<EncodedPacket> {
         let mut out_ptr: *const u8 = std::ptr::null();
         let mut out_len: usize = 0;
         let mut is_keyframe = false;
+        let mut ltr_token: i64 = -1;
 
         let ok = unsafe {
             vd_vt_encoder_encode_pixelbuffer(
                 self.handle,
                 pb,
-                force_keyframe,
+                req.force_keyframe,
+                req.ltr_refresh,
                 &mut out_ptr,
                 &mut out_len,
                 &mut is_keyframe,
+                &mut ltr_token,
             )
         };
         if !ok || out_ptr.is_null() || out_len == 0 {
             return Err(CodecError::Encode(
-                "VideoToolbox zero-copy pixelbuffer encode failed".into(),
+                "VideoToolbox zero-copy pixelbuffer encode produced no frame".into(),
             ));
         }
         let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
-        Ok(EncodedPacket {
-            codec: self.codec,
-            is_keyframe,
-            bitstream: Bytes::copy_from_slice(slice),
-        })
+        Ok(self.packet(slice, is_keyframe, ltr_token, req))
+    }
+
+    fn encode_bgra_with(&mut self, bgra: &[u8], stride: u32, req: EncodeRequest) -> Result<EncodedPacket> {
+        let mut out_ptr: *const u8 = std::ptr::null();
+        let mut out_len: usize = 0;
+        let mut is_keyframe = false;
+        let mut ltr_token: i64 = -1;
+
+        let ok = unsafe {
+            vd_vt_encoder_encode_bgra(
+                self.handle,
+                bgra.as_ptr(),
+                stride,
+                req.force_keyframe,
+                req.ltr_refresh,
+                &mut out_ptr,
+                &mut out_len,
+                &mut is_keyframe,
+                &mut ltr_token,
+            )
+        };
+        if !ok || out_ptr.is_null() || out_len == 0 {
+            return Err(CodecError::Encode(
+                "VideoToolbox encode produced no frame".into(),
+            ));
+        }
+        let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        Ok(self.packet(slice, is_keyframe, ltr_token, req))
+    }
+
+    fn packet(&self, data: &[u8], is_keyframe: bool, ltr_token: i64, req: EncodeRequest) -> EncodedPacket {
+        let mut pkt = EncodedPacket::new(self.codec, is_keyframe, Bytes::copy_from_slice(data));
+        pkt.ltr_token = u64::try_from(ltr_token).ok();
+        // VideoToolbox falls back to an IDR when no LTR was acknowledged yet.
+        pkt.ltr_refresh = req.ltr_refresh && !req.force_keyframe && !is_keyframe && self.ltr;
+        pkt
     }
 }
 
@@ -197,10 +276,14 @@ impl VideoEncoder for MacVideoToolboxEncoder {
         stride: u32,
         force_keyframe: bool,
     ) -> Result<EncodedPacket> {
-        match surface {
-            FrameSurface::MacPixelBuffer(pb) => self.encode_pixelbuffer(pb.as_ptr(), force_keyframe),
-            FrameSurface::CpuBgra(bgra) => self.encode_bgra(bgra, stride, force_keyframe),
-        }
+        self.encode_surface_with(
+            surface,
+            stride,
+            EncodeRequest {
+                force_keyframe,
+                ltr_refresh: false,
+            },
+        )
     }
 
     fn encode_bgra(
@@ -209,32 +292,36 @@ impl VideoEncoder for MacVideoToolboxEncoder {
         stride: u32,
         force_keyframe: bool,
     ) -> Result<EncodedPacket> {
-        let mut out_ptr: *const u8 = std::ptr::null();
-        let mut out_len: usize = 0;
-        let mut is_keyframe = false;
-
-        let ok = unsafe {
-            vd_vt_encoder_encode_bgra(
-                self.handle,
-                bgra.as_ptr(),
-                stride,
+        self.encode_bgra_with(
+            bgra,
+            stride,
+            EncodeRequest {
                 force_keyframe,
-                &mut out_ptr,
-                &mut out_len,
-                &mut is_keyframe,
-            )
-        };
-        if !ok || out_ptr.is_null() || out_len == 0 {
-            return Err(CodecError::Encode(
-                "VideoToolbox encode failed or returned empty bitstream".into(),
-            ));
+                ltr_refresh: false,
+            },
+        )
+    }
+
+    fn supports_ltr(&self) -> bool {
+        self.ltr
+    }
+
+    fn acknowledge_ltr(&mut self, token: u64) {
+        if let Ok(t) = i64::try_from(token) {
+            unsafe { vd_vt_encoder_ack_ltr(self.handle, t) };
         }
-        let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
-        Ok(EncodedPacket {
-            codec: self.codec,
-            is_keyframe,
-            bitstream: Bytes::copy_from_slice(slice),
-        })
+    }
+
+    fn encode_surface_with(
+        &mut self,
+        surface: &FrameSurface,
+        stride: u32,
+        req: EncodeRequest,
+    ) -> Result<EncodedPacket> {
+        match surface {
+            FrameSurface::MacPixelBuffer(pb) => self.encode_pixelbuffer_with(pb.as_ptr(), req),
+            FrameSurface::CpuBgra(bgra) => self.encode_bgra_with(bgra, stride, req),
+        }
     }
 }
 

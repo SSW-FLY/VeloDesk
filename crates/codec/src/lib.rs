@@ -36,6 +36,10 @@ pub struct EncoderConfig {
     pub chroma: ChromaFormat,
     /// Number of horizontal VCL slices per frame (0 or 1 = single slice; e.g. 4 = Sub-frame Slice mode).
     pub slices_per_frame: u8,
+    /// Prefer Long Term Reference frames so packet loss can be repaired with an LTR refresh
+    /// instead of an IDR. On VideoToolbox this needs low-latency rate control, which roughly
+    /// doubles encode time, so callers enable it only on lossy paths.
+    pub loss_resilient: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +48,34 @@ pub struct EncodedPacket {
     pub is_keyframe: bool,
     /// Universal Annex-B (`00 00 00 01`) NALU bitstream with VPS/SPS/PPS before IDR keyframes.
     pub bitstream: Bytes,
+    /// Encoder token if this frame was stored as a Long Term Reference. Once the receiver confirms
+    /// it decoded the frame, hand the token back via [`VideoEncoder::acknowledge_ltr`].
+    pub ltr_token: Option<u64>,
+    /// True if this is an LTR refresh: a P-frame predicted only from an acknowledged LTR, so a
+    /// receiver that lost frames since that LTR can resume decoding from it without an IDR.
+    pub ltr_refresh: bool,
+}
+
+impl EncodedPacket {
+    pub fn new(codec: VideoCodec, is_keyframe: bool, bitstream: Bytes) -> Self {
+        Self {
+            codec,
+            is_keyframe,
+            bitstream,
+            ltr_token: None,
+            ltr_refresh: false,
+        }
+    }
+}
+
+/// Per-frame encode options.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EncodeRequest {
+    /// Emit an IDR keyframe.
+    pub force_keyframe: bool,
+    /// Emit an LTR refresh frame referencing an acknowledged LTR (an IDR if none is acknowledged,
+    /// or if the encoder has no LTR support).
+    pub ltr_refresh: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +156,25 @@ pub trait VideoEncoder: Send {
         stride: u32,
         force_keyframe: bool,
     ) -> Result<EncodedPacket>;
+
+    /// True if the encoder emits Long Term Reference frames and supports LTR refresh.
+    fn supports_ltr(&self) -> bool {
+        false
+    }
+
+    /// Tells the encoder the receiver holds the LTR frame identified by `token`.
+    fn acknowledge_ltr(&mut self, _token: u64) {}
+
+    /// Encode with per-frame options. Encoders without LTR support turn an LTR refresh request
+    /// into an IDR keyframe.
+    fn encode_surface_with(
+        &mut self,
+        surface: &FrameSurface,
+        stride: u32,
+        req: EncodeRequest,
+    ) -> Result<EncodedPacket> {
+        self.encode_surface(surface, stride, req.force_keyframe || req.ltr_refresh)
+    }
 }
 
 pub trait VideoDecoder: Send {
@@ -208,7 +259,7 @@ pub fn create_hardware_decoder(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -235,6 +286,7 @@ mod tests {
             codec: VideoCodec::H265,
             chroma: ChromaFormat::Yuv420,
             slices_per_frame: 1,
+            loss_resilient: false,
         })
         .expect("Apple Silicon VideoToolbox HEVC encoder must initialize");
 
@@ -282,6 +334,110 @@ mod tests {
         assert!(avg_enc_ms + avg_dec_ms < 40.0);
     }
 
+    /// VideoToolbox has no hardware 4:4:4 HEVC encoder: a 4:4:4 request must yield a standard
+    /// 4:2:0 stream that is reported as such (it used to emit 4:2:2 10-bit labelled 4:4:4).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_reports_its_real_chroma_for_444_requests() {
+        let mut enc = create_hardware_encoder(EncoderConfig {
+            width: 640,
+            height: 360,
+            bitrate_bps: 2_000_000,
+            fps: 30,
+            codec: VideoCodec::H265,
+            chroma: ChromaFormat::Yuv444,
+            slices_per_frame: 1,
+            loss_resilient: false,
+        })
+        .unwrap();
+        assert_eq!(enc.chroma(), ChromaFormat::Yuv420);
+        let bgra = vec![128u8; 640 * 360 * 4];
+        let idr = enc.encode_bgra(&bgra, 640 * 4, true).unwrap();
+        // HEVC SPS (NAL type 33): general_profile_idc in the profile_tier_level must be Main (1).
+        let sps = idr
+            .bitstream
+            .windows(6)
+            .position(|w| w[..4] == [0, 0, 0, 1] && (w[4] >> 1) & 0x3F == 33)
+            .expect("SPS present");
+        let profile_idc = idr.bitstream[sps + 4 + 2 + 1] & 0x1F;
+        assert_eq!(profile_idc, 1, "expected HEVC Main profile");
+        let mut dec = create_hardware_decoder(enc.codec(), 640, 360).unwrap();
+        dec.decode(&idr.bitstream).unwrap();
+    }
+
+    /// Dense screen content (scrolling text) must stay near the target bitrate: with only
+    /// `AverageBitRate` VideoToolbox produced ~4x the target, which floods the link.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_holds_bitrate_on_dense_scrolling_text() {
+        let (w, h) = (1280u16, 720u16);
+        let fps = 60u8;
+        let target = 6_000_000u32;
+        let mut enc = create_hardware_encoder(EncoderConfig {
+            width: w,
+            height: h,
+            bitrate_bps: target,
+            fps,
+            codec: VideoCodec::H265,
+            chroma: ChromaFormat::Yuv420,
+            slices_per_frame: 1,
+            loss_resilient: false,
+        })
+        .unwrap();
+        // Worst case for motion search: glyph noise fixed on screen while the line layout
+        // scrolls 3px per frame (dense text being scrolled).
+        let mut noise = vec![false; (w as usize) * (h as usize)];
+        let mut x = 0x2545_F491u32;
+        for n in noise.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *n = (x & 1) == 1;
+        }
+        let stride = (w as u32) * 4;
+        let mut total = 0usize;
+        let frames = 300usize;
+        // Steady state only: the first seconds pay back the opening IDR.
+        let measure_from = 180usize;
+        // The encoder stamps frames with wall-clock time, so frames are produced at the real
+        // frame rate and the rate is measured per wall-clock second.
+        let frame_dur = Duration::from_micros(1_000_000 / fps as u64);
+        let t_start = Instant::now();
+        let mut t_measure = t_start;
+        for i in 0..frames {
+            if let Some(wait) = (t_start + frame_dur * i as u32).checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            if i == measure_from {
+                t_measure = Instant::now();
+            }
+            let scroll = i * 3;
+            let mut bgra = vec![255u8; (w as usize) * (h as usize) * 4];
+            for y in 0..h as usize {
+                let yy = y + scroll;
+                let on_line = (yy / 14) % 3 != 2;
+                for xx in 0..w as usize {
+                    let ink = on_line && (xx / 7 + yy / 14) % 5 != 0 && noise[y * w as usize + xx];
+                    let v = if ink { 20 } else { 240 };
+                    let o = (y * w as usize + xx) * 4;
+                    bgra[o] = v;
+                    bgra[o + 1] = v;
+                    bgra[o + 2] = v;
+                }
+            }
+            if let Ok(pkt) = enc.encode_bgra(&bgra, stride, i == 0) {
+                if i >= measure_from {
+                    total += pkt.bitstream.len();
+                }
+            }
+        }
+        let secs = t_measure.elapsed().as_secs_f64();
+        let bps = total as f64 * 8.0 / secs;
+        println!("dense text @ {} Mbps target -> {:.1} Mbps steady state", target / 1_000_000, bps / 1e6);
+        // Without a hard data-rate limit the encoder settles at ~2x the target here.
+        assert!(bps < target as f64 * 1.3, "encoder overshot: {:.1} Mbps", bps / 1e6);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn apple_silicon_zero_copy_4k_120fps_nv12_iosurface_encode_benchmark() {
@@ -301,6 +457,7 @@ mod tests {
                 codec: VideoCodec::H265,
                 chroma: ChromaFormat::Yuv420,
                 slices_per_frame: 1,
+                loss_resilient: false,
             },
             Some(&surface),
         )

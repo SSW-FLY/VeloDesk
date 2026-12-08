@@ -61,6 +61,12 @@ typedef struct {
     VdByteBuf ready_buf;
     bool ready_is_keyframe;
     bool ready_ok;
+    /// LTR token (kVTSampleAttachmentKey_RequireLTRAcknowledgementToken) of the ready frame, or -1.
+    int64_t ready_ltr_token;
+    /// True if the session runs with Long Term Reference frames (low-latency rate control only).
+    bool ltr_enabled;
+    /// LTR tokens confirmed by the receiver, passed to the encoder with the next frame.
+    CFMutableArrayRef pending_ltr_acks;
 } VdVtEncoder;
 
 static void vt_apply_rate_limits(VTCompressionSessionRef session, uint32_t bitrate_bps) {
@@ -68,6 +74,20 @@ static void vt_apply_rate_limits(VTCompressionSessionRef session, uint32_t bitra
     CFNumberRef br_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &br);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, br_num);
     CFRelease(br_num);
+
+    // AverageBitRate alone is a long-term target: on dense screen content (scrolling text) the
+    // hardware encoder overshot it ~4x (measured on M4: 50 Mbps at a 12 Mbps target), flooding the
+    // link. A hard cap of 1.5x the target per 1s window holds it near target (~16 Mbps).
+    int64_t bytes_per_window = ((int64_t)bitrate_bps / 8) * 3 / 2;
+    double window_sec = 1.0;
+    CFNumberRef bytes_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &bytes_per_window);
+    CFNumberRef sec_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &window_sec);
+    const void *vals[2] = { bytes_num, sec_num };
+    CFArrayRef limits = CFArrayCreate(kCFAllocatorDefault, vals, 2, &kCFTypeArrayCallBacks);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, limits);
+    CFRelease(limits);
+    CFRelease(bytes_num);
+    CFRelease(sec_num);
 }
 
 static void vt_encode_output_cb(
@@ -85,13 +105,22 @@ static void vt_encode_output_cb(
     buf_reset(&enc->out_buf);
     enc->ready_ok = false;
 
-    if (status == noErr && sampleBuffer && CMSampleBufferDataIsReady(sampleBuffer)) {
+    // Low-latency rate control may drop a frame entirely: VideoToolbox then emits an empty sample.
+    if (status == noErr && sampleBuffer && CMSampleBufferDataIsReady(sampleBuffer)
+        && CMSampleBufferGetTotalSampleSize(sampleBuffer) > 0) {
         bool is_keyframe = true;
+        int64_t ltr_token = -1;
         CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
         if (attachments && CFArrayGetCount(attachments) > 0) {
             CFDictionaryRef dict = CFArrayGetValueAtIndex(attachments, 0);
             if (dict && CFDictionaryContainsKey(dict, kCMSampleAttachmentKey_NotSync)) {
                 is_keyframe = false;
+            }
+            if (@available(macOS 12.0, *)) {
+                CFNumberRef tok = dict ? CFDictionaryGetValue(dict, kVTSampleAttachmentKey_RequireLTRAcknowledgementToken) : NULL;
+                if (tok && CFGetTypeID(tok) == CFNumberGetTypeID()) {
+                    CFNumberGetValue(tok, kCFNumberSInt64Type, &ltr_token);
+                }
             }
         }
 
@@ -149,6 +178,7 @@ static void vt_encode_output_cb(
             enc->ready_buf = enc->out_buf;
             enc->out_buf = tmp;
             enc->ready_is_keyframe = is_keyframe;
+            enc->ready_ltr_token = ltr_token;
             enc->ready_ok = true;
         }
     }
@@ -168,7 +198,8 @@ void *vd_vt_encoder_create(
     uint32_t bitrate_bps,
     uint8_t fps,
     bool use_hevc,
-    uint8_t chroma_mode
+    uint8_t chroma_mode,
+    bool loss_resilient
 ) {
     VdVtEncoder *enc = (VdVtEncoder *)calloc(1, sizeof(VdVtEncoder));
     if (!enc) return NULL;
@@ -184,6 +215,14 @@ void *vd_vt_encoder_create(
     );
     CFDictionarySetValue(spec, kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, kCFBooleanTrue);
     CFDictionarySetValue(spec, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, kCFBooleanTrue);
+    // Loss-resilient mode: low-latency rate control is the only VideoToolbox mode offering Long
+    // Term Reference frames (IDR-free loss recovery). It costs encode time (measured on M4 HEVC:
+    // 4K 10ms -> 19ms, 1080p 3.6ms -> 7.2ms), so it is only enabled for lossy paths.
+    if (loss_resilient) {
+        if (@available(macOS 11.3, *)) {
+            CFDictionarySetValue(spec, kVTVideoEncoderSpecification_EnableLowLatencyRateControl, kCFBooleanTrue);
+        }
+    }
 
     OSStatus st = VTCompressionSessionCreate(
         kCFAllocatorDefault,
@@ -198,7 +237,10 @@ void *vd_vt_encoder_create(
         &enc->session
     );
     if (st != noErr || !enc->session) {
-        // Fallback for legacy Intel Macs without strict hardware HEVC requirement.
+        // Fallback for legacy Intel Macs without low-latency rate control or strict hardware HEVC.
+        if (@available(macOS 11.3, *)) {
+            CFDictionaryRemoveValue(spec, kVTVideoEncoderSpecification_EnableLowLatencyRateControl);
+        }
         CFDictionaryRemoveValue(spec, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder);
         st = VTCompressionSessionCreate(
             kCFAllocatorDefault,
@@ -230,12 +272,10 @@ void *vd_vt_encoder_create(
     }
 
     // Optional HEVC high-chroma (chroma_mode == 2) or Main10 (chroma_mode == 3) profile selection.
+    // VideoToolbox has no hardware HEVC 4:4:4 encoder (only 4:2:2 10-bit, which the protocol and
+    // most Windows decoders do not handle), so 4:4:4 requests are encoded as 4:2:0 and reported so.
     if (use_hevc) {
-        if (chroma_mode == 2) {
-            if (@available(macOS 12.3, *)) {
-                VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main42210_AutoLevel);
-            }
-        } else if (chroma_mode == 3) {
+        if (chroma_mode == 3) {
             VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main10_AutoLevel);
         } else {
             VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
@@ -253,6 +293,16 @@ void *vd_vt_encoder_create(
     CFRelease(fps_num);
 
     vt_apply_rate_limits(enc->session, bitrate_bps);
+
+    enc->ready_ltr_token = -1;
+    enc->pending_ltr_acks = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+    enc->ltr_enabled = false;
+    if (loss_resilient) {
+        if (@available(macOS 12.0, *)) {
+            enc->ltr_enabled =
+                VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_EnableLTR, kCFBooleanTrue) == noErr;
+        }
+    }
     enc->start_time_sec = CFAbsoluteTimeGetCurrent();
     enc->has_pts = false;
 
@@ -268,24 +318,58 @@ void vd_vt_encoder_set_bitrate(void *raw_enc, uint32_t bitrate_bps) {
 
 /// Core zero-copy encode path: feeds an existing IOSurface-backed `CVPixelBufferRef` straight into
 /// Apple Silicon Media Engine without flushing the session via `CompleteFrames` unless timed out.
+bool vd_vt_encoder_ltr_enabled(void *raw_enc) {
+    return raw_enc && ((VdVtEncoder *)raw_enc)->ltr_enabled;
+}
+
+/// Queues a receiver-confirmed LTR token; it is handed to VideoToolbox with the next frame.
+void vd_vt_encoder_ack_ltr(void *raw_enc, int64_t token) {
+    if (!raw_enc || token < 0) return;
+    VdVtEncoder *enc = (VdVtEncoder *)raw_enc;
+    if (!enc->ltr_enabled) return;
+    CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &token);
+    pthread_mutex_lock(&enc->mu);
+    CFArrayAppendValue(enc->pending_ltr_acks, n);
+    pthread_mutex_unlock(&enc->mu);
+    CFRelease(n);
+}
+
 bool vd_vt_encoder_encode_pixelbuffer(
     void *raw_enc,
     void *raw_pb,
     bool force_keyframe,
+    bool force_ltr_refresh,
     const uint8_t **out_ptr,
     size_t *out_len,
-    bool *out_is_keyframe
+    bool *out_is_keyframe,
+    int64_t *out_ltr_token
 ) {
-    if (!raw_enc || !raw_pb || !out_ptr || !out_len || !out_is_keyframe) return false;
+    if (!raw_enc || !raw_pb || !out_ptr || !out_len || !out_is_keyframe || !out_ltr_token) return false;
     VdVtEncoder *enc = (VdVtEncoder *)raw_enc;
     CVPixelBufferRef pb = (CVPixelBufferRef)raw_pb;
 
-    CFMutableDictionaryRef props = NULL;
+    CFMutableDictionaryRef props = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+    );
     if (force_keyframe) {
-        props = CFDictionaryCreateMutable(
-            kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
-        );
         CFDictionarySetValue(props, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
+    }
+    if (@available(macOS 12.0, *)) {
+        if (enc->ltr_enabled) {
+            pthread_mutex_lock(&enc->mu);
+            if (CFArrayGetCount(enc->pending_ltr_acks) > 0) {
+                CFArrayRef acks = CFArrayCreateCopy(kCFAllocatorDefault, enc->pending_ltr_acks);
+                CFArrayRemoveAllValues(enc->pending_ltr_acks);
+                pthread_mutex_unlock(&enc->mu);
+                CFDictionarySetValue(props, kVTEncodeFrameOptionKey_AcknowledgedLTRTokens, acks);
+                CFRelease(acks);
+            } else {
+                pthread_mutex_unlock(&enc->mu);
+            }
+            if (force_ltr_refresh && !force_keyframe) {
+                CFDictionarySetValue(props, kVTEncodeFrameOptionKey_ForceLTRRefresh, kCFBooleanTrue);
+            }
+        }
     }
 
     double now_sec = CFAbsoluteTimeGetCurrent() - enc->start_time_sec;
@@ -328,6 +412,7 @@ bool vd_vt_encoder_encode_pixelbuffer(
         *out_ptr = enc->ready_buf.data;
         *out_len = enc->ready_buf.len;
         *out_is_keyframe = enc->ready_is_keyframe;
+        *out_ltr_token = enc->ready_ltr_token;
     }
     pthread_mutex_unlock(&enc->mu);
     return ok;
@@ -338,11 +423,13 @@ bool vd_vt_encoder_encode_bgra(
     const uint8_t *bgra,
     uint32_t stride,
     bool force_keyframe,
+    bool force_ltr_refresh,
     const uint8_t **out_ptr,
     size_t *out_len,
-    bool *out_is_keyframe
+    bool *out_is_keyframe,
+    int64_t *out_ltr_token
 ) {
-    if (!raw_enc || !bgra || !out_ptr || !out_len || !out_is_keyframe) return false;
+    if (!raw_enc || !bgra || !out_ptr || !out_len || !out_is_keyframe || !out_ltr_token) return false;
     VdVtEncoder *enc = (VdVtEncoder *)raw_enc;
 
     CVPixelBufferRef pb = NULL;
@@ -364,9 +451,11 @@ bool vd_vt_encoder_encode_bgra(
         raw_enc,
         (void *)pb,
         force_keyframe,
+        force_ltr_refresh,
         out_ptr,
         out_len,
-        out_is_keyframe
+        out_is_keyframe,
+        out_ltr_token
     );
     CVPixelBufferRelease(pb);
     return ok;
@@ -469,6 +558,7 @@ void vd_vt_encoder_destroy(void *raw_enc) {
     }
     buf_free(&enc->out_buf);
     buf_free(&enc->ready_buf);
+    if (enc->pending_ltr_acks) CFRelease(enc->pending_ltr_acks);
     pthread_cond_destroy(&enc->cv);
     pthread_mutex_destroy(&enc->mu);
     free(enc);

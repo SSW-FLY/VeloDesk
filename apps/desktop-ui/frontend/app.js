@@ -528,6 +528,14 @@ $("connect-form").addEventListener("submit", async (ev) => {
         ]);
         $("hud-route").textContent = t.connected ? t.route : "连接中断";
         $("hud-rtt").textContent = `${t.rtt_ms} ms`;
+        if (t.latency_p50_ms > 0) {
+          $("hud-e2e").textContent = `${t.latency_p50_ms.toFixed(0)} / ${t.latency_p99_ms.toFixed(0)} ms`;
+          $("hud-e2e-metric").title =
+            `采集→解码 p50 ${t.latency_p50_ms.toFixed(1)} ms / p99 ${t.latency_p99_ms.toFixed(1)} ms\n` +
+            `主机 ${t.latency_host_ms.toFixed(1)} · 网络 ${t.latency_network_ms.toFixed(1)} · 解码 ${t.latency_decode_ms.toFixed(1)} ms`;
+        } else {
+          $("hud-e2e").textContent = "—";
+        }
         $("hud-fps").textContent = `${t.fps.toFixed(0)} fps`;
         $("hud-bitrate").textContent = `${t.bitrate_mbps.toFixed(1)} Mbps`;
         $("hud-res").textContent = t.width && t.height ? `${t.width}×${t.height}` : "—";

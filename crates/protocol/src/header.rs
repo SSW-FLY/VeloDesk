@@ -5,10 +5,13 @@ use crate::error::{ProtocolError, Result};
 /// Current wire protocol version (checked during handshake).
 /// v2 adds cipher-suite negotiation (AES-128-GCM / ChaCha20), Striped SIMD RS-FEC,
 /// PMTUD (up to 1440B LAN datagrams), and structured capability negotiation.
-pub const PROTOCOL_VERSION: u8 = 2;
+/// v3 adds a per-direction transport sequence number assigned at send time: it drives the AEAD
+/// nonce and anti-replay window, and lets receivers measure real packet loss (including losses
+/// FEC repaired) instead of guessing from NACKs. Feedback carries timestamp echoes for RTT.
+pub const PROTOCOL_VERSION: u8 = 3;
 
-/// Fixed 16-byte VeloProto header size.
-pub const HEADER_LEN: usize = 16;
+/// Fixed 20-byte VeloProto header size.
+pub const HEADER_LEN: usize = 20;
 
 /// AEAD authentication tag length (16 bytes for both AES-128-GCM and ChaCha20-Poly1305).
 pub const AEAD_TAG_LEN: usize = 16;
@@ -22,10 +25,10 @@ pub const LAN_UDP_PACKET_LEN: usize = 1440;
 /// Maximum IPv4 non-fragmented Ethernet UDP datagram size (1500 - 20B IP - 8B UDP).
 pub const MAX_UDP_PACKET_LEN: usize = 1472;
 
-/// Default conservative plaintext payload per UDP datagram (1168 bytes).
+/// Default conservative plaintext payload per UDP datagram (1164 bytes).
 pub const DEFAULT_PLAINTEXT_PAYLOAD_LEN: usize = DEFAULT_UDP_PACKET_LEN - HEADER_LEN - AEAD_TAG_LEN;
 
-/// Maximum plaintext payload per single UDP datagram after 16B header + 16B AEAD tag (1440 bytes).
+/// Maximum plaintext payload per single UDP datagram after 20B header + 16B AEAD tag (1436 bytes).
 pub const MAX_PLAINTEXT_PAYLOAD_LEN: usize = MAX_UDP_PACKET_LEN - HEADER_LEN - AEAD_TAG_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,6 +141,9 @@ impl PacketFlags {
     pub const LTR_MARK: u8 = 1 << 3;
     pub const COMPRESSED: u8 = 1 << 4;
     pub const SLICE_MODE: u8 = 1 << 5;
+    /// LTR refresh: a P-frame predicted only from a Long Term Reference the receiver confirmed,
+    /// so a receiver that lost frames can resume decoding here without an IDR.
+    pub const LTR_RECOVERY: u8 = 1 << 6;
 
     pub fn with(self, flag: u8) -> Self {
         Self(self.0 | flag)
@@ -174,14 +180,21 @@ impl PacketFlags {
     pub fn is_slice_mode(self) -> bool {
         self.has(Self::SLICE_MODE)
     }
+
+    pub fn is_ltr_recovery(self) -> bool {
+        self.has(Self::LTR_RECOVERY)
+    }
 }
 
-/// 16-byte fixed big-endian wire header.
+/// 20-byte fixed big-endian wire header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketHeader {
     pub msg_type: MsgType,
     pub flags: PacketFlags,
     pub session_id: u32,
+    /// Per-direction transport sequence (low 32 bits), assigned by `SessionCrypto` when sealing.
+    /// Every datagram, retransmissions included, gets a fresh one.
+    pub seq: u32,
     pub frame_id: u32,
     pub frag_idx: u16,
     pub frag_cnt: u16,
@@ -202,6 +215,7 @@ impl PacketHeader {
             msg_type,
             flags,
             session_id,
+            seq: 0,
             frame_id,
             frag_idx,
             frag_cnt,
@@ -214,10 +228,11 @@ impl PacketHeader {
         out[0] = self.msg_type as u8;
         out[1] = self.flags.0;
         out[2..6].copy_from_slice(&self.session_id.to_be_bytes());
-        out[6..10].copy_from_slice(&self.frame_id.to_be_bytes());
-        out[10..12].copy_from_slice(&self.frag_idx.to_be_bytes());
-        out[12..14].copy_from_slice(&self.frag_cnt.to_be_bytes());
-        out[14..16].copy_from_slice(&self.time_delta_ms.to_be_bytes());
+        out[6..10].copy_from_slice(&self.seq.to_be_bytes());
+        out[10..14].copy_from_slice(&self.frame_id.to_be_bytes());
+        out[14..16].copy_from_slice(&self.frag_idx.to_be_bytes());
+        out[16..18].copy_from_slice(&self.frag_cnt.to_be_bytes());
+        out[18..20].copy_from_slice(&self.time_delta_ms.to_be_bytes());
         out
     }
 
@@ -231,14 +246,16 @@ impl PacketHeader {
         let msg_type = MsgType::try_from(buf[0])?;
         let flags = PacketFlags(buf[1]);
         let session_id = u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]);
-        let frame_id = u32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]);
-        let frag_idx = u16::from_be_bytes([buf[10], buf[11]]);
-        let frag_cnt = u16::from_be_bytes([buf[12], buf[13]]);
-        let time_delta_ms = u16::from_be_bytes([buf[14], buf[15]]);
+        let seq = u32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]);
+        let frame_id = u32::from_be_bytes([buf[10], buf[11], buf[12], buf[13]]);
+        let frag_idx = u16::from_be_bytes([buf[14], buf[15]]);
+        let frag_cnt = u16::from_be_bytes([buf[16], buf[17]]);
+        let time_delta_ms = u16::from_be_bytes([buf[18], buf[19]]);
         Ok(Self {
             msg_type,
             flags,
             session_id,
+            seq,
             frame_id,
             frag_idx,
             frag_cnt,
