@@ -311,18 +311,34 @@ static void vt_decode_output_cb(
     CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
     size_t w = CVPixelBufferGetWidth(imageBuffer);
     size_t h = CVPixelBufferGetHeight(imageBuffer);
-    size_t stride = CVPixelBufferGetBytesPerRow(imageBuffer);
-    const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(imageBuffer);
 
     buf_reset(&dec->bgra_out);
-    if (base && w > 0 && h > 0) {
-        size_t row_bytes = w * 4;
-        for (size_t y = 0; y < h; y++) {
-            buf_append(&dec->bgra_out, base + y * stride, row_bytes);
+    if (w > 0 && h > 0 && CVPixelBufferIsPlanar(imageBuffer) && CVPixelBufferGetPlaneCount(imageBuffer) >= 2) {
+        const uint8_t *y_base = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 0);
+        size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 0);
+        const uint8_t *uv_base = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 1);
+        size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 1);
+        size_t uv_h = CVPixelBufferGetHeightOfPlane(imageBuffer, 1);
+        if (y_base && uv_base) {
+            if (y_stride == w) {
+                buf_append(&dec->bgra_out, y_base, w * h);
+            } else {
+                for (size_t y = 0; y < h; y++) {
+                    buf_append(&dec->bgra_out, y_base + y * y_stride, w);
+                }
+            }
+            size_t uv_row_bytes = (w + 1) & ~(size_t)1;
+            if (uv_stride == uv_row_bytes) {
+                buf_append(&dec->bgra_out, uv_base, uv_row_bytes * uv_h);
+            } else {
+                for (size_t y = 0; y < uv_h; y++) {
+                    buf_append(&dec->bgra_out, uv_base + y * uv_stride, uv_row_bytes);
+                }
+            }
+            dec->out_width = (uint16_t)w;
+            dec->out_height = (uint16_t)h;
+            dec->decoded_ok = true;
         }
-        dec->out_width = (uint16_t)w;
-        dec->out_height = (uint16_t)h;
-        dec->decoded_ok = true;
     }
     CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
 }
@@ -352,7 +368,9 @@ static bool vt_decoder_ensure_session(VdVtDecoder *dec) {
     CFMutableDictionaryRef dst_attrs = CFDictionaryCreateMutable(
         kCFAllocatorDefault, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
     );
-    int32_t pix_fmt = kCVPixelFormatType_32BGRA;
+    // Request native bi-planar NV12 (420v) output: skips VideoToolbox YUV->BGRA conversion and cuts
+    // viewer IPC + GPU texture upload traffic by 62.5% (2K drops from 14.75 MB -> 5.5 MB/frame)!
+    int32_t pix_fmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     CFNumberRef pf_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pix_fmt);
     CFDictionarySetValue(dst_attrs, kCVPixelBufferPixelFormatTypeKey, pf_num);
     CFRelease(pf_num);

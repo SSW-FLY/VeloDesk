@@ -198,14 +198,16 @@ async fn connect_remote(
     *state.active_viewer.lock().await = Some(shared);
     set_macos_remote_menu(&app, true);
 
-    // Pump raw binary BGRA frames straight into WebGL2 frontend via zero-base64 Tauri v2 raw IPC!
+    // Pump compact NV12/BGRA frames straight into WebGL2 frontend via zero-base64 Tauri v2 raw IPC!
+    // Wire layout: [u16 BE width][u16 BE height][u8 format: 0=BGRA, 1=NV12][pixel bytes]
     tokio::spawn(async move {
         let mut frame_rx = frame_rx;
         while let Some(frame) = frame_rx.recv().await {
-            let mut packet = Vec::with_capacity(4 + frame.bgra.len());
+            let mut packet = Vec::with_capacity(5 + frame.data.len());
             packet.extend_from_slice(&frame.width.to_be_bytes());
             packet.extend_from_slice(&frame.height.to_be_bytes());
-            packet.extend_from_slice(&frame.bgra);
+            packet.push(frame.format as u8);
+            packet.extend_from_slice(&frame.data);
             if on_frame.send(InvokeResponseBody::Raw(packet)).is_err() {
                 break;
             }

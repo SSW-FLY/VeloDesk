@@ -42,12 +42,21 @@ pub struct EncodedPacket {
     pub bitstream: Bytes,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DecodedPixelFormat {
+    Bgra = 0,
+    Nv12 = 1,
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedFrame {
     pub width: u16,
     pub height: u16,
     pub stride: u32,
-    pub bgra: Bytes,
+    pub format: DecodedPixelFormat,
+    /// Packed pixel bytes: `width * height * 4` for `Bgra`, or `width * height * 3 / 2` for `Nv12`.
+    pub data: Bytes,
 }
 
 pub trait VideoEncoder: Send {
@@ -166,7 +175,8 @@ mod tests {
             let t1 = Instant::now();
             let out = dec.decode(&pkt.bitstream).expect("decode P-frame");
             total_dec_us += t1.elapsed().as_micros();
-            assert_eq!(out.bgra.len(), bgra.len());
+            assert_eq!(out.format, DecodedPixelFormat::Nv12);
+            assert_eq!(out.data.len(), (width as usize) * (height as usize) * 3 / 2);
         }
 
         let avg_enc_ms = (total_enc_us as f64) / (frames as f64) / 1000.0;

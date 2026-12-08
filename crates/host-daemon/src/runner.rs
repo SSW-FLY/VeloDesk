@@ -384,12 +384,18 @@ async fn handle_host_udp_session(
     );
     socket.send_to(&crypto.seal(&ch_pkt)?, peer_addr).await?;
 
-    let authed = loop {
+    let (authed, viewer_os) = loop {
         let (n, _) = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut recv_buf)).await??;
         if let Ok(pkt) = crypto.open(&recv_buf[..n]) {
             if pkt.header.msg_type == MsgType::AuthProof {
                 let proof = AuthProof::decode(&pkt.payload)?;
-                break auth_guard.verify_proof(peer_addr.ip(), crypto.auth_key(), &challenge_nonce, &proof);
+                let v_os = pkt
+                    .payload
+                    .get(32)
+                    .copied()
+                    .and_then(PlatformOs::from_wire_byte);
+                let ok = auth_guard.verify_proof(peer_addr.ip(), crypto.auth_key(), &challenge_nonce, &proof);
+                break (ok, v_os);
             }
         }
     };
@@ -404,7 +410,13 @@ async fn handle_host_udp_session(
         return Ok(());
     }
     let is_relay = peer_addr == relay_addr;
-    info!(session_id, is_relay, "viewer authenticated! starting adaptive GPU streaming");
+    // Prefer HEVC (H.265) for macOS Viewers (built-in Apple VideoToolbox HW decode -> ~40% better
+    // 2K clarity per Mbps!); prefer universal H.264 for Windows Viewers (zero Store-extension risk).
+    let preferred_codec = match viewer_os {
+        Some(PlatformOs::Windows) => VideoCodec::H264,
+        _ => VideoCodec::H265,
+    };
+    info!(session_id, is_relay, ?viewer_os, ?preferred_codec, "viewer authenticated! starting adaptive GPU streaming");
 
     // 4. Initialize hardware capturer + hardware encoder + input injector + VeloSession.
     // On Relay routes, start at 30fps / 4 Mbps (up to 12 Mbps) so each frame gets 2x bits
@@ -625,7 +637,7 @@ async fn handle_host_udp_session(
                             height: frame.height,
                             bitrate_bps: target_bps,
                             fps: abr_cfg.max_fps,
-                            codec: VideoCodec::H265,
+                            codec: preferred_codec,
                         }) {
                             Ok(e) => e,
                             Err(e) => {
@@ -720,18 +732,34 @@ async fn handle_host_udp_session(
             }
         }
 
-        // Flush P0 -> P1 -> P2 encrypted UDP packets with gentle micro-pacing on large frames
-        // so Relay links / cloud gateways never suffer burst tail drops.
+        // Flush P0 -> P1 -> P2 encrypted UDP packets with timer-safe micro-pacing (uses QPC/Instant
+        // instead of tokio::time::sleep(1ms), avoiding Windows' 15.6ms timer tick stalling 2K IDRs!).
         if let Ok(batch) = session.drain_outbound(256, now_ms) {
-            let media_burst_cap = if is_relay { 4usize } else { 16usize };
+            let media_cnt = batch.iter().filter(|(p, _)| *p != Priority::P0Control).count();
+            let media_burst_cap = if is_relay { 6usize } else { 16usize };
+            let total_bursts = media_cnt.div_ceil(media_burst_cap);
+            let max_pacing_us: u64 = if is_relay { 8_000 } else { 3_000 };
+            let spacing_us = if total_bursts > 1 {
+                (max_pacing_us / (total_bursts as u64)).clamp(150, 700)
+            } else {
+                0
+            };
+            let pacing_deadline = Instant::now() + Duration::from_micros(max_pacing_us);
             let mut media_since_yield = 0usize;
             for (prio, datagram) in batch {
                 let _ = socket.send_to(&datagram, peer_addr).await;
-                if prio != Priority::P0Control {
+                if prio != Priority::P0Control && spacing_us > 0 {
                     media_since_yield += 1;
                     if media_since_yield >= media_burst_cap {
                         media_since_yield = 0;
-                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        let now = Instant::now();
+                        if now < pacing_deadline {
+                            let next = (now + Duration::from_micros(spacing_us)).min(pacing_deadline);
+                            while Instant::now() < next {
+                                tokio::task::yield_now().await;
+                                std::hint::spin_loop();
+                            }
+                        }
                     }
                 }
             }

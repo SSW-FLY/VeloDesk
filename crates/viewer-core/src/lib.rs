@@ -314,9 +314,13 @@ pub async fn connect_viewer(params: ConnectParams) -> Result<ViewerHandle> {
         &challenge.password_salt,
         &challenge.challenge_nonce,
     );
+    // Append Viewer PlatformOs byte (33rd byte; older hosts safely ignore trailing byte).
+    let mut proof_payload = Vec::with_capacity(33);
+    proof_payload.extend_from_slice(&proof.encode());
+    proof_payload.push(PlatformOs::current().to_wire_byte());
     let proof_pkt = WirePacket::new(
         PacketHeader::new(MsgType::AuthProof, PacketFlags::NONE, session_id, 2, 0, 1, 0),
-        proof.encode(),
+        proof_payload,
     );
     let proof_wire = crypto
         .seal(&proof_pkt)

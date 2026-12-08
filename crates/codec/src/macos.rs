@@ -3,7 +3,10 @@ use std::ffi::c_void;
 use bytes::Bytes;
 use velodesk_protocol::VideoCodec;
 
-use crate::{CodecError, DecodedFrame, EncodedPacket, EncoderConfig, Result, VideoDecoder, VideoEncoder};
+use crate::{
+    CodecError, DecodedFrame, DecodedPixelFormat, EncodedPacket, EncoderConfig, Result,
+    VideoDecoder, VideoEncoder,
+};
 
 extern "C" {
     fn vd_vt_encoder_create(
@@ -196,8 +199,9 @@ impl VideoDecoder for MacVideoToolboxDecoder {
         Ok(DecodedFrame {
             width: out_w,
             height: out_h,
-            stride: (out_w as u32) * 4,
-            bgra: Bytes::copy_from_slice(slice),
+            stride: out_w as u32,
+            format: DecodedPixelFormat::Nv12,
+            data: Bytes::copy_from_slice(slice),
         })
     }
 }

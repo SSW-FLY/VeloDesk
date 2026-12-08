@@ -6,11 +6,11 @@ let lastHostState = null;
 let telemetryTimer = null;
 let hudIdleTimer = null;
 let glCtx = null;
-let glTex = null;
+let glState = null;
 
 const $ = (id) => document.getElementById(id);
 
-// --- WebGL2 Zero-Copy BGRA->RGBA GPU Renderer ---
+// --- WebGL2 GPU Renderer (Zero-Waste Dual-Plane NV12 BT.709 + BGRA Fallback) ---
 function initWebGL(canvas) {
   const gl = canvas.getContext("webgl2", {
     alpha: false,
@@ -27,8 +27,25 @@ function initWebGL(canvas) {
       v_uv = vec2((a_pos.x + 1.0) * 0.5, 1.0 - (a_pos.y + 1.0) * 0.5);
       gl_Position = vec4(a_pos, 0.0, 1.0);
     }`;
-  // Hardware BGRA -> RGBA swizzle directly on GPU (zero CPU byte swapping!)
-  const fsSrc = `#version 300 es
+
+  // Hardware BT.709 video-range NV12 (R8 luma + RG8 interleaved chroma) -> crisp RGB on GPU
+  const fsNv12Src = `#version 300 es
+    precision highp float;
+    uniform sampler2D u_texY;
+    uniform sampler2D u_texUV;
+    in vec2 v_uv;
+    out vec4 outColor;
+    void main() {
+      float y = (texture(u_texY, v_uv).r - 0.0627451) * 1.16438356;
+      vec2 uv = texture(u_texUV, v_uv).rg - vec2(0.5019608);
+      float r = y + 1.79274107 * uv.y;
+      float g = y - 0.21324861 * uv.x - 0.53290933 * uv.y;
+      float b = y + 2.11240179 * uv.x;
+      outColor = vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
+    }`;
+
+  // Fallback BGRA -> RGBA swizzle
+  const fsBgraSrc = `#version 300 es
     precision mediump float;
     uniform sampler2D u_tex;
     in vec2 v_uv;
@@ -38,55 +55,127 @@ function initWebGL(canvas) {
       outColor = vec4(c.b, c.g, c.r, 1.0);
     }`;
 
-  const compile = (type, src) => {
-    const s = gl.createShader(type);
-    gl.shaderSource(s, src);
-    gl.compileShader(s);
-    return s;
+  const linkProg = (fsSrc) => {
+    const compile = (type, src) => {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      return s;
+    };
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(prog);
+    return prog;
   };
-  const prog = gl.createProgram();
-  gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
-  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
-  gl.linkProgram(prog);
-  gl.useProgram(prog);
+
+  const makeTex = () => {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return t;
+  };
+
+  const progNv12 = linkProg(fsNv12Src);
+  const progBgra = linkProg(fsBgraSrc);
 
   const buf = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, buf);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-  const loc = gl.getAttribLocation(prog, "a_pos");
-  gl.enableVertexAttribArray(loc);
-  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 
-  glTex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, glTex);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const bindQuad = (prog) => {
+    gl.useProgram(prog);
+    const loc = gl.getAttribLocation(prog, "a_pos");
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  };
+  bindQuad(progBgra);
+  gl.uniform1i(gl.getUniformLocation(progBgra, "u_tex"), 0);
+  bindQuad(progNv12);
+  gl.uniform1i(gl.getUniformLocation(progNv12, "u_texY"), 0);
+  gl.uniform1i(gl.getUniformLocation(progNv12, "u_texUV"), 1);
+
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+
+  glState = {
+    progNv12,
+    progBgra,
+    texY: makeTex(),
+    texUV: makeTex(),
+    texBgra: makeTex(),
+    allocW: 0,
+    allocH: 0,
+    allocFmt: -1,
+  };
   return gl;
 }
 
 function renderBgraFrame(rawBytes) {
   const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
-  if (bytes.byteLength < 8) return;
+  if (bytes.byteLength < 9) return;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const w = view.getUint16(0, false);
   const h = view.getUint16(2, false);
-  const pixels = bytes.subarray(4);
-  if (pixels.byteLength < w * h * 4) return;
+  const fmt = bytes[4]; // 0 = BGRA, 1 = NV12
+  const pixels = bytes.subarray(5);
 
   const canvas = $("remote-canvas");
   if (!glCtx) glCtx = initWebGL(canvas);
-  if (!glCtx) return;
+  if (!glCtx || !glState) return;
+  const gl = glCtx;
+  const st = glState;
 
   if (canvas.width !== w || canvas.height !== h) {
     canvas.width = w;
     canvas.height = h;
-    glCtx.viewport(0, 0, w, h);
+    gl.viewport(0, 0, w, h);
   }
-  glCtx.bindTexture(glCtx.TEXTURE_2D, glTex);
-  glCtx.texImage2D(glCtx.TEXTURE_2D, 0, glCtx.RGBA, w, h, 0, glCtx.RGBA, glCtx.UNSIGNED_BYTE, pixels);
-  glCtx.drawArrays(glCtx.TRIANGLE_STRIP, 0, 4);
+
+  const resized = st.allocW !== w || st.allocH !== h || st.allocFmt !== fmt;
+  if (fmt === 1) {
+    const yLen = w * h;
+    const uvW = w >> 1;
+    const uvH = h >> 1;
+    const uvLen = uvW * uvH * 2;
+    if (pixels.byteLength < yLen + uvLen) return;
+    const yPlane = pixels.subarray(0, yLen);
+    const uvPlane = pixels.subarray(yLen, yLen + uvLen);
+
+    gl.useProgram(st.progNv12);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, st.texY);
+    if (resized) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, yPlane);
+    } else {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RED, gl.UNSIGNED_BYTE, yPlane);
+    }
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, st.texUV);
+    if (resized) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, uvW, uvH, 0, gl.RG, gl.UNSIGNED_BYTE, uvPlane);
+    } else {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, uvW, uvH, gl.RG, gl.UNSIGNED_BYTE, uvPlane);
+    }
+  } else {
+    if (pixels.byteLength < w * h * 4) return;
+    gl.useProgram(st.progBgra);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, st.texBgra);
+    if (resized) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    } else {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    }
+  }
+
+  st.allocW = w;
+  st.allocH = h;
+  st.allocFmt = fmt;
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 }
 
 // --- Toast Feedback ---
